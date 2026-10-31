@@ -1,0 +1,37 @@
+# Rules for contributors and coding agents
+
+One line per rule; each names what enforces it. Rules marked `Unenforced` hold by review until a check
+exists. Design documents and the knowledge base live in `knowledge/`, a local folder that is never
+committed; paths below that start with `knowledge/` exist only in a full working copy.
+
+## Repository scope
+- Commit code, schemas, tests, tools and task contracts only; never commit anything under `knowledge/`. — `.gitignore` + `.githooks/pre-commit`
+
+## Clean room
+- Follow the source and interface rules of the clean-room policy, `knowledge/CLEAN_ROOM.md`. — review checklist + planned `tools/check_interfaces.py` (Unenforced until code exists)
+- Never write a denylisted term, in code or in documents; the denylist lives outside the working copy. — `tools/check_names.py --denylist <file>` (also run by the pre-commit hook when configured)
+- Tag every technical claim in `knowledge/docs/` and `knowledge/kb/` with `[S:id]`, `[E:EXP-NNNN]` or `[H]`, and register new sources in `knowledge/kb/SOURCES.md`. — review checklist; `knowledge/tools/check_docs.py` checks that every tag resolves
+
+## Correctness and measurement
+- Never edit `tasks/**`, oracle code or gate thresholds as an implementer. — planned `tools/check_trust_policy.py` (Unenforced until CI exists)
+- Headline numbers come only from the harness (`soliton bench`, `soliton eval`), never from ad-hoc runs. — review checklist (Unenforced)
+- Every "runs on the Neural Engine" claim carries the placement verdict of the exact artifact and the evidence levels it reached. — `soliton bench` / `soliton report` label every result with its verdict
+- Keep every benchmark sample; no re-running for a better result. — `soliton bench` stores all runs; verdicts use all samples
+- Declare an experiment's success bar (`minimum_ratio` or threshold) before running it. — run plans and experiment records record it first (Unenforced for experiments)
+- Profiled runs are diagnostic; never score a run that had Instruments or `powermetrics` attached unless the workload is an energy study. — `soliton bench` marks such runs `diagnostic`
+- fp32 references run with TF32 disabled or on the CPU. — reference-cache keys record the setting; `soliton eval` refuses others
+
+## Code structure
+- Respect the dependency rules between trees and modules (`knowledge/docs/architecture/components.md`); the harness never imports the compiler. — planned import-graph test
+- Model-specific code lives only in `compiler/soliton/models/<family>/`; the runtime, passes and back ends stay model-agnostic. — planned import-graph test + review
+- Every authoring override and composite marker ships a parity test against the stock MLX code. — planned `tools/check_models.py`
+- Every model package ships tiny-config conformance tests (author → trace → lower → fp32 CPU run vs MLX). — planned `tools/check_models.py`
+- Every IR pass ships an equivalence test against the reference interpreter. — planned `tests/passes/` coverage check
+- No run-time op between a compressed constant and its consumer. — IR verifier
+- No fp32 or bool values and no integer arithmetic inside Neural Engine regions; integers appear only as compressed-constant data. — IR verifier
+- Split a function into more segments when it is too big or compiles too slowly, at block boundaries first, and report the added call overhead. — partitioner + review
+- Every bug fix adds a regression test that fails at the merge base. — review checklist (Unenforced)
+
+## Knowledge (local)
+- Keep KB pages to one topic and under about 400 lines, with the status table and standard sections. — `knowledge/tools/check_docs.py` checks the status table, the Sources section and the length; the rest by review
+- Record design changes as new entries in `knowledge/docs/design/decisions.md`; never rewrite an accepted decision, supersede it. — review checklist (Unenforced)

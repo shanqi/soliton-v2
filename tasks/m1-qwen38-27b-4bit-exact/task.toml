@@ -1,0 +1,61 @@
+# M1 task contract: commands the task runner executes, in order. Status: draft until M0 exit.
+# Implementers may not edit this file. Compiler commands (soliton convert) and harness commands
+# (soliton eval / placement / bench) run as separate processes; the harness never imports the compiler.
+
+[task]
+id = "m1-qwen38-27b-4bit-exact"
+backend = "coreml"
+required_device = { chip = "Apple M5", memory_gb = 24, os_build = "26A434" }
+
+# --- bring-up ladder: each rung is converted, then judged on its own bundle -------------------------
+[[check]]
+name = "ladder-tiny"
+argv = ["sh", "-c", "soliton convert tests/fixtures/qwen3_5-tiny-4bit --mode exact --buckets 8192 -o out/tiny.soliton && soliton eval refs out/tiny.soliton && soliton eval parity out/tiny.soliton && soliton eval oracles out/tiny.soliton"]
+timeout_s = 3600
+
+[[check]]
+name = "ladder-0.8b"
+argv = ["sh", "-c", "soliton convert <qwen3.5-0.8b-4bit checkpoint> --mode exact --buckets 8192 -o out/q35-0.8b.soliton && soliton eval refs out/q35-0.8b.soliton && soliton eval parity out/q35-0.8b.soliton && soliton eval oracles out/q35-0.8b.soliton"]
+timeout_s = 7200
+
+[[check]]
+name = "ladder-9b"
+argv = ["sh", "-c", "soliton convert <qwen3.5-9b-4bit checkpoint> --mode exact --buckets 8192 -o out/q35-9b.soliton && soliton eval refs out/q35-9b.soliton && soliton eval parity out/q35-9b.soliton && soliton eval oracles out/q35-9b.soliton"]
+timeout_s = 14400
+
+# --- the target ---------------------------------------------------------------------------------------
+[[check]]
+name = "convert"
+argv = ["soliton", "convert", "mlx-community/Qwen3.8-27B-4bit", "--mode", "exact", "--buckets", "8192",
+        "-o", "out/qwen3.8-27b-4bit-exact.soliton"]
+timeout_s = 21600
+
+[[check]]
+name = "refs"
+argv = ["soliton", "eval", "refs", "out/qwen3.8-27b-4bit-exact.soliton", "--positions", "2048"]
+timeout_s = 14400
+
+[[check]]
+name = "parity"
+argv = ["soliton", "eval", "parity", "out/qwen3.8-27b-4bit-exact.soliton"]
+timeout_s = 7200
+
+[[check]]
+name = "long"
+argv = ["soliton", "eval", "long", "out/qwen3.8-27b-4bit-exact.soliton", "--max-position", "8192"]
+timeout_s = 14400
+
+[[check]]
+name = "oracles"
+argv = ["soliton", "eval", "oracles", "out/qwen3.8-27b-4bit-exact.soliton"]
+timeout_s = 7200
+
+[[check]]
+name = "placement"
+argv = ["soliton", "placement", "out/qwen3.8-27b-4bit-exact.soliton", "--levels", "plan,trace,counterfactual"]
+timeout_s = 7200
+
+[[measure]]
+name = "bench"
+argv = ["soliton", "bench", "--matrix", "harness/matrices/qwen3.8-27b.yaml"]
+timeout_s = 43200

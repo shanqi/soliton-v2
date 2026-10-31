@@ -1,0 +1,12 @@
+{
+  "status": "draft: pin the checkpoint revision and dataset revisions at M0 exit",
+  "checkpoint": {"repo": "mlx-community/Qwen3.8-27B-4bit", "revision": null},
+  "ladder": [
+    {"name": "tiny", "source": "random qwen3_5 config, quantized with mx.quantize (group 64, 4 bits)"},
+    {"name": "qwen3.5-0.8b-4bit", "repo": null, "revision": null},
+    {"name": "qwen3.5-9b-4bit", "repo": null, "revision": null}
+  ],
+  "tools": {"python": "3.13", "mlx": "0.32.4", "mlx-lm": "0.32.2", "coremltools": "9.0",
+            "macos": "27.0.1 (26A434)", "xcode": "27.2 (27B52)"},
+  "datasets": {"calibration": null, "parity": null, "long_context": null, "oracle_prompts": null}
+}

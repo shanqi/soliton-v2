@@ -1,0 +1,34 @@
+# Design documents and the knowledge base stay local: never version-controlled.
+/knowledge/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# Swift and Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Soliton artifacts: conversion workspaces, bundles, compiled models, harness results, traces
+/work/
+/out/
+/harness/results/
+*.soliton/
+*.mlpackage/
+*.mlmodelc/
+*.aimodel
+*.aimodelc
+*.trace/
+
+# Model weights and downloads
+*.safetensors
+*.gguf
+
+# macOS
+.DS_Store

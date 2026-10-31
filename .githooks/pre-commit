@@ -1,0 +1,19 @@
+#!/bin/sh
+# Refuses commits that would add the local knowledge folder, and, when a denylist is configured
+# (git config soliton.denylist <file outside the working copy>), commits that contain denylisted terms.
+# Enable once per clone: git config core.hooksPath .githooks
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+bad=$(printf '%s\n' "$staged" | grep -E '^knowledge/' || true)
+if [ -n "$bad" ]; then
+    echo "pre-commit: knowledge/ is local-only and must not be committed:" >&2
+    printf '  %s\n' $bad >&2
+    echo "Unstage with: git restore --staged knowledge/" >&2
+    exit 1
+fi
+
+denylist=$(git config --get soliton.denylist || true)
+if [ -n "$denylist" ] && [ -n "$staged" ]; then
+    printf '%s\n' "$staged" | python3 tools/check_names.py --denylist "$denylist" --stdin || exit 1
+fi
+exit 0

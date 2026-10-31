@@ -1,0 +1,25 @@
+# M1 metrics. Status: draft until M0 exit. Implementers may not edit this file.
+
+[[metric]]
+name = "decode_tok_s"
+unit = "tok/s"
+direction = "maximize"
+relative_noise = 0.03
+
+[[metric]]
+name = "ttft_ms"
+unit = "ms"
+direction = "minimize"
+relative_noise = 0.03
+
+[[metric]]
+name = "energy_per_token_mj"
+unit = "mJ/tok"
+direction = "minimize"
+relative_noise = 0.05
+
+[[metric]]
+name = "peak_footprint_gb"
+unit = "GB"
+direction = "minimize"
+relative_noise = 0.01
