@@ -25,7 +25,7 @@ TREES = {
                  {"mlx", "mlx_lm", "coremltools", "numpy", "safetensors"}),
     "runtime/python": ("soliton_runtime", {"soliton_runtime"}, {"numpy", "coremltools"}),
     "harness": ("soliton_harness", {"soliton_harness", "soliton_runtime"},
-                {"mlx", "mlx_lm", "coremltools", "numpy", "pandas", "lm_eval"}),
+                {"mlx", "mlx_lm", "coremltools", "numpy", "jsonschema", "pandas", "lm_eval"}),
     "tools": (None, set(), set()),
 }
 
@@ -48,6 +48,7 @@ MODULES = {
     },
     "soliton_harness": {
         "soliton_harness": ({"*"}, set()),
+        "soliton_harness.cli": ({"*"}, set()),
         "soliton_harness.hardware": ({"*"}, {"coremltools"}),
         "soliton_harness.engines": ({"*", "soliton_runtime"}, {"mlx_lm"}),
         "soliton_harness.workloads": ({"*"}, set()),
@@ -57,7 +58,7 @@ MODULES = {
         "soliton_harness.energy": ({"*"}, set()),
         "soliton_harness.eval": ({"*", "soliton_runtime"}, {"mlx", "mlx_lm"}),
         "soliton_harness.stats": ({"*"}, {"numpy"}),
-        "soliton_harness.records": ({"*"}, {"numpy"}),
+        "soliton_harness.records": ({"*"}, {"numpy", "jsonschema"}),
         "soliton_harness.store": ({"*"}, {"numpy"}),
         "soliton_harness.report": ({"*"}, {"pandas"}),
     },

@@ -18,6 +18,7 @@ committed; paths below that start with `knowledge/` exist only in a full working
 - Headline numbers come only from the harness (`soliton bench`, `soliton eval`), never from ad-hoc runs. — review checklist (Unenforced)
 - Every "runs on the Neural Engine" claim carries the placement verdict of the exact artifact and the evidence levels it reached. — `soliton bench` / `soliton report` label every result with its verdict
 - Keep every benchmark sample; no re-running for a better result. — `soliton bench` stores all runs; verdicts use all samples
+- Never edit or delete a run in a results store; record a new run instead. — `soliton_harness.store` writes each run once, and `soliton store merge` refuses differing copies
 - Declare an experiment's success bar (`minimum_ratio` or threshold) before running it. — run plans and experiment records record it first (Unenforced for experiments)
 - Profiled runs are diagnostic; never score a run that had Instruments or `powermetrics` attached unless the workload is an energy study. — `soliton bench` marks such runs `diagnostic`
 - fp32 references run with TF32 disabled or on the CPU. — reference-cache keys record the setting; `soliton eval` refuses others
