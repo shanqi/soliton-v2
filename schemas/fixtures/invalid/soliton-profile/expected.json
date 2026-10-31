@@ -1,0 +1,18 @@
+{
+  "malformed-limit.json": {
+    "path": "/state_limits/CT1_max_mb",
+    "keyword": "oneOf"
+  },
+  "missing-probes.json": {
+    "path": "",
+    "keyword": "required"
+  },
+  "probe-key-not-an-experiment.json": {
+    "path": "/probes",
+    "keyword": "pattern"
+  },
+  "unknown-kv-pattern.json": {
+    "path": "/kv_pattern/8192",
+    "keyword": "enum"
+  }
+}

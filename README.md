@@ -3,20 +3,23 @@
 Soliton runs MLX model definitions on the Apple Neural Engine, with placement proof, measurement and
 evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 
-> Status: design phase. The code trees below are created from milestone M0 on; the protected task
-> contract for the first build is in `tasks/m1-qwen38-27b-4bit-exact/`.
+> Status: milestone M0. The repository skeleton, the repository checks and the shared schemas are in
+> place; the compiler, runtime and harness hold no functionality yet. The protected task contract for
+> the first build is in `tasks/m1-qwen38-27b-4bit-exact/`.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `compiler/` | Python package `soliton`: author → trace → lower → package (planned) |
-| `runtime/` | Swift runtime with a C ABI and a Python binding (planned) |
-| `harness/` | benchmark, placement and evaluation harness, with its native driver (planned) |
-| `schemas/`, `tests/` | shared schemas with conformance fixtures; cross-tree tests (planned) |
+| `compiler/` | Python package `soliton`: author → trace → lower → package (skeleton) |
+| `runtime/` | Swift package with `SolitonRuntime` and its C ABI `CSoliton`; the Python binding `soliton_runtime` in `runtime/python/` (skeletons) |
+| `harness/` | Python package `soliton_harness`, the judge; the Swift bench driver in `harness/driver/` (skeletons) |
+| `schemas/` | JSON schemas (v1) for the model spec, IR, bundle manifest, device profile, harness records, evaluation reports and benchmark matrices, with valid and invalid fixtures |
+| `tests/` | cross-tree tests: repository checks and schema conformance |
 | `tasks/` | protected task contracts: objective, workload, oracle commands, gates |
-| `tools/` | repository checks (`check_names.py` now; interface, model, import-graph and trust-policy checks planned) |
+| `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms) |
 | `.githooks/` | the pre-commit guard |
+| `Makefile`, `requirements.lock` | developer entry points; the pinned Python environment |
 | `AGENTS.md` | rules for contributors and coding agents (`CLAUDE.md` links to it) |
 
 ## What is not in this repository
@@ -27,11 +30,16 @@ you have it.
 
 ## Setup
 
+Needs Python 3.13 and Xcode (Swift 6).
+
 ```sh
-git config core.hooksPath .githooks                       # enable the pre-commit guard (once per clone)
-git config soliton.denylist /path/outside/the/working/copy/denylist.txt   # optional: denylist check on commit
-python3 tools/check_names.py --denylist /path/outside/the/working/copy/denylist.txt
+make                                      # venv from requirements.lock, Swift builds, checks, tests
+git config core.hooksPath .githooks       # enable the pre-commit guard (once per clone)
+git config soliton.denylist /path/outside/the/working/copy/denylist.txt   # optional: denylist check on commit and in make check
 ```
+
+`make check` runs the repository checks, `make test` the fast test tier, and `make lock` re-resolves
+the Python dependencies into `requirements.lock`.
 
 ## License
 

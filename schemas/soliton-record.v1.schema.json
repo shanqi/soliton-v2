@@ -1,0 +1,313 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soliton:schema:soliton-record:v1",
+  "title": "Soliton harness record v1 (one line of records.jsonl)",
+  "description": "Strict: unknown kinds and keys are rejected and booleans never stand in for numbers. Loaders also reject non-finite numbers (NaN, Infinity), which JSON Schema cannot express.",
+  "type": "object",
+  "required": ["kind", "run_id", "seq"],
+  "properties": {"kind": {"enum": ["hello", "plan", "sample", "result", "evidence", "partial", "error"]}},
+  "allOf": [
+    {"if": {"required": ["kind"], "properties": {"kind": {"const": "hello"}}}, "then": {"$ref": "#/$defs/hello"}},
+    {"if": {"required": ["kind"], "properties": {"kind": {"const": "plan"}}}, "then": {"$ref": "#/$defs/plan"}},
+    {"if": {"required": ["kind"], "properties": {"kind": {"const": "sample"}}}, "then": {"$ref": "#/$defs/sample"}},
+    {"if": {"required": ["kind"], "properties": {"kind": {"const": "result"}}}, "then": {"$ref": "#/$defs/result"}},
+    {"if": {"required": ["kind"], "properties": {"kind": {"const": "evidence"}}}, "then": {"$ref": "#/$defs/evidence"}},
+    {"if": {"required": ["kind"], "properties": {"kind": {"const": "partial"}}}, "then": {"$ref": "#/$defs/partial"}},
+    {"if": {"required": ["kind"], "properties": {"kind": {"const": "error"}}}, "then": {"$ref": "#/$defs/error"}}
+  ],
+  "$defs": {
+    "run_id": {"type": "string", "pattern": "^[0-9a-f]{16,64}$"},
+    "run_kind": {"enum": ["scored", "diagnostic"]},
+    "level": {"enum": ["L0", "L1", "L2", "L3", "L4"]},
+    "operating_point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prompt_tokens", "generate_tokens"],
+      "properties": {
+        "prompt_tokens": {"type": "integer", "minimum": 1},
+        "generate_tokens": {"type": "integer", "minimum": 1}
+      }
+    },
+    "hello": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "run_id", "seq", "format", "format_version", "harness", "run_kind", "engine", "bundle_hash",
+                   "metrics", "fingerprint", "toolchain", "placement_summary"],
+      "properties": {
+        "kind": {"const": "hello"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "seq": {"$ref": "#/$defs/count"},
+        "format": {"const": "soliton-record"},
+        "format_version": {"const": 1},
+        "harness": {"$ref": "#/$defs/version"},
+        "run_kind": {"$ref": "#/$defs/run_kind"},
+        "engine": {"$ref": "#/$defs/engine"},
+        "bundle_hash": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "metrics": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "unit", "direction"],
+            "properties": {
+              "name": {"$ref": "#/$defs/name"},
+              "unit": {"type": "string", "minLength": 1},
+              "direction": {"enum": ["minimize", "maximize"]}
+            }
+          }
+        },
+        "fingerprint": {"$ref": "#/$defs/fingerprint"},
+        "toolchain": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/name"},
+          "additionalProperties": {"$ref": "#/$defs/version"}
+        },
+        "placement_summary": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["verdict", "levels"],
+              "properties": {
+                "verdict": {"$ref": "#/$defs/verdict"},
+                "levels": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/level"}}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "run_id", "seq", "matrix_sha256", "entries", "success_bars", "interleave", "cooldown_s"],
+      "properties": {
+        "kind": {"const": "plan"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "seq": {"$ref": "#/$defs/count"},
+        "matrix_sha256": {"$ref": "#/$defs/sha256"},
+        "entries": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["index", "engine", "model", "workload", "operating_point", "run_kind"],
+            "properties": {
+              "index": {"$ref": "#/$defs/count"},
+              "engine": {"$ref": "#/$defs/engine"},
+              "model": {"type": "string", "minLength": 1},
+              "workload": {"$ref": "#/$defs/workload"},
+              "operating_point": {"$ref": "#/$defs/operating_point"},
+              "run_kind": {"$ref": "#/$defs/run_kind"}
+            }
+          }
+        },
+        "success_bars": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["workload", "metric", "minimum_ratio"],
+            "properties": {
+              "workload": {"$ref": "#/$defs/workload"},
+              "metric": {"$ref": "#/$defs/name"},
+              "minimum_ratio": {"type": "number", "exclusiveMinimum": 0}
+            }
+          }
+        },
+        "interleave": {"type": "boolean"},
+        "cooldown_s": {"type": "number", "minimum": 0}
+      }
+    },
+    "sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "run_id", "seq", "plan_index", "engine", "workload", "operating_point", "trial", "warmup",
+                   "run_kind", "token_times_ns", "function_timings", "thermal"],
+      "properties": {
+        "kind": {"const": "sample"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "seq": {"$ref": "#/$defs/count"},
+        "plan_index": {"$ref": "#/$defs/count"},
+        "engine": {"$ref": "#/$defs/engine"},
+        "workload": {"$ref": "#/$defs/workload"},
+        "operating_point": {"$ref": "#/$defs/operating_point"},
+        "trial": {"$ref": "#/$defs/count"},
+        "warmup": {"type": "boolean"},
+        "run_kind": {"$ref": "#/$defs/run_kind"},
+        "load_ns": {"$ref": "#/$defs/count"},
+        "token_times_ns": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/count"}},
+        "function_timings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["function", "calls", "total_ns"],
+            "properties": {
+              "function": {"type": "string", "minLength": 1},
+              "calls": {"$ref": "#/$defs/count"},
+              "total_ns": {"$ref": "#/$defs/count"}
+            }
+          }
+        },
+        "thermal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["start", "end"],
+          "properties": {
+            "start": {"$ref": "#/$defs/thermal_state"},
+            "end": {"$ref": "#/$defs/thermal_state"}
+          }
+        },
+        "peak_footprint_bytes": {"$ref": "#/$defs/count"}
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "run_id", "seq", "engine", "workload", "operating_point", "metric", "unit", "n_runs", "mean",
+                   "p50", "p90", "p99", "ci"],
+      "properties": {
+        "kind": {"const": "result"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "seq": {"$ref": "#/$defs/count"},
+        "engine": {"$ref": "#/$defs/engine"},
+        "workload": {"$ref": "#/$defs/workload"},
+        "operating_point": {"$ref": "#/$defs/operating_point"},
+        "metric": {"$ref": "#/$defs/name"},
+        "unit": {"type": "string", "minLength": 1},
+        "n_runs": {"type": "integer", "minimum": 1},
+        "mean": {"type": "number"},
+        "p50": {"type": "number"},
+        "p90": {"type": "number"},
+        "p99": {"type": "number"},
+        "ci": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["low", "high", "level"],
+          "properties": {
+            "low": {"type": "number"},
+            "high": {"type": "number"},
+            "level": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
+          }
+        },
+        "comparison": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["baseline", "ratio", "verdict"],
+          "properties": {
+            "baseline": {"$ref": "#/$defs/engine"},
+            "ratio": {"type": "number", "exclusiveMinimum": 0},
+            "verdict": {"enum": ["better", "within_noise", "worse", "inconclusive"]}
+          }
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "run_id", "seq", "level", "source", "engine", "function"],
+      "properties": {
+        "kind": {"const": "evidence"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "seq": {"$ref": "#/$defs/count"},
+        "level": {"$ref": "#/$defs/level"},
+        "source": {"enum": ["compute_units", "compute_plan", "instruments", "powermetrics", "counterfactual", "mlx_device"]},
+        "engine": {"$ref": "#/$defs/engine"},
+        "function": {"type": "string", "minLength": 1},
+        "control": {"enum": ["cpu_only", "cpu_and_gpu"]},
+        "shares": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "neural_engine": {"$ref": "#/$defs/fraction"},
+            "gpu": {"$ref": "#/$defs/fraction"},
+            "cpu": {"$ref": "#/$defs/fraction"}
+          }
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "calls": {"$ref": "#/$defs/count"},
+            "ne_intervals": {"$ref": "#/$defs/count"},
+            "gpu_intervals": {"$ref": "#/$defs/count"},
+            "cpu_segments": {"$ref": "#/$defs/count"}
+          }
+        },
+        "efficiency": {"$ref": "#/$defs/fraction"},
+        "artifacts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "note": {"type": "string", "minLength": 1}
+      }
+    },
+    "partial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "run_id", "seq", "completed", "message"],
+      "properties": {
+        "kind": {"const": "partial"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "seq": {"$ref": "#/$defs/count"},
+        "plan_index": {"$ref": "#/$defs/count"},
+        "completed": {"$ref": "#/$defs/count"},
+        "message": {"type": "string", "minLength": 1}
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "run_id", "seq", "error", "message"],
+      "properties": {
+        "kind": {"const": "error"},
+        "run_id": {"$ref": "#/$defs/run_id"},
+        "seq": {"$ref": "#/$defs/count"},
+        "plan_index": {"$ref": "#/$defs/count"},
+        "error": {"enum": ["requirement_not_met", "runtime_error", "placement_violation", "timeout"]},
+        "message": {"type": "string", "minLength": 1}
+      }
+    },
+    "verdict": {"enum": ["ne_verified", "ne_planned", "mixed", "fallback", "gpu_verified", "cpu_verified", "unverifiable"]},
+    "fingerprint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chip", "machine_model", "cpu_cores", "memory_bytes", "ne_cores", "gpu_cores", "os_version", "os_build",
+                   "xcode", "power_source", "low_power_mode", "thermal_state"],
+      "properties": {
+        "chip": {"type": "string", "minLength": 1},
+        "machine_model": {"type": "string", "minLength": 1},
+        "cpu_cores": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["performance", "efficiency"],
+          "properties": {
+            "performance": {"$ref": "#/$defs/count"},
+            "efficiency": {"$ref": "#/$defs/count"}
+          }
+        },
+        "memory_bytes": {"type": "integer", "minimum": 1},
+        "ne_cores": {"type": ["integer", "null"], "minimum": 1},
+        "gpu_cores": {"type": ["integer", "null"], "minimum": 1},
+        "os_version": {"$ref": "#/$defs/version"},
+        "os_build": {"type": "string", "pattern": "^[0-9A-Za-z]+$"},
+        "xcode": {"type": ["string", "null"], "minLength": 1},
+        "power_source": {"enum": ["ac", "battery"]},
+        "low_power_mode": {"type": "boolean"},
+        "thermal_state": {"$ref": "#/$defs/thermal_state"}
+      }
+    },
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)*([+-][0-9A-Za-z.+-]+)?$"},
+    "fraction": {"type": "number", "minimum": 0, "maximum": 1},
+    "count": {"type": "integer", "minimum": 0},
+    "engine": {"enum": ["soliton/coreml/ne", "soliton/coreml/cpu", "soliton/coreml/gpu", "mlx/gpu", "coreai-recipe/gpu",
+                        "community/gpu"]},
+    "workload": {"enum": ["W1", "W1-short", "W2", "W3", "W4", "W5", "W6"]},
+    "thermal_state": {"enum": ["nominal", "fair", "serious", "critical"]}
+  }
+}

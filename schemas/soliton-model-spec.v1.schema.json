@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soliton:schema:soliton-model-spec:v1",
+  "title": "Soliton model spec v1 (authored/spec.json)",
+  "description": "What the author stage declares about a checkpoint: components, entry points, states, block schedule, host stages, pipelines, overrides, composite markers and the guards it passed. Later stages read this file, never the model package's code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "format_version", "family", "source", "toolchain", "quantization", "fidelity_modes",
+               "components", "host_stages", "pipelines", "overrides", "markers", "guards"],
+  "properties": {
+    "format": {"const": "soliton-model-spec"},
+    "format_version": {"const": 1},
+    "family": {"$ref": "#/$defs/name"},
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "revision", "config_sha256"],
+      "properties": {
+        "repo": {"type": "string", "minLength": 1},
+        "revision": {"$ref": "#/$defs/revision"},
+        "config_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "toolchain": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["soliton", "mlx", "mlx_lm"],
+      "properties": {
+        "soliton": {"$ref": "#/$defs/version"},
+        "mlx": {"$ref": "#/$defs/version"},
+        "mlx_lm": {"$ref": "#/$defs/version"}
+      }
+    },
+    "quantization": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/quantization"}]},
+    "fidelity_modes": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/fidelity_mode"}},
+    "components": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/component"}},
+    "host_stages": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["embedding_lookup", "tokenizer", "chat_template", "sampling"]}
+    },
+    "pipelines": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/pipeline"}},
+    "overrides": {"type": "array", "items": {"$ref": "#/$defs/override"}},
+    "markers": {"type": "array", "items": {"$ref": "#/$defs/marker"}},
+    "guards": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"}},
+    "config_keys": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["consumed", "ignored"],
+      "properties": {
+        "consumed": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "ignored": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+      }
+    }
+  },
+  "$defs": {
+    "quantization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "bits", "group_size"],
+      "properties": {
+        "mode": {"const": "affine"},
+        "bits": {"enum": [4, 8]},
+        "group_size": {"enum": [32, 64, 128]},
+        "overrides": {
+          "type": "object",
+          "additionalProperties": {"oneOf": [{"const": false}, {"$ref": "#/$defs/quantization_override"}]}
+        }
+      }
+    },
+    "quantization_override": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bits", "group_size"],
+      "properties": {
+        "mode": {"const": "affine"},
+        "bits": {"enum": [4, 8]},
+        "group_size": {"enum": [32, 64, 128]}
+      }
+    },
+    "component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "mlx_module", "dims", "block_schedule", "entry_points", "states"],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "kind": {"enum": ["decoder", "encoder", "draft"]},
+        "mlx_module": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)+$"},
+        "dims": {
+          "type": "object",
+          "required": ["hidden", "layers"],
+          "propertyNames": {"$ref": "#/$defs/name"},
+          "additionalProperties": {"type": "integer", "minimum": 1}
+        },
+        "block_schedule": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pattern", "repeat"],
+          "properties": {
+            "pattern": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/name"}},
+            "repeat": {"type": "integer", "minimum": 1}
+          }
+        },
+        "entry_points": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/entry_point"}},
+        "states": {"type": "array", "items": {"$ref": "#/$defs/state"}}
+      }
+    },
+    "entry_point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "seq_len"],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "seq_len": {"type": "integer", "minimum": 1},
+        "buckets": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}}
+      }
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "layers", "tensors", "shape_per_layer", "dtype", "capacity", "update"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/state_kind"},
+        "layers": {"$ref": "#/$defs/layers"},
+        "tensors": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/name"}},
+        "shape_per_layer": {"$ref": "#/$defs/shape"},
+        "dtype": {"$ref": "#/$defs/dtype"},
+        "capacity": {"enum": ["bucketed", "fixed"]},
+        "update": {"enum": ["positional", "overwrite"]}
+      }
+    },
+    "pipeline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "driver", "components"],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "driver": {"enum": ["autoregressive"]},
+        "components": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/name"}}
+      }
+    },
+    "override": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "reason", "parity_test"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+        "reason": {"type": "string", "minLength": 1},
+        "parity_test": {"type": "string", "minLength": 1}
+      }
+    },
+    "marker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["composite", "version", "function", "parity_test"],
+      "properties": {
+        "composite": {"type": "string", "pattern": "^soliton\\.[a-z][a-z0-9_]*$"},
+        "version": {"type": "integer", "minimum": 1},
+        "function": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+$"},
+        "attrs": {"type": "object"},
+        "parity_test": {"type": "string", "minLength": 1}
+      }
+    },
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)*([+-][0-9A-Za-z.+-]+)?$"},
+    "revision": {"oneOf": [{"type": "string", "pattern": "^[0-9a-f]{40}$"}, {"type": "null"}]},
+    "dtype": {"enum": ["fp32", "fp16", "bf16", "int8", "int16", "int32", "uint8", "uint32", "bool", "int4", "uint4"]},
+    "dim": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^[A-Z][A-Za-z0-9_]*$"}]},
+    "shape": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/dim"}},
+    "state_kind": {"enum": ["kv", "conv", "recurrent"]},
+    "layers": {
+      "oneOf": [
+        {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0}},
+        {"enum": ["linear", "full", "all"]}
+      ]
+    },
+    "fidelity_mode": {"enum": ["exact", "fp16", "int4-pc", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc", "mixed"]}
+  }
+}

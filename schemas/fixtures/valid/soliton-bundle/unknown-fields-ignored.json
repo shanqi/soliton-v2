@@ -1,0 +1,184 @@
+{
+  "format": "soliton-bundle",
+  "format_version": 1,
+  "status": "converted",
+  "model": {
+    "family": "qwen3_5",
+    "source": "mlx-community/Qwen3.8-27B-4bit",
+    "revision": "11ffd267add98da2591d7dc680815b9f1f0eb2fb",
+    "x_display_name": "Qwen3.8 27B"
+  },
+  "backend": {
+    "kind": "coreml",
+    "min_os": {
+      "macOS": "15.0"
+    }
+  },
+  "fidelity": {
+    "mode": "exact",
+    "encodings": "reports/weights.json"
+  },
+  "footprint": {
+    "weights_bytes": 14400000000,
+    "host_bytes": 720000000,
+    "state_bytes_per_token": 65536,
+    "fixed_state_bytes": 79429632
+  },
+  "components": [
+    {
+      "name": "text",
+      "kind": "decoder",
+      "compute_policy": "ne",
+      "dims": {
+        "hidden": 5120,
+        "layers": 64,
+        "vocab": 248320
+      },
+      "states": [
+        {
+          "kind": "kv",
+          "layers": [
+            3,
+            7,
+            11,
+            15,
+            19,
+            23,
+            27,
+            31,
+            35,
+            39,
+            43,
+            47,
+            51,
+            55,
+            59,
+            63
+          ],
+          "shape_per_layer": [
+            1,
+            1024,
+            1,
+            "T"
+          ],
+          "dtype": "fp16",
+          "buckets": [
+            8192
+          ],
+          "pattern": "readonly_io"
+        },
+        {
+          "kind": "conv",
+          "layers": "linear",
+          "shape_per_layer": [
+            1,
+            4,
+            1,
+            10240
+          ],
+          "dtype": "fp16",
+          "update": "overwrite"
+        },
+        {
+          "kind": "recurrent",
+          "layers": "linear",
+          "shape_per_layer": [
+            1,
+            16,
+            128,
+            384
+          ],
+          "dtype": "fp16",
+          "update": "overwrite",
+          "decay": "plain"
+        }
+      ],
+      "functions": [
+        {
+          "package": "components/text/head_00.mlpackage",
+          "name": "head",
+          "display_name": "soliton-1a2b3c4d-text-head_00-head",
+          "load": "eager",
+          "inputs": [
+            {
+              "name": "x",
+              "shape": [
+                1,
+                5120,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "hidden"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "logits",
+              "shape": [
+                1,
+                31040,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "logits"
+            }
+          ],
+          "planned_residency": {
+            "neural_engine": 1.0
+          },
+          "x_debug": true
+        }
+      ],
+      "step_programs": {
+        "decode": [
+          {
+            "op": "predict",
+            "function": "head.shard_{j}",
+            "repeat": 8,
+            "in": {
+              "x": "h16"
+            },
+            "out": {
+              "logits": "lg{j}"
+            }
+          },
+          {
+            "op": "host.logits_merge",
+            "in": [
+              "lg*"
+            ],
+            "out": "logits"
+          },
+          {
+            "op": "host.sample",
+            "in": "logits"
+          }
+        ]
+      }
+    }
+  ],
+  "pipelines": [
+    {
+      "name": "chat",
+      "driver": "autoregressive",
+      "components": [
+        "text"
+      ],
+      "host": {
+        "embedding": "host/embedding",
+        "rope": {
+          "partial_dims": 64
+        }
+      }
+    }
+  ],
+  "sampling_defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20
+  },
+  "content_hash": "sha256:1e6ed65d77d6364eeaed5a745ba5c4985ae2b700dd85d7cf7f027bdf294a33fc",
+  "x_build_notes": "readers ignore unknown fields here"
+}

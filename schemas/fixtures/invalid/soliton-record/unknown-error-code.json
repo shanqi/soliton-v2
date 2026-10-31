@@ -1,0 +1,8 @@
+{
+  "kind": "error",
+  "run_id": "3f2a9c1e7b6d5a40",
+  "seq": 7,
+  "plan_index": 1,
+  "error": "crashed",
+  "message": "the run exceeded its 3600 s timeout"
+}

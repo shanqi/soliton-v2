@@ -1,0 +1,32 @@
+{
+  "kind": "sample",
+  "run_id": "3f2a9c1e7b6d5a40",
+  "seq": 2,
+  "plan_index": 0,
+  "engine": "soliton/coreml/ne",
+  "workload": "W1",
+  "operating_point": {
+    "prompt_tokens": 512,
+    "generate_tokens": 1024
+  },
+  "trial": true,
+  "warmup": false,
+  "run_kind": "scored",
+  "token_times_ns": [
+    1000000,
+    2000000,
+    3000000
+  ],
+  "function_timings": [
+    {
+      "function": "soliton-1a2b3c4d-text-sb00-decode_t8192",
+      "calls": 3,
+      "total_ns": 900000
+    }
+  ],
+  "thermal": {
+    "start": "nominal",
+    "end": "fair"
+  },
+  "peak_footprint_bytes": 1000000
+}

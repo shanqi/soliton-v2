@@ -1,0 +1,21 @@
+{
+  "misspelled-key.yaml": {
+    "path": "",
+    "keyword": "additionalProperties"
+  },
+  "non-finite-cooldown.yaml": {
+    "load": "non-finite"
+  },
+  "not-a-bundle.yaml": {
+    "path": "/models/0",
+    "keyword": "pattern"
+  },
+  "too-few-runs.yaml": {
+    "path": "/runs",
+    "keyword": "minimum"
+  },
+  "unknown-engine.yaml": {
+    "path": "/engines/1",
+    "keyword": "enum"
+  }
+}

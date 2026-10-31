@@ -1,0 +1,349 @@
+{
+  "format": "soliton-ir",
+  "format_version": 1,
+  "stage": "traced",
+  "metadata": {
+    "family": "qwen3_5",
+    "model_package": "qwen3_5",
+    "source": {
+      "repo": "tests/fixtures/qwen3_5-tiny-4bit",
+      "revision": null
+    },
+    "mlx": "0.32.4",
+    "mlx_lm": "0.32.2",
+    "device_profile": null
+  },
+  "weights": [
+    {
+      "id": "w0",
+      "path": "model.layers.0.input_layernorm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "bf16"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:762036e1ef0cea7232acd90a28bde9177f7a48a74143f27ad78cadd89bffc467"
+    },
+    {
+      "id": "w1",
+      "path": "model.layers.0.linear_attn.in_proj_qkvz.weight",
+      "shape": [
+        1024,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:60c5590f72eef292f9545afc28bf63ca91d2016a0a288f90f9a32f89d3fffcaf"
+    }
+  ],
+  "states": [
+    {
+      "name": "conv[0]",
+      "kind": "conv",
+      "shape": [
+        1,
+        3,
+        640
+      ],
+      "dtype": "fp16",
+      "capacity": "fixed",
+      "update": "overwrite"
+    },
+    {
+      "name": "recurrent[0]",
+      "kind": "recurrent",
+      "shape": [
+        1,
+        6,
+        32,
+        32
+      ],
+      "dtype": "fp16",
+      "capacity": "fixed",
+      "update": "overwrite"
+    }
+  ],
+  "templates": [
+    {
+      "name": "linear_block",
+      "structural_hash": "sha256:a490112d40be6f979ecbd029cf79cde009165f603555f37ad8bcf0dd118cc110",
+      "function": "block_linear",
+      "weight_slots": [
+        "norm",
+        "in_proj"
+      ],
+      "instances": [
+        {
+          "name": "layer0",
+          "bindings": {
+            "norm": "w0",
+            "in_proj": "w1"
+          }
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "block_linear",
+      "entry": "block",
+      "args": [
+        {
+          "value": "v0",
+          "role": "hidden"
+        }
+      ],
+      "results": [
+        {
+          "value": "v4",
+          "role": "hidden"
+        }
+      ],
+      "states": [
+        "conv[0]",
+        "recurrent[0]"
+      ],
+      "values": [
+        {
+          "id": "v0",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std",
+          "role": "hidden"
+        },
+        {
+          "id": "c0",
+          "shape": [
+            256
+          ],
+          "dtype": "bf16",
+          "layout": "std",
+          "const": {
+            "weight": "w0"
+          }
+        },
+        {
+          "id": "v1",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "c1",
+          "shape": [
+            1024,
+            32
+          ],
+          "dtype": "uint32",
+          "layout": "std",
+          "const": {
+            "weight": "w1"
+          }
+        },
+        {
+          "id": "v2",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "v3",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "v4",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std",
+          "role": "hidden"
+        }
+      ],
+      "ops": [
+        {
+          "id": "op0",
+          "kind": "RMSNorm",
+          "operands": [
+            "v0",
+            "c0"
+          ],
+          "results": [
+            "v1"
+          ],
+          "attrs": {
+            "eps": 1e-06
+          },
+          "provenance": {
+            "primitive": "RMSNorm",
+            "params": [
+              "model.layers.0.input_layernorm.weight"
+            ],
+            "passes": [],
+            "source": "layer 0 input_layernorm"
+          }
+        },
+        {
+          "id": "op1",
+          "kind": "mlx.QuantizedMatmul",
+          "operands": [
+            "v1",
+            "c1"
+          ],
+          "results": [
+            "v2"
+          ],
+          "attrs": {
+            "bits": 4,
+            "group_size": 64,
+            "transpose": true
+          },
+          "provenance": {
+            "primitive": "QuantizedMatmul",
+            "params": [
+              "model.layers.0.linear_attn.in_proj_qkvz.weight"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op2",
+          "kind": "soliton.gated_delta",
+          "operands": [
+            "v2"
+          ],
+          "results": [
+            "v3"
+          ],
+          "attrs": {
+            "value_heads": 6,
+            "key_heads": 2
+          },
+          "provenance": {
+            "params": [],
+            "passes": [],
+            "source": "layer 0 linear_attn gated_delta_update"
+          },
+          "composite": {
+            "reference": "gated_delta_reference",
+            "version": 1
+          }
+        },
+        {
+          "id": "op3",
+          "kind": "mlx.Add",
+          "operands": [
+            "v0",
+            "v3"
+          ],
+          "results": [
+            "v4"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Add",
+            "params": [],
+            "passes": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "gated_delta_reference",
+      "entry": "reference",
+      "args": [
+        {
+          "value": "r0"
+        }
+      ],
+      "results": [
+        {
+          "value": "r1"
+        }
+      ],
+      "states": [],
+      "values": [
+        {
+          "id": "r0",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "r1",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        }
+      ],
+      "ops": [
+        {
+          "id": "rop0",
+          "kind": "mlx.Slice",
+          "operands": [
+            "r0"
+          ],
+          "results": [
+            "r1"
+          ],
+          "attrs": {
+            "start": [
+              0,
+              0,
+              0
+            ],
+            "stop": [
+              1,
+              1,
+              256
+            ],
+            "strides": [
+              1,
+              1,
+              1
+            ]
+          },
+          "provenance": {
+            "primitive": "Slice",
+            "params": [],
+            "passes": []
+          }
+        }
+      ]
+    }
+  ]
+}

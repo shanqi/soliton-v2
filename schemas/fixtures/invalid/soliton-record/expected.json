@@ -1,0 +1,29 @@
+{
+  "boolean-as-number.json": {
+    "path": "/trial",
+    "keyword": "type"
+  },
+  "evidence-without-level.json": {
+    "path": "",
+    "keyword": "required"
+  },
+  "non-finite-mean.json": {
+    "load": "non-finite"
+  },
+  "share-above-one.json": {
+    "path": "/shares/neural_engine",
+    "keyword": "maximum"
+  },
+  "unknown-error-code.json": {
+    "path": "/error",
+    "keyword": "enum"
+  },
+  "unknown-key.json": {
+    "path": "",
+    "keyword": "additionalProperties"
+  },
+  "unknown-kind.json": {
+    "path": "/kind",
+    "keyword": "enum"
+  }
+}

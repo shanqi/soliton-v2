@@ -1,0 +1,49 @@
+{
+  "format": "soliton-profile",
+  "format_version": 1,
+  "device": {
+    "chip": "Apple M5",
+    "ne_cores": 16,
+    "ram_gb": 24,
+    "os": "27.0.1 (26A434)"
+  },
+  "backend": "coreml",
+  "toolchain": {
+    "coremltools": "9.0"
+  },
+  "call_fixed_us": 182,
+  "bandwidth_gbps": 73,
+  "ne_min_weight_mb": 18,
+  "ne_max_function_mb": null,
+  "state_limits": {
+    "C1T_max_mb": 4,
+    "CT1_max_mb": ">=8",
+    "input_max_mb": ">=8"
+  },
+  "formats": {
+    "int8_pc": true,
+    "int4_pc": true,
+    "lut4_g16": true,
+    "int4_block_in": false,
+    "exact_affine_overhead": null
+  },
+  "kv_pattern": {
+    "8192": "blend"
+  },
+  "state_across_functions": null,
+  "weights_shared_across_functions": null,
+  "compile_limits": {
+    "function_compile_s": null,
+    "bundle_cold_load_s": null
+  },
+  "gated_delta": {
+    "decode_us_per_layer": 180,
+    "prefill_us_per_token_layer": 22
+  },
+  "probes": {
+    "EXP-0004": "sha256:c2730dbb66e16d9acda9c86d55a24596e93863b6eb1c1c6e57c30e78cb4e73e3",
+    "EXP-0005": "sha256:35380fb5d944fb379f229fb2fe5e978ca3237e2c72d0ccb384201b2b60b39d6b",
+    "EXP-0007": "sha256:10bb7ecd48d7a503aef48093f0ca2655f4f81c5952b69a8261aa4fc0b2ddf0cf",
+    "EXP-0012": "sha256:8bd2e196d701db0ab806845bb92e67b02252b04e531e575f9a9b29d3ccdb3435"
+  }
+}

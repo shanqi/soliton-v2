@@ -1,0 +1,47 @@
+{
+  "kind": "hello",
+  "run_id": "3f2a9c1e7b6d5a40",
+  "seq": 0,
+  "format": "soliton-record",
+  "format_version": 1,
+  "harness": "0.0.0",
+  "run_kind": "scored",
+  "engine": "mlx/gpu",
+  "bundle_hash": null,
+  "metrics": [
+    {
+      "name": "decode_tok_s",
+      "unit": "tok/s",
+      "direction": "maximize"
+    },
+    {
+      "name": "ttft_ms",
+      "unit": "ms",
+      "direction": "minimize"
+    }
+  ],
+  "fingerprint": {
+    "chip": "Apple M5",
+    "machine_model": "Mac17,4",
+    "cpu_cores": {
+      "performance": 4,
+      "efficiency": 6
+    },
+    "memory_bytes": 25769803776,
+    "ne_cores": 16,
+    "gpu_cores": 10,
+    "os_version": "27.0.1",
+    "os_build": "26A434",
+    "xcode": "27.2 (27B52)",
+    "power_source": "ac",
+    "low_power_mode": false,
+    "thermal_state": "nominal"
+  },
+  "toolchain": {
+    "soliton": "0.0.0",
+    "coremltools": "9.0",
+    "mlx": "0.32.4",
+    "mlx_lm": "0.32.2"
+  },
+  "placement_summary": null
+}

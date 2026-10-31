@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soliton:schema:soliton-profile:v1",
+  "title": "Soliton device profile v1 (device-profile.json)",
+  "description": "What `soliton probe` measured on one machine, OS build and toolchain; the compiler reads it for partitioning. null means not yet probed; a string such as \">=8\" is a lower bound where the probe did not reach the limit.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "format_version", "device", "backend", "toolchain", "call_fixed_us", "bandwidth_gbps",
+               "ne_min_weight_mb", "ne_max_function_mb", "state_limits", "formats", "kv_pattern",
+               "state_across_functions", "weights_shared_across_functions", "compile_limits", "gated_delta", "probes"],
+  "properties": {
+    "format": {"const": "soliton-profile"},
+    "format_version": {"const": 1},
+    "device": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chip", "ne_cores", "ram_gb", "os"],
+      "properties": {
+        "chip": {"type": "string", "minLength": 1},
+        "ne_cores": {"type": "integer", "minimum": 1},
+        "ram_gb": {"type": "integer", "minimum": 1},
+        "os": {"type": "string", "minLength": 1}
+      }
+    },
+    "backend": {"enum": ["coreml"]},
+    "toolchain": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/name"},
+      "additionalProperties": {"$ref": "#/$defs/version"}
+    },
+    "call_fixed_us": {"$ref": "#/$defs/measure"},
+    "bandwidth_gbps": {"$ref": "#/$defs/measure"},
+    "ne_min_weight_mb": {"$ref": "#/$defs/measure"},
+    "ne_max_function_mb": {"$ref": "#/$defs/measure"},
+    "state_limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["C1T_max_mb", "CT1_max_mb", "input_max_mb"],
+      "properties": {
+        "C1T_max_mb": {"$ref": "#/$defs/limit"},
+        "CT1_max_mb": {"$ref": "#/$defs/limit"},
+        "input_max_mb": {"$ref": "#/$defs/limit"}
+      }
+    },
+    "formats": {
+      "type": "object",
+      "required": ["exact_affine_overhead"],
+      "properties": {"exact_affine_overhead": {"$ref": "#/$defs/measure"}},
+      "propertyNames": {"$ref": "#/$defs/name"},
+      "additionalProperties": {"type": ["boolean", "null"]}
+    },
+    "kv_pattern": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[0-9]+$"},
+      "additionalProperties": {"enum": ["readonly_io", "state_blend", null]}
+    },
+    "state_across_functions": {"type": ["boolean", "null"]},
+    "weights_shared_across_functions": {"type": ["boolean", "null"]},
+    "compile_limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["function_compile_s", "bundle_cold_load_s"],
+      "properties": {
+        "function_compile_s": {"$ref": "#/$defs/measure"},
+        "bundle_cold_load_s": {"$ref": "#/$defs/measure"}
+      }
+    },
+    "gated_delta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decode_us_per_layer", "prefill_us_per_token_layer"],
+      "properties": {
+        "decode_us_per_layer": {"$ref": "#/$defs/measure"},
+        "prefill_us_per_token_layer": {"$ref": "#/$defs/measure"}
+      }
+    },
+    "probes": {
+      "type": "object",
+      "propertyNames": {"pattern": "^EXP-[0-9]{4}$"},
+      "additionalProperties": {"$ref": "#/$defs/sha256"}
+    }
+  },
+  "$defs": {
+    "measure": {"oneOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "null"}]},
+    "limit": {
+      "oneOf": [
+        {"type": "number", "exclusiveMinimum": 0},
+        {"type": "string", "pattern": "^>=[0-9]+(\\.[0-9]+)?$"},
+        {"type": "null"}
+      ]
+    },
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)*([+-][0-9A-Za-z.+-]+)?$"}
+  }
+}

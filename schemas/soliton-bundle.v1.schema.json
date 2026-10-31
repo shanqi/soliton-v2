@@ -1,0 +1,300 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soliton:schema:soliton-bundle:v1",
+  "title": "Soliton bundle manifest v1 (manifest.json)",
+  "description": "Describes a bundle as components joined by pipelines. Readers ignore unknown fields, except inside states, step programs and pipelines: there an unknown state kind, step op, driver or field makes the runtime refuse the bundle.",
+  "type": "object",
+  "required": ["format", "format_version", "status", "model", "backend", "fidelity", "footprint", "components",
+               "pipelines", "content_hash"],
+  "properties": {
+    "format": {"const": "soliton-bundle"},
+    "format_version": {"const": 1},
+    "status": {"enum": ["converted", "degraded"]},
+    "degraded_reasons": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+    "model": {
+      "type": "object",
+      "required": ["family", "source", "revision"],
+      "properties": {
+        "family": {"$ref": "#/$defs/name"},
+        "source": {"type": "string", "minLength": 1},
+        "revision": {"$ref": "#/$defs/revision"}
+      }
+    },
+    "backend": {
+      "type": "object",
+      "required": ["kind", "min_os"],
+      "properties": {
+        "kind": {"enum": ["coreml"]},
+        "min_os": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"enum": ["macOS", "iOS", "iPadOS"]},
+          "additionalProperties": {"$ref": "#/$defs/version"}
+        }
+      }
+    },
+    "fidelity": {
+      "type": "object",
+      "required": ["mode", "encodings"],
+      "properties": {
+        "mode": {"$ref": "#/$defs/fidelity_mode"},
+        "encodings": {"$ref": "#/$defs/bundle_path"}
+      }
+    },
+    "footprint": {
+      "type": "object",
+      "required": ["weights_bytes", "host_bytes", "state_bytes_per_token", "fixed_state_bytes"],
+      "properties": {
+        "weights_bytes": {"$ref": "#/$defs/count"},
+        "host_bytes": {"$ref": "#/$defs/count"},
+        "state_bytes_per_token": {"$ref": "#/$defs/count"},
+        "fixed_state_bytes": {"$ref": "#/$defs/count"}
+      }
+    },
+    "components": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/component"}},
+    "pipelines": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/pipeline"}},
+    "sampling_defaults": {
+      "type": "object",
+      "properties": {
+        "temperature": {"type": "number", "minimum": 0},
+        "top_p": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "top_k": {"$ref": "#/$defs/count"}
+      }
+    },
+    "content_hash": {"$ref": "#/$defs/sha256"}
+  },
+  "if": {"required": ["status"], "properties": {"status": {"const": "degraded"}}},
+  "then": {"required": ["degraded_reasons"]},
+  "$defs": {
+    "bundle_path": {"type": "string", "pattern": "^(?!/)(?!.*\\.\\.)[A-Za-z0-9_.\\-/]+$"},
+    "binding": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.\\[\\]{}*:+-]*$"},
+    "bindings": {
+      "oneOf": [
+        {"$ref": "#/$defs/binding"},
+        {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/binding"}},
+        {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+          "additionalProperties": {"$ref": "#/$defs/binding"}
+        }
+      ]
+    },
+    "component": {
+      "type": "object",
+      "required": ["name", "kind", "compute_policy", "dims", "states", "functions", "step_programs"],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "kind": {"enum": ["decoder", "encoder", "draft"]},
+        "compute_policy": {"enum": ["ne", "gpu", "cpu"]},
+        "dims": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "states": {"type": "array", "items": {"$ref": "#/$defs/state"}},
+        "functions": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/function"}},
+        "step_programs": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/name"},
+          "additionalProperties": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/step"}}
+        }
+      }
+    },
+    "state": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {"kind": {"$ref": "#/$defs/state_kind"}},
+      "allOf": [
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "kv"}}}, "then": {"$ref": "#/$defs/kv_state"}},
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "conv"}}}, "then": {"$ref": "#/$defs/conv_state"}},
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "recurrent"}}},
+         "then": {"$ref": "#/$defs/recurrent_state"}}
+      ]
+    },
+    "kv_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "layers", "shape_per_layer", "dtype", "buckets", "pattern"],
+      "properties": {
+        "kind": {"const": "kv"},
+        "layers": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0}},
+        "shape_per_layer": {"$ref": "#/$defs/shape"},
+        "dtype": {"$ref": "#/$defs/dtype"},
+        "buckets": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
+        "pattern": {"enum": ["readonly_io", "state_blend"]}
+      }
+    },
+    "conv_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "layers", "shape_per_layer", "dtype", "update"],
+      "properties": {
+        "kind": {"const": "conv"},
+        "layers": {"$ref": "#/$defs/layers"},
+        "shape_per_layer": {"$ref": "#/$defs/shape"},
+        "dtype": {"$ref": "#/$defs/dtype"},
+        "update": {"const": "overwrite"}
+      }
+    },
+    "recurrent_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "layers", "shape_per_layer", "dtype", "update", "decay"],
+      "properties": {
+        "kind": {"const": "recurrent"},
+        "layers": {"$ref": "#/$defs/layers"},
+        "shape_per_layer": {"$ref": "#/$defs/shape"},
+        "dtype": {"$ref": "#/$defs/dtype"},
+        "update": {"const": "overwrite"},
+        "decay": {"enum": ["plain", "scaled"]}
+      }
+    },
+    "function": {
+      "type": "object",
+      "required": ["package", "name", "display_name", "load", "inputs", "outputs", "planned_residency"],
+      "properties": {
+        "package": {"$ref": "#/$defs/bundle_path"},
+        "name": {"$ref": "#/$defs/name"},
+        "template": {"$ref": "#/$defs/name"},
+        "display_name": {"type": "string", "pattern": "^soliton-[0-9a-f]{8}-[a-z][a-z0-9_]*-[a-z][a-z0-9_]*-[a-z][a-z0-9_]*$"},
+        "load": {"enum": ["eager", "on_demand"]},
+        "inputs": {"type": "array", "items": {"$ref": "#/$defs/io"}},
+        "outputs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/io"}},
+        "planned_residency": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"enum": ["neural_engine", "gpu", "cpu"]},
+          "additionalProperties": {"$ref": "#/$defs/fraction"}
+        }
+      }
+    },
+    "io": {
+      "type": "object",
+      "required": ["name", "shape", "dtype", "role"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+        "shape": {"$ref": "#/$defs/shape"},
+        "dtype": {"$ref": "#/$defs/dtype"},
+        "role": {"$ref": "#/$defs/name"}
+      }
+    },
+    "step": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "enum": ["predict", "host.embedding_lookup", "host.rope_tables", "host.make_mask", "host.row_mask",
+                   "host.conv_select", "host.kv_store", "host.decay_scale", "host.logits_merge", "host.sample"]
+        }
+      },
+      "allOf": [
+        {"if": {"required": ["op"], "properties": {"op": {"const": "predict"}}}, "then": {"$ref": "#/$defs/step_predict"}},
+        {"if": {"required": ["op"], "properties": {"op": {"const": "host.rope_tables"}}},
+         "then": {"$ref": "#/$defs/step_rope_tables"}},
+        {"if": {"required": ["op"], "properties": {"op": {"const": "host.make_mask"}}},
+         "then": {"$ref": "#/$defs/step_make_mask"}},
+        {"if": {"required": ["op"], "properties": {"op": {"const": "host.kv_store"}}},
+         "then": {"$ref": "#/$defs/step_kv_store"}},
+        {"if": {"required": ["op"], "properties": {"op": {"enum": ["host.embedding_lookup", "host.row_mask",
+                                                                   "host.conv_select", "host.decay_scale",
+                                                                   "host.logits_merge", "host.sample"]}}},
+         "then": {"$ref": "#/$defs/step_io"}}
+      ]
+    },
+    "step_predict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "function", "in", "out"],
+      "properties": {
+        "op": {"const": "predict"},
+        "function": {"$ref": "#/$defs/binding"},
+        "repeat": {"type": "integer", "minimum": 1},
+        "in": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/binding"}},
+        "states": {"type": "array", "items": {"$ref": "#/$defs/binding"}},
+        "out": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/binding"}}
+      }
+    },
+    "step_rope_tables": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "partial_dims", "out"],
+      "properties": {
+        "op": {"const": "host.rope_tables"},
+        "partial_dims": {"type": "integer", "minimum": 1},
+        "out": {"$ref": "#/$defs/bindings"}
+      }
+    },
+    "step_make_mask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind", "out"],
+      "properties": {
+        "op": {"const": "host.make_mask"},
+        "kind": {"enum": ["decode", "prefill", "verify"]},
+        "out": {"$ref": "#/$defs/bindings"}
+      }
+    },
+    "step_kv_store": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "pattern", "in"],
+      "properties": {
+        "op": {"const": "host.kv_store"},
+        "pattern": {"enum": ["readonly_io", "state_blend"]},
+        "in": {"$ref": "#/$defs/bindings"}
+      }
+    },
+    "step_io": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op"],
+      "properties": {
+        "op": {"type": "string"},
+        "in": {"$ref": "#/$defs/bindings"},
+        "out": {"$ref": "#/$defs/bindings"}
+      }
+    },
+    "pipeline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "driver", "components", "host"],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "driver": {"enum": ["autoregressive"]},
+        "components": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/name"}},
+        "host": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["embedding"],
+          "properties": {
+            "embedding": {"$ref": "#/$defs/bundle_path"},
+            "rope": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["partial_dims"],
+              "properties": {
+                "partial_dims": {"type": "integer", "minimum": 1},
+                "theta": {"type": "number", "exclusiveMinimum": 0}
+              }
+            }
+          }
+        }
+      }
+    },
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)*([+-][0-9A-Za-z.+-]+)?$"},
+    "revision": {"oneOf": [{"type": "string", "pattern": "^[0-9a-f]{40}$"}, {"type": "null"}]},
+    "dtype": {"enum": ["fp32", "fp16", "bf16", "int8", "int16", "int32", "uint8", "uint32", "bool", "int4", "uint4"]},
+    "dim": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^[A-Z][A-Za-z0-9_]*$"}]},
+    "shape": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/dim"}},
+    "fraction": {"type": "number", "minimum": 0, "maximum": 1},
+    "count": {"type": "integer", "minimum": 0},
+    "state_kind": {"enum": ["kv", "conv", "recurrent"]},
+    "layers": {
+      "oneOf": [
+        {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0}},
+        {"enum": ["linear", "full", "all"]}
+      ]
+    },
+    "fidelity_mode": {"enum": ["exact", "fp16", "int4-pc", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc", "mixed"]}
+  }
+}

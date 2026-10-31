@@ -1,0 +1,38 @@
+{
+  "bad-content-hash.json": {
+    "path": "/content_hash",
+    "keyword": "pattern"
+  },
+  "degraded-without-reasons.json": {
+    "path": "",
+    "keyword": "required"
+  },
+  "shared-display-name.json": {
+    "path": "/components/0/functions/0/display_name",
+    "keyword": "pattern"
+  },
+  "unknown-driver.json": {
+    "path": "/pipelines/0/driver",
+    "keyword": "enum"
+  },
+  "unknown-field-in-pipeline.json": {
+    "path": "/pipelines/0/host/rope",
+    "keyword": "additionalProperties"
+  },
+  "unknown-field-in-state.json": {
+    "path": "/components/0/states/0",
+    "keyword": "additionalProperties"
+  },
+  "unknown-field-in-step.json": {
+    "path": "/components/0/step_programs/decode/3",
+    "keyword": "additionalProperties"
+  },
+  "unknown-state-kind.json": {
+    "path": "/components/0/states/0/kind",
+    "keyword": "enum"
+  },
+  "unknown-step-op.json": {
+    "path": "/components/0/step_programs/decode/0/op",
+    "keyword": "enum"
+  }
+}

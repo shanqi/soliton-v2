@@ -1,0 +1,13 @@
+# Environment variables, settings keys and entitlements Soliton uses, each with where it is documented.
+# tools/check_interfaces.py refuses any that is missing. Soliton's own names need no entry:
+# environment variables starting with SOLITON_ and settings keys starting with "soliton.".
+#
+# Format, one table per kind:
+#   [environment]
+#   SOME_VARIABLE = "<where it is documented: a URL, or an open-source file and tag>"
+
+[environment]
+
+[settings]
+
+[entitlements]

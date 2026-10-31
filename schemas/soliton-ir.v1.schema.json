@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soliton:schema:soliton-ir:v1",
+  "title": "Soliton IR module v1 (traced/*.ir.json and the later stages)",
+  "description": "A serialized IR module: weights index, state declarations, block templates and functions with typed values, ops, provenance and device regions. Referential integrity (operands, bindings, regions) is checked by the IR verifier, not by this schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "format_version", "stage", "metadata", "weights", "states", "templates", "functions"],
+  "properties": {
+    "format": {"const": "soliton-ir"},
+    "format_version": {"const": 1},
+    "stage": {"enum": ["traced", "raised", "lowered"]},
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["family", "model_package", "source", "mlx", "mlx_lm", "device_profile"],
+      "properties": {
+        "family": {"$ref": "#/$defs/name"},
+        "model_package": {"$ref": "#/$defs/name"},
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repo", "revision"],
+          "properties": {
+            "repo": {"type": "string", "minLength": 1},
+            "revision": {"$ref": "#/$defs/revision"}
+          }
+        },
+        "mlx": {"$ref": "#/$defs/version"},
+        "mlx_lm": {"$ref": "#/$defs/version"},
+        "device_profile": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]}
+      }
+    },
+    "weights": {"type": "array", "items": {"$ref": "#/$defs/weight"}},
+    "states": {"type": "array", "items": {"$ref": "#/$defs/state"}},
+    "templates": {"type": "array", "items": {"$ref": "#/$defs/template"}},
+    "functions": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/function"}}
+  },
+  "$defs": {
+    "ref": {"type": "string", "pattern": "^[A-Za-z_%][A-Za-z0-9_.%:\\[\\]-]*$"},
+    "weight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "path", "shape", "source_format", "target_encoding", "content_hash"],
+      "properties": {
+        "id": {"$ref": "#/$defs/ref"},
+        "path": {"type": "string", "minLength": 1},
+        "shape": {"$ref": "#/$defs/shape"},
+        "source_format": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": {"kind": {"enum": ["fp32", "fp16", "bf16"]}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "bits", "group_size"],
+              "properties": {
+                "kind": {"const": "affine"},
+                "bits": {"enum": [4, 8]},
+                "group_size": {"enum": [32, 64, 128]}
+              }
+            }
+          ]
+        },
+        "target_encoding": {
+          "oneOf": [
+            {"type": "null"},
+            {"enum": ["fp16", "exact", "int4-pc", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc"]}
+          ]
+        },
+        "content_hash": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "shape", "dtype", "capacity", "update"],
+      "properties": {
+        "name": {"$ref": "#/$defs/ref"},
+        "kind": {"$ref": "#/$defs/state_kind"},
+        "shape": {"$ref": "#/$defs/shape"},
+        "dtype": {"$ref": "#/$defs/dtype"},
+        "capacity": {"enum": ["bucketed", "fixed"]},
+        "update": {"enum": ["positional", "overwrite"]}
+      }
+    },
+    "template": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "structural_hash", "function", "weight_slots", "instances"],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "structural_hash": {"$ref": "#/$defs/sha256"},
+        "function": {"$ref": "#/$defs/ref"},
+        "weight_slots": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/ref"}},
+        "instances": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "bindings"],
+            "properties": {
+              "name": {"$ref": "#/$defs/ref"},
+              "bindings": {"type": "object", "additionalProperties": {"$ref": "#/$defs/ref"}}
+            }
+          }
+        }
+      }
+    },
+    "function": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "entry", "args", "results", "states", "values", "ops"],
+      "properties": {
+        "name": {"$ref": "#/$defs/ref"},
+        "entry": {"enum": ["decode", "prefill", "head", "verify", "block", "reference"]},
+        "args": {"type": "array", "items": {"$ref": "#/$defs/port"}},
+        "results": {"type": "array", "items": {"$ref": "#/$defs/port"}},
+        "states": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/ref"}},
+        "values": {"type": "array", "items": {"$ref": "#/$defs/value"}},
+        "ops": {"type": "array", "items": {"$ref": "#/$defs/op"}},
+        "regions": {"type": "array", "items": {"$ref": "#/$defs/region"}}
+      }
+    },
+    "port": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {"value": {"$ref": "#/$defs/ref"}, "role": {"$ref": "#/$defs/name"}}
+    },
+    "value": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "shape", "dtype", "layout"],
+      "properties": {
+        "id": {"$ref": "#/$defs/ref"},
+        "shape": {"$ref": "#/$defs/shape"},
+        "dtype": {"$ref": "#/$defs/dtype"},
+        "layout": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "role": {"$ref": "#/$defs/name"},
+        "const": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["weight"],
+              "properties": {"weight": {"$ref": "#/$defs/ref"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["inline"],
+              "properties": {"inline": {"type": ["array", "number", "boolean"]}}
+            }
+          ]
+        }
+      }
+    },
+    "op": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "operands", "results", "attrs", "provenance"],
+      "properties": {
+        "id": {"$ref": "#/$defs/ref"},
+        "kind": {"type": "string", "pattern": "^(mlx|soliton|ne|host)\\.[A-Za-z][A-Za-z0-9_]*$"},
+        "operands": {"type": "array", "items": {"$ref": "#/$defs/ref"}},
+        "results": {"type": "array", "items": {"$ref": "#/$defs/ref"}},
+        "attrs": {"type": "object"},
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["params", "passes"],
+          "properties": {
+            "primitive": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$"},
+            "params": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "passes": {"type": "array", "items": {"type": "string", "pattern": "^P[0-9]+b?$"}},
+            "source": {"type": "string", "minLength": 1}
+          }
+        },
+        "composite": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reference", "version"],
+          "properties": {
+            "reference": {"$ref": "#/$defs/ref"},
+            "version": {"type": "integer", "minimum": 1}
+          }
+        }
+      }
+    },
+    "region": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["device", "ops"],
+      "properties": {
+        "device": {"enum": ["ne", "gpu", "cpu", "host"]},
+        "ops": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/ref"}},
+        "declaration": {"type": "string", "minLength": 1}
+      },
+      "if": {"required": ["device"], "properties": {"device": {"not": {"const": "ne"}}}},
+      "then": {"required": ["declaration"]}
+    },
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)*([+-][0-9A-Za-z.+-]+)?$"},
+    "revision": {"oneOf": [{"type": "string", "pattern": "^[0-9a-f]{40}$"}, {"type": "null"}]},
+    "dtype": {"enum": ["fp32", "fp16", "bf16", "int8", "int16", "int32", "uint8", "uint32", "bool", "int4", "uint4"]},
+    "dim": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^[A-Z][A-Za-z0-9_]*$"}]},
+    "shape": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/dim"}},
+    "state_kind": {"enum": ["kv", "conv", "recurrent"]}
+  }
+}

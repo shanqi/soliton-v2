@@ -1,0 +1,18 @@
+{
+  "host-region-without-declaration.json": {
+    "path": "/functions/0/regions/1",
+    "keyword": "required"
+  },
+  "op-kind-without-namespace.json": {
+    "path": "/functions/0/ops/0/kind",
+    "keyword": "pattern"
+  },
+  "unknown-dtype.json": {
+    "path": "/functions/0/values/0/dtype",
+    "keyword": "enum"
+  },
+  "unknown-stage.json": {
+    "path": "/stage",
+    "keyword": "enum"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "progress",
+  "run_id": "3f2a9c1e7b6d5a40",
+  "seq": 6,
+  "plan_index": 1,
+  "completed": 3,
+  "message": "stopped after 3 of 5 runs"
+}

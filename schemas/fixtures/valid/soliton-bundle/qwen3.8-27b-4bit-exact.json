@@ -1,0 +1,557 @@
+{
+  "format": "soliton-bundle",
+  "format_version": 1,
+  "status": "converted",
+  "model": {
+    "family": "qwen3_5",
+    "source": "mlx-community/Qwen3.8-27B-4bit",
+    "revision": "11ffd267add98da2591d7dc680815b9f1f0eb2fb"
+  },
+  "backend": {
+    "kind": "coreml",
+    "min_os": {
+      "macOS": "15.0"
+    }
+  },
+  "fidelity": {
+    "mode": "exact",
+    "encodings": "reports/weights.json"
+  },
+  "footprint": {
+    "weights_bytes": 14400000000,
+    "host_bytes": 720000000,
+    "state_bytes_per_token": 65536,
+    "fixed_state_bytes": 79429632
+  },
+  "components": [
+    {
+      "name": "text",
+      "kind": "decoder",
+      "compute_policy": "ne",
+      "dims": {
+        "hidden": 5120,
+        "layers": 64,
+        "vocab": 248320
+      },
+      "states": [
+        {
+          "kind": "kv",
+          "layers": [
+            3,
+            7,
+            11,
+            15,
+            19,
+            23,
+            27,
+            31,
+            35,
+            39,
+            43,
+            47,
+            51,
+            55,
+            59,
+            63
+          ],
+          "shape_per_layer": [
+            1,
+            1024,
+            1,
+            "T"
+          ],
+          "dtype": "fp16",
+          "buckets": [
+            8192
+          ],
+          "pattern": "readonly_io"
+        },
+        {
+          "kind": "conv",
+          "layers": "linear",
+          "shape_per_layer": [
+            1,
+            4,
+            1,
+            10240
+          ],
+          "dtype": "fp16",
+          "update": "overwrite"
+        },
+        {
+          "kind": "recurrent",
+          "layers": "linear",
+          "shape_per_layer": [
+            1,
+            16,
+            128,
+            384
+          ],
+          "dtype": "fp16",
+          "update": "overwrite",
+          "decay": "plain"
+        }
+      ],
+      "functions": [
+        {
+          "package": "components/text/sb00.mlpackage",
+          "name": "decode_t8192",
+          "template": "superblock",
+          "display_name": "soliton-1a2b3c4d-text-sb00-decode_t8192",
+          "load": "eager",
+          "inputs": [
+            {
+              "name": "x",
+              "shape": [
+                1,
+                5120,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "hidden"
+            },
+            {
+              "name": "cos",
+              "shape": [
+                1,
+                64,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "rope"
+            },
+            {
+              "name": "sin",
+              "shape": [
+                1,
+                64,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "rope"
+            },
+            {
+              "name": "mask",
+              "shape": [
+                1,
+                8193,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "mask"
+            },
+            {
+              "name": "k_cache",
+              "shape": [
+                1,
+                1024,
+                1,
+                8192
+              ],
+              "dtype": "fp16",
+              "role": "kv"
+            },
+            {
+              "name": "v_cache",
+              "shape": [
+                1,
+                1024,
+                1,
+                8192
+              ],
+              "dtype": "fp16",
+              "role": "kv"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "h",
+              "shape": [
+                1,
+                5120,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "hidden"
+            },
+            {
+              "name": "k_new",
+              "shape": [
+                1,
+                1024,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "kv"
+            },
+            {
+              "name": "v_new",
+              "shape": [
+                1,
+                1024,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "kv"
+            }
+          ],
+          "planned_residency": {
+            "neural_engine": 1.0
+          }
+        },
+        {
+          "package": "components/text/sb00.mlpackage",
+          "name": "prefill_t8192",
+          "template": "superblock",
+          "display_name": "soliton-1a2b3c4d-text-sb00-prefill_t8192",
+          "load": "eager",
+          "inputs": [
+            {
+              "name": "x",
+              "shape": [
+                1,
+                5120,
+                1,
+                64
+              ],
+              "dtype": "fp16",
+              "role": "hidden"
+            },
+            {
+              "name": "cos",
+              "shape": [
+                1,
+                64,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "rope"
+            },
+            {
+              "name": "sin",
+              "shape": [
+                1,
+                64,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "rope"
+            },
+            {
+              "name": "mask",
+              "shape": [
+                1,
+                8256,
+                1,
+                64
+              ],
+              "dtype": "fp16",
+              "role": "mask"
+            },
+            {
+              "name": "k_cache",
+              "shape": [
+                1,
+                1024,
+                1,
+                8192
+              ],
+              "dtype": "fp16",
+              "role": "kv"
+            },
+            {
+              "name": "v_cache",
+              "shape": [
+                1,
+                1024,
+                1,
+                8192
+              ],
+              "dtype": "fp16",
+              "role": "kv"
+            },
+            {
+              "name": "row_mask",
+              "shape": [
+                1,
+                1,
+                1,
+                64
+              ],
+              "dtype": "fp16",
+              "role": "mask"
+            },
+            {
+              "name": "conv_select",
+              "shape": [
+                1,
+                67,
+                1,
+                4
+              ],
+              "dtype": "fp16",
+              "role": "mask"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "h",
+              "shape": [
+                1,
+                5120,
+                1,
+                64
+              ],
+              "dtype": "fp16",
+              "role": "hidden"
+            },
+            {
+              "name": "k_new",
+              "shape": [
+                1,
+                1024,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "kv"
+            },
+            {
+              "name": "v_new",
+              "shape": [
+                1,
+                1024,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "kv"
+            }
+          ],
+          "planned_residency": {
+            "neural_engine": 1.0
+          }
+        },
+        {
+          "package": "components/text/head_00.mlpackage",
+          "name": "head",
+          "display_name": "soliton-1a2b3c4d-text-head_00-head",
+          "load": "eager",
+          "inputs": [
+            {
+              "name": "x",
+              "shape": [
+                1,
+                5120,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "hidden"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "logits",
+              "shape": [
+                1,
+                31040,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "logits"
+            }
+          ],
+          "planned_residency": {
+            "neural_engine": 1.0
+          }
+        }
+      ],
+      "step_programs": {
+        "decode": [
+          {
+            "op": "host.embedding_lookup",
+            "out": "h0"
+          },
+          {
+            "op": "host.rope_tables",
+            "partial_dims": 64,
+            "out": [
+              "cos",
+              "sin"
+            ]
+          },
+          {
+            "op": "host.make_mask",
+            "kind": "decode",
+            "out": "mask"
+          },
+          {
+            "op": "predict",
+            "function": "sb{i}.decode_t{T}",
+            "repeat": 16,
+            "in": {
+              "x": "h{i}",
+              "cos": "cos",
+              "sin": "sin",
+              "mask": "mask",
+              "k_cache": "kv.k[{i}]",
+              "v_cache": "kv.v[{i}]"
+            },
+            "states": [
+              "conv[{3i}:{3i+3}]",
+              "recurrent[{3i}:{3i+3}]"
+            ],
+            "out": {
+              "h": "h{i+1}",
+              "k_new": "knew[{i}]",
+              "v_new": "vnew[{i}]"
+            }
+          },
+          {
+            "op": "host.kv_store",
+            "pattern": "readonly_io",
+            "in": [
+              "knew[*]",
+              "vnew[*]"
+            ]
+          },
+          {
+            "op": "predict",
+            "function": "head.shard_{j}",
+            "repeat": 8,
+            "in": {
+              "x": "h16"
+            },
+            "out": {
+              "logits": "lg{j}"
+            }
+          },
+          {
+            "op": "host.logits_merge",
+            "in": [
+              "lg*"
+            ],
+            "out": "logits"
+          },
+          {
+            "op": "host.sample",
+            "in": "logits"
+          }
+        ],
+        "prefill": [
+          {
+            "op": "host.embedding_lookup",
+            "out": "h0"
+          },
+          {
+            "op": "host.rope_tables",
+            "partial_dims": 64,
+            "out": [
+              "cos",
+              "sin"
+            ]
+          },
+          {
+            "op": "host.make_mask",
+            "kind": "prefill",
+            "out": "mask"
+          },
+          {
+            "op": "host.row_mask",
+            "out": "row_mask"
+          },
+          {
+            "op": "host.conv_select",
+            "out": "conv_select"
+          },
+          {
+            "op": "predict",
+            "function": "sb{i}.prefill_t{T}",
+            "repeat": 16,
+            "in": {
+              "x": "h{i}",
+              "cos": "cos",
+              "sin": "sin",
+              "mask": "mask",
+              "k_cache": "kv.k[{i}]",
+              "v_cache": "kv.v[{i}]",
+              "row_mask": "row_mask",
+              "conv_select": "conv_select"
+            },
+            "states": [
+              "conv[{3i}:{3i+3}]",
+              "recurrent[{3i}:{3i+3}]"
+            ],
+            "out": {
+              "h": "h{i+1}",
+              "k_new": "knew[{i}]",
+              "v_new": "vnew[{i}]"
+            }
+          },
+          {
+            "op": "host.kv_store",
+            "pattern": "readonly_io",
+            "in": [
+              "knew[*]",
+              "vnew[*]"
+            ]
+          },
+          {
+            "op": "predict",
+            "function": "head.shard_{j}",
+            "repeat": 8,
+            "in": {
+              "x": "h16"
+            },
+            "out": {
+              "logits": "lg{j}"
+            }
+          },
+          {
+            "op": "host.logits_merge",
+            "in": [
+              "lg*"
+            ],
+            "out": "logits"
+          },
+          {
+            "op": "host.sample",
+            "in": "logits"
+          }
+        ]
+      }
+    }
+  ],
+  "pipelines": [
+    {
+      "name": "chat",
+      "driver": "autoregressive",
+      "components": [
+        "text"
+      ],
+      "host": {
+        "embedding": "host/embedding",
+        "rope": {
+          "partial_dims": 64
+        }
+      }
+    }
+  ],
+  "sampling_defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20
+  },
+  "content_hash": "sha256:1e6ed65d77d6364eeaed5a745ba5c4985ae2b700dd85d7cf7f027bdf294a33fc"
+}

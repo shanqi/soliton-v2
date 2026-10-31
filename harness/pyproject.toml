@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "soliton-harness"
+version = "0.0.0"
+description = "Soliton harness: runs, measures, places and scores bundles and baselines"
+requires-python = ">=3.13,<3.14"
+# The runtime binding (runtime/python) is installed from the working tree beside this package and
+# is deliberately not declared here, so it is never resolved from a package index.
+dependencies = [
+    "mlx==0.32.4",
+    "mlx-lm==0.32.2",
+    "coremltools==9.0",
+    "numpy>=2.5,<2.6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.2,<10", "jsonschema>=4.26,<5", "pyyaml>=6.0,<7", "ruff==0.17.3"]
+
+[tool.setuptools.packages.find]
+include = ["soliton_harness", "soliton_harness.*"]

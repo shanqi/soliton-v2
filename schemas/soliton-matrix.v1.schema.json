@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soliton:schema:soliton-matrix:v1",
+  "title": "Soliton benchmark matrix v1 (harness/matrices/*.yaml)",
+  "description": "Engines x models x workloads to run; `soliton bench --matrix` expands it into a run plan with each workload's success bar before measuring. Strict, so a misspelled key fails instead of being ignored.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "format_version", "models", "engines", "workloads", "runs"],
+  "properties": {
+    "format": {"const": "soliton-matrix"},
+    "format_version": {"const": 1},
+    "models": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "pattern": "^\\S+\\.soliton/?$"}},
+    "engines": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/engine"}},
+    "workloads": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/workload"}},
+    "runs": {"type": "integer", "minimum": 3},
+    "energy": {"type": "boolean"},
+    "placement": {"type": "array", "uniqueItems": true, "items": {"enum": ["plan", "trace", "power", "counterfactual"]}},
+    "interleave": {"type": "boolean"},
+    "cooldown_s": {"type": "number", "minimum": 0},
+    "thermal_gate": {"$ref": "#/$defs/thermal_state"},
+    "success_bars": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/workload"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["metric", "minimum_ratio"],
+        "properties": {
+          "metric": {"$ref": "#/$defs/name"},
+          "minimum_ratio": {"type": "number", "exclusiveMinimum": 0}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "engine": {"enum": ["soliton/coreml/ne", "soliton/coreml/cpu", "soliton/coreml/gpu", "mlx/gpu", "coreai-recipe/gpu",
+                        "community/gpu"]},
+    "workload": {"enum": ["W1", "W1-short", "W2", "W3", "W4", "W5", "W6"]},
+    "thermal_state": {"enum": ["nominal", "fair", "serious", "critical"]}
+  }
+}

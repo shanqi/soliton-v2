@@ -10,9 +10,13 @@ usage:
   git diff --cached --name-only | python3 tools/check_names.py --denylist FILE --stdin
 """
 import argparse
+import os
 import pathlib
 import sys
 
+# Environments, build products and caches hold third-party or generated files, not the project's own text.
+SKIP_DIRS = {".git", ".venv", ".venv-lock", ".build", ".swiftpm", "DerivedData", "__pycache__", ".pytest_cache",
+             ".ruff_cache"}
 TEXT_SUFFIXES = {".md", ".py", ".swift", ".c", ".h", ".m", ".mm", ".toml", ".json", ".yaml", ".yml",
                  ".txt", ".plist", ".out", ".sh", ".cfg", ".ini", ""}
 
@@ -24,9 +28,10 @@ def candidates(root, from_stdin):
             if rel:
                 yield root / rel
     else:
-        for path in sorted(root.rglob("*")):
-            if ".git" not in path.relative_to(root).parts:
-                yield path
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for name in sorted(filenames):
+                yield pathlib.Path(dirpath) / name
 
 
 def main():

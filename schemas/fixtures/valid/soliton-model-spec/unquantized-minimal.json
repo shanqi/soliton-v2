@@ -1,0 +1,135 @@
+{
+  "format": "soliton-model-spec",
+  "format_version": 1,
+  "family": "qwen3_5",
+  "source": {
+    "repo": "tests/fixtures/qwen3_5-tiny-4bit",
+    "revision": null,
+    "config_sha256": "sha256:933152b3d361d59e972a8b7418342491264488f4a3dc81a92921f512d5663f64"
+  },
+  "toolchain": {
+    "soliton": "0.0.0",
+    "mlx": "0.32.4",
+    "mlx_lm": "0.32.2"
+  },
+  "quantization": null,
+  "fidelity_modes": [
+    "fp16"
+  ],
+  "components": [
+    {
+      "name": "text",
+      "kind": "decoder",
+      "mlx_module": "mlx_lm.models.qwen3_5",
+      "dims": {
+        "hidden": 256,
+        "layers": 4,
+        "vocab": 1024
+      },
+      "block_schedule": {
+        "pattern": [
+          "linear",
+          "linear",
+          "linear",
+          "full"
+        ],
+        "repeat": 1
+      },
+      "entry_points": [
+        {
+          "name": "decode",
+          "seq_len": 1,
+          "buckets": [
+            8192
+          ]
+        },
+        {
+          "name": "prefill",
+          "seq_len": 64,
+          "buckets": [
+            8192
+          ]
+        },
+        {
+          "name": "head",
+          "seq_len": 1
+        }
+      ],
+      "states": [
+        {
+          "kind": "kv",
+          "layers": [
+            3
+          ],
+          "tensors": [
+            "k",
+            "v"
+          ],
+          "shape_per_layer": [
+            1,
+            4,
+            "T",
+            256
+          ],
+          "dtype": "fp16",
+          "capacity": "bucketed",
+          "update": "positional"
+        },
+        {
+          "kind": "conv",
+          "layers": "linear",
+          "tensors": [
+            "window"
+          ],
+          "shape_per_layer": [
+            1,
+            3,
+            10240
+          ],
+          "dtype": "fp16",
+          "capacity": "fixed",
+          "update": "overwrite"
+        },
+        {
+          "kind": "recurrent",
+          "layers": "linear",
+          "tensors": [
+            "state"
+          ],
+          "shape_per_layer": [
+            1,
+            48,
+            128,
+            128
+          ],
+          "dtype": "fp16",
+          "capacity": "fixed",
+          "update": "overwrite"
+        }
+      ]
+    }
+  ],
+  "host_stages": [
+    "embedding_lookup",
+    "tokenizer",
+    "chat_template",
+    "sampling"
+  ],
+  "pipelines": [
+    {
+      "name": "chat",
+      "driver": "autoregressive",
+      "components": [
+        "text"
+      ]
+    }
+  ],
+  "overrides": [],
+  "markers": [],
+  "guards": [
+    "layer-types-match-interval",
+    "output-gate-swish",
+    "quantization-understood",
+    "components-match-config"
+  ]
+}

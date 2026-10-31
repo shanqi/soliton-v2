@@ -5,8 +5,10 @@
 __pycache__/
 *.py[cod]
 .venv/
+.venv-lock/
 *.egg-info/
 .pytest_cache/
+.ruff_cache/
 
 # Swift and Xcode
 .build/

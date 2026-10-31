@@ -1,0 +1,21 @@
+{
+  "infinite-gate-value.json": {
+    "load": "non-finite"
+  },
+  "negative-kl.json": {
+    "path": "/parity/logits/kl/mean",
+    "keyword": "minimum"
+  },
+  "parity-without-section.json": {
+    "path": "",
+    "keyword": "required"
+  },
+  "tf32-enabled.json": {
+    "path": "/reference/tf32",
+    "keyword": "const"
+  },
+  "unknown-oracle.json": {
+    "path": "/oracles/0/name",
+    "keyword": "enum"
+  }
+}

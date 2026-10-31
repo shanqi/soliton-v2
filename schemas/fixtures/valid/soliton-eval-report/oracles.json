@@ -1,0 +1,57 @@
+{
+  "format": "soliton-eval-report",
+  "format_version": 1,
+  "command": "oracles",
+  "bundle_hash": "sha256:1e6ed65d77d6364eeaed5a745ba5c4985ae2b700dd85d7cf7f027bdf294a33fc",
+  "harness": "0.0.0",
+  "reference": {
+    "checkpoint": "mlx-community/Qwen3.8-27B-4bit",
+    "revision": "11ffd267add98da2591d7dc680815b9f1f0eb2fb",
+    "mlx": "0.32.4",
+    "mode": "reference",
+    "device": "gpu",
+    "tf32": false,
+    "dataset": {
+      "name": "parity-documents",
+      "revision": "v1"
+    },
+    "protocol_sha256": "sha256:2ea88c7a30351b12a4dcfc06cdce2af6eab18416176466c2500cb6ef74f745bf"
+  },
+  "fingerprint": {
+    "chip": "Apple M5",
+    "machine_model": "Mac17,4",
+    "cpu_cores": {
+      "performance": 4,
+      "efficiency": 6
+    },
+    "memory_bytes": 25769803776,
+    "ne_cores": 16,
+    "gpu_cores": 10,
+    "os_version": "27.0.1",
+    "os_build": "26A434",
+    "xcode": "27.2 (27B52)",
+    "power_source": "ac",
+    "low_power_mode": false,
+    "thermal_state": "nominal"
+  },
+  "gates": [],
+  "passed": false,
+  "oracles": [
+    {
+      "name": "chunk_seam",
+      "passed": true,
+      "first_divergence": null
+    },
+    {
+      "name": "turn_seam",
+      "passed": true,
+      "first_divergence": null
+    },
+    {
+      "name": "fresh_context",
+      "passed": false,
+      "first_divergence": 17,
+      "detail": "greedy tokens diverge after a reset"
+    }
+  ]
+}

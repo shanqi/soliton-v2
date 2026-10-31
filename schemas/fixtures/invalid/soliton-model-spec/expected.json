@@ -1,0 +1,22 @@
+{
+  "missing-entry-points.json": {
+    "path": "/components/0",
+    "keyword": "required"
+  },
+  "unknown-fidelity-mode.json": {
+    "path": "/fidelity_modes/0",
+    "keyword": "enum"
+  },
+  "unknown-field.json": {
+    "path": "",
+    "keyword": "additionalProperties"
+  },
+  "unsupported-bits.json": {
+    "path": "/quantization/bits",
+    "keyword": "enum"
+  },
+  "wrong-format.json": {
+    "path": "/format",
+    "keyword": "const"
+  }
+}

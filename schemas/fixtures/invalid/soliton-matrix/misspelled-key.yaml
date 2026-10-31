@@ -1,0 +1,13 @@
+format: soliton-matrix
+format_version: 1
+models: [qwen3.8-27b-4bit-exact.soliton]
+engines: [soliton/coreml/ne, mlx/gpu]
+worklaods: [W1, W2, W3, W6]
+runs: 5
+energy: true                 # needs root for powermetrics; recorded as unavailable otherwise
+placement: [plan, trace]     # evidence levels, collected in separate diagnostic runs
+interleave: true
+cooldown_s: 60
+thermal_gate: fair
+success_bars:
+  W1: {metric: decode_tok_s, minimum_ratio: 1.0}

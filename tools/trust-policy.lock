@@ -1,0 +1,14 @@
+{
+  "format": "soliton-trust-lock",
+  "format_version": 1,
+  "approved_by": "initial lock, pending maintainer review",
+  "approved_on": "2026-10-31",
+  "files": {
+    "tasks/README.md": "sha256:ca9efa08222ecc5a6a04b6f42d5b5251a62bca206d10123ef0073a2f576dab82",
+    "tasks/m1-qwen38-27b-4bit-exact/OBJECTIVE.md": "sha256:37559c75f4450bfbb8901b1a36c3c51f25ff51c975fdc4189d9670524d46cda1",
+    "tasks/m1-qwen38-27b-4bit-exact/objectives.toml": "sha256:a179fd87dc6ebf99d34d76256642c72f5f0fd7dbccbb5049e2cf016b5e3a379a",
+    "tasks/m1-qwen38-27b-4bit-exact/reference/meta.json": "sha256:0bfbcfaf382e110345f87338ef56d7742409c77566f0f348e0adb2057ba37dfb",
+    "tasks/m1-qwen38-27b-4bit-exact/task.toml": "sha256:63b791246574c6524d8322c8f6972d0a1c74e36136cfe0fe760441dbc4249ea7",
+    "tools/check_trust_policy.py": "sha256:00edd63edca09f26a8f9530b13876ca9d95ae5589c08fe456e8d0667f8930fdf"
+  }
+}

@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soliton:schema:soliton-eval-report:v1",
+  "title": "Soliton evaluation report v1 (output of soliton eval)",
+  "description": "One report per `soliton eval` command: the reference it was judged against, the machine, the gates with their values, and the command's measurements. Loaders reject non-finite numbers.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "format_version", "command", "bundle_hash", "harness", "reference", "fingerprint", "gates",
+               "passed"],
+  "properties": {
+    "format": {"const": "soliton-eval-report"},
+    "format_version": {"const": 1},
+    "command": {"enum": ["refs", "parity", "oracles", "long"]},
+    "bundle_hash": {"$ref": "#/$defs/sha256"},
+    "harness": {"$ref": "#/$defs/version"},
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checkpoint", "revision", "mlx", "mode", "device", "tf32", "dataset", "protocol_sha256"],
+      "properties": {
+        "checkpoint": {"type": "string", "minLength": 1},
+        "revision": {"$ref": "#/$defs/revision"},
+        "mlx": {"$ref": "#/$defs/version"},
+        "mode": {"const": "reference"},
+        "device": {"enum": ["gpu", "cpu"]},
+        "tf32": {"const": false},
+        "dataset": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "revision"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "revision": {"type": "string", "minLength": 1}
+          }
+        },
+        "protocol_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "fingerprint": {"$ref": "#/$defs/fingerprint"},
+    "gates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "op", "threshold", "value", "passed"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z][a-z0-9_.]*$"},
+          "op": {"enum": ["<=", ">=", "=="]},
+          "threshold": {"type": "number"},
+          "value": {"type": ["number", "null"]},
+          "passed": {"type": "boolean"}
+        }
+      }
+    },
+    "passed": {"type": "boolean"},
+    "refs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entries"],
+      "properties": {
+        "entries": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "key", "path"],
+            "properties": {
+              "kind": {"enum": ["logits", "boundaries", "greedy"]},
+              "key": {"$ref": "#/$defs/sha256"},
+              "path": {"type": "string", "minLength": 1}
+            }
+          }
+        }
+      }
+    },
+    "parity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["positions", "boundaries", "logits"],
+      "properties": {
+        "positions": {"type": "integer", "minimum": 1},
+        "boundaries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "cosine", "psnr_db", "max_abs_error"],
+            "properties": {
+              "name": {"type": "string", "minLength": 1},
+              "cosine": {"type": "number", "minimum": -1, "maximum": 1},
+              "psnr_db": {"type": "number"},
+              "max_abs_error": {"type": "number", "minimum": 0}
+            }
+          }
+        },
+        "logits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kl", "top1", "top5_overlap", "delta_p", "near_ties"],
+          "properties": {
+            "kl": {"$ref": "#/$defs/distribution"},
+            "top1": {"$ref": "#/$defs/fraction"},
+            "top5_overlap": {"$ref": "#/$defs/fraction"},
+            "delta_p": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["mean", "max"],
+              "properties": {
+                "mean": {"type": "number", "minimum": 0},
+                "max": {"type": "number", "minimum": 0}
+              }
+            },
+            "near_ties": {"$ref": "#/$defs/count"}
+          }
+        }
+      }
+    },
+    "oracles": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "passed", "first_divergence"],
+        "properties": {
+          "name": {"enum": ["greedy_pins", "teacher_forced_top1", "determinism", "fresh_context", "chunk_seam", "turn_seam",
+                            "sentinel_echo", "known_answers"]},
+          "passed": {"type": "boolean"},
+          "first_divergence": {"type": ["integer", "null"], "minimum": 0},
+          "detail": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "long": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bands"],
+      "properties": {
+        "bands": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["start", "end", "positions", "kl_mean", "top1"],
+            "properties": {
+              "start": {"$ref": "#/$defs/count"},
+              "end": {"type": "integer", "minimum": 1},
+              "positions": {"type": "integer", "minimum": 1},
+              "kl_mean": {"type": "number", "minimum": 0},
+              "top1": {"$ref": "#/$defs/fraction"}
+            }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {"if": {"required": ["command"], "properties": {"command": {"const": "refs"}}}, "then": {"required": ["refs"]}},
+    {"if": {"required": ["command"], "properties": {"command": {"const": "parity"}}}, "then": {"required": ["parity"]}},
+    {"if": {"required": ["command"], "properties": {"command": {"const": "oracles"}}}, "then": {"required": ["oracles"]}},
+    {"if": {"required": ["command"], "properties": {"command": {"const": "long"}}}, "then": {"required": ["long"]}}
+  ],
+  "$defs": {
+    "distribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mean", "p50", "p90", "p99", "p99_9"],
+      "properties": {
+        "mean": {"type": "number", "minimum": 0},
+        "p50": {"type": "number", "minimum": 0},
+        "p90": {"type": "number", "minimum": 0},
+        "p99": {"type": "number", "minimum": 0},
+        "p99_9": {"type": "number", "minimum": 0}
+      }
+    },
+    "fingerprint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chip", "machine_model", "cpu_cores", "memory_bytes", "ne_cores", "gpu_cores", "os_version", "os_build",
+                   "xcode", "power_source", "low_power_mode", "thermal_state"],
+      "properties": {
+        "chip": {"type": "string", "minLength": 1},
+        "machine_model": {"type": "string", "minLength": 1},
+        "cpu_cores": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["performance", "efficiency"],
+          "properties": {
+            "performance": {"$ref": "#/$defs/count"},
+            "efficiency": {"$ref": "#/$defs/count"}
+          }
+        },
+        "memory_bytes": {"type": "integer", "minimum": 1},
+        "ne_cores": {"type": ["integer", "null"], "minimum": 1},
+        "gpu_cores": {"type": ["integer", "null"], "minimum": 1},
+        "os_version": {"$ref": "#/$defs/version"},
+        "os_build": {"type": "string", "pattern": "^[0-9A-Za-z]+$"},
+        "xcode": {"type": ["string", "null"], "minLength": 1},
+        "power_source": {"enum": ["ac", "battery"]},
+        "low_power_mode": {"type": "boolean"},
+        "thermal_state": {"$ref": "#/$defs/thermal_state"}
+      }
+    },
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)*([+-][0-9A-Za-z.+-]+)?$"},
+    "revision": {"oneOf": [{"type": "string", "pattern": "^[0-9a-f]{40}$"}, {"type": "null"}]},
+    "fraction": {"type": "number", "minimum": 0, "maximum": 1},
+    "count": {"type": "integer", "minimum": 0},
+    "thermal_state": {"enum": ["nominal", "fair", "serious", "critical"]}
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "kind": "evidence",
+  "run_id": "3f2a9c1e7b6d5a40",
+  "seq": 4,
+  "source": "instruments",
+  "engine": "soliton/coreml/ne",
+  "function": "soliton-1a2b3c4d-text-sb00-decode_t8192",
+  "shares": {
+    "neural_engine": 0.98,
+    "gpu": 0.0,
+    "cpu": 0.02
+  },
+  "counts": {
+    "calls": 100,
+    "ne_intervals": 100,
+    "gpu_intervals": 0,
+    "cpu_segments": 0
+  },
+  "efficiency": 0.5,
+  "artifacts": [
+    "traces/diagnostic.trace"
+  ]
+}
