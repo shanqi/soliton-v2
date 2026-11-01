@@ -28,6 +28,7 @@ def test_the_decode_blocks_raise_into_their_semantic_ops(traced):
     assert linear["soliton.l2_norm"] == 2 and linear["soliton.rms_norm"] == 2
     assert linear["soliton.residual_add"] == 2 and linear["soliton.gated_delta"] == 1
     assert linear["soliton.linear"] == 5                       # qkv, z, a, b and the output projection
+    assert linear["soliton.causal_conv1d"] == 1 and "mlx.Convolution" not in linear
     full = census(after, "block_full")
     assert full["soliton.attention"] == 1 and full["soliton.kv_write"] == 2 and full["soliton.rope"] == 2
     assert full["soliton.linear"] == 4 and full["soliton.glu_mlp"] == 1 and full["soliton.rms_norm"] == 4
@@ -43,3 +44,13 @@ def test_mlx_s_decomposed_attention_raises_like_the_fused_one(traced):
     assert "mlx.Softmax" in census(before, "block_full")
     full = census(raising.run(before), "block_full")
     assert full["soliton.attention"] == 1 and "mlx.Softmax" not in full and "mlx.Matmul" not in full, full
+
+
+def test_a_padded_prefill_s_conv_window_raises_with_its_lengths(traced):
+    """At prefill the next window is gathered at mlx-lm's `lengths`; the index arithmetic is checked by running it,
+    so the raised conv takes the lengths as its fourth operand."""
+    after = raising.run(canonicalize.run(traced["prefill"][0]))
+    f = after.function("block_linear")
+    (conv,) = [op for op in f.ops if op.kind == "soliton.causal_conv1d"]
+    lengths = next(p.value for p in f.args if p.role == "lengths")
+    assert conv.operands[3] == lengths and "mlx.GatherAxis" not in census(after, "block_linear")

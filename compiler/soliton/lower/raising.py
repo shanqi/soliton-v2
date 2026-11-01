@@ -14,13 +14,14 @@ when nothing else reads them.
 | `linear_down(silu(linear_gate(x)) · linear_up(x))` | `soliton.glu_mlp` |
 | `silu(z) · rms_norm(y, w)`, with mlx-lm's casts | `soliton.gated_rms_norm` |
 | `ScaledDotProductAttention(q, k, v, mask)`, or MLX's decomposed fallback for it | `soliton.attention` |
+| `silu(conv([window; x]))` depthwise, with the next window sliced or gathered by `lengths` | `soliton.causal_conv1d` |
 | `x + y` where y is a block's projection output | `soliton.residual_add` |
 
 The interpreter runs a raised op and its pattern with nearly the same arithmetic (l2_norm rescales ε, the fallback
 scales q before its product rather than after), so the check is fp32 tolerance."""
 import math
 
-from soliton import ir
+from soliton import interp, ir
 
 from .rewrite import consistent, stamp, substitute
 
@@ -237,6 +238,86 @@ def decomposed_attention(g, op):
     return candidate if inferred == [(tuple(g.values[op.results[0]].shape), g.values[op.results[0]].dtype)] else None
 
 
+def _subgraph(g, v, inputs):
+    """The ops computing v from `inputs` and inline constants, as a function of them; None when v reads anything
+    else (another argument, a weight or a composite)."""
+    needed, stack = set(), [v]
+    while stack:
+        u = stack.pop()
+        value = g.values[u]
+        if u in inputs or (value.const is not None and value.weight is None):
+            continue
+        op = g.producer.get(u)
+        if op is None or op.composite is not None:
+            return None
+        if op.id not in needed:
+            needed.add(op.id)
+            stack.extend(op.operands)
+    ops = [op for op in g.f.ops if op.id in needed]
+    used = {o for op in ops for o in (*op.operands, *op.results)} | set(inputs)
+    return ir.Function("index", "block", [ir.Port(i) for i in inputs], [ir.Port(v)], [],
+                       [g.values[u] for u in sorted(used)], ops)
+
+
+def _selects_by_lengths(g, index, lengths, rows, taps):
+    """Whether `index` holds, for every real length n, rows clip(n, 0, rows) + 0 … taps − 2: mlx-lm's next conv window
+    of a padded chunk. Checked by running its subgraph for lengths around the chunk's ends."""
+    f = _subgraph(g, index, [lengths])
+    if f is None:
+        return False
+    module = ir.Module("traced", {}, [f])
+    for n in sorted({0, 1, rows // 2, rows - 1, rows, rows + 2}):
+        got = interp.run(module, "index", {lengths: interp.cast([n], "int32")})[index]
+        want = min(max(n, 0), rows) + interp.cast(list(range(taps - 1)), "int32")
+        if got.ndim != 3 or not (got == want[None, :, None]).all():
+            return False
+    return True
+
+
+def causal_conv1d(g, op):
+    """mlx-lm's DeltaNet conv: [window; x] by a depthwise causal kernel, SiLU, and the next window, which is the last
+    taps − 1 rows (a slice) or, with mlx-lm's `lengths`, those ending at the real length (a gather)."""
+    if op.kind != "mlx.Multiply":
+        return None
+    conv_out = None
+    for a, b in (op.operands, op.operands[::-1]):
+        sig = g.made_by(b, "mlx.Sigmoid")
+        if sig is not None and sig.operands[0] == a and g.made_by(a, "mlx.Convolution") is not None:
+            conv_out = a
+    conv = g.made_by(conv_out, "mlx.Convolution") if conv_out is not None else None
+    if conv is None or not g.weight(conv.operands[1]):
+        return None
+    cat = g.made_by(conv.operands[0], "mlx.Concatenate")
+    w = g.values[conv.operands[1]]
+    if cat is None or cat.attrs["axis"] != 1 or len(cat.operands) != 2 or conv.attrs["groups"] != w.shape[0] or \
+            [conv.attrs[k] for k in ("strides", "padding_lo", "padding_hi", "kernel_dilation")] != [[1], [0], [0], [1]]:
+        return None
+    window, x = cat.operands
+    taps, rows = w.shape[1], g.values[x].shape[1]
+    if g.values[window].shape[1] != taps - 1:
+        return None
+    readers = [r for r in g.readers.get(cat.results[0], []) if r is not conv]
+    if len(readers) != 1:
+        return None
+    nxt, extra = readers[0], []
+    if nxt.kind == "mlx.Slice":
+        shape = g.values[cat.results[0]].shape
+        if nxt.attrs["start"] != [0, rows, 0] or nxt.attrs["stop"] != list(shape) or nxt.attrs["strides"] != [1, 1, 1]:
+            return None
+    elif nxt.kind == "mlx.GatherAxis" and nxt.attrs["axis"] == 1:
+        lengths = next((p.value for p in g.f.args if p.role == "lengths"), None)
+        if lengths is None or not _selects_by_lengths(g, nxt.operands[1], lengths, rows, taps):
+            return None
+        extra = [lengths]
+    else:
+        return None
+    if any(g.f.ops.index(r) < g.f.ops.index(op) for r in g.readers.get(nxt.results[0], [])):
+        return None
+    raised = _op(op, "soliton.causal_conv1d", [x, window, conv.operands[1], *extra], {"activation": "silu"},
+                 [op.results[0], nxt.results[0]])
+    return raised, nxt
+
+
 def residual_add(g, op):
     if op.kind != "mlx.Add":
         return None
@@ -250,15 +331,23 @@ def residual_add(g, op):
 
 
 SINGLE = [linear, rms_norm, rope, kv_write]
-COMPOSED = [l2_norm, glu_mlp, gated_rms_norm, attention, decomposed_attention, residual_add]
+COMPOSED = [l2_norm, glu_mlp, gated_rms_norm, attention, decomposed_attention, causal_conv1d, residual_add]
 
 
 def sweep(f, patterns):
+    """One pass of `patterns` over f's ops. A pattern returns the raised op, or (raised op, an op whose results it
+    also defines, which then goes)."""
     g = Graph(f)
-    ops = []
+    ops, dropped = [], set()
     for op in f.ops:
+        if op.id in dropped:
+            continue
         for pattern in patterns:
             raised = pattern(g, op)
+            if isinstance(raised, tuple):
+                raised, gone = raised
+                dropped.add(gone.id)
+                ops = [o for o in ops if o.id != gone.id]
             if raised is not None:
                 op = raised
                 break
