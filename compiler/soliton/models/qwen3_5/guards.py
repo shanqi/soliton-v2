@@ -8,7 +8,6 @@ import copy
 import dataclasses
 import functools
 import json
-from types import SimpleNamespace
 
 import mlx.core as mx
 from mlx_lm import utils
@@ -68,6 +67,13 @@ def effective(config):
     """The text settings as mlx-lm builds them: TextModelArgs from the text config, with its defaults and its
     derivations (head_dim, and the RoPE settings taken from rope_parameters)."""
     return qwen3_5.TextModelArgs.from_dict(copy.deepcopy(text(config)))
+
+
+def as_read(value):
+    """A config value as mlx-lm compares it: a RoPE dict's `rope_type` is its `type`; other values unchanged."""
+    if isinstance(value, dict) and "rope_type" in value and "type" not in value:
+        return {("type" if k == "rope_type" else k): v for k, v in value.items()}
+    return value
 
 
 def config_levels(config):
@@ -131,7 +137,7 @@ def rope(config, checkpoint):
     kind = scaling.get("type", scaling.get("rope_type", "default"))
     if kind not in ROPE_TYPES:
         return f"rope type {kind!r} is not one of {', '.join(ROPE_TYPES)}"
-    stale = [k for k in ROPE_KEYS if k in t and t[k] != getattr(a, k)]
+    stale = [k for k in ROPE_KEYS if t.get(k) is not None and as_read(t[k]) != as_read(getattr(a, k))]
     if stale:
         return (f"{', '.join(stale)} at the text level differ from what mlx-lm uses "
                 f"({', '.join(f'{k} = {getattr(a, k)!r}' for k in stale)}, from rope_parameters)")
@@ -178,10 +184,30 @@ def quantization(config, checkpoint):
     return None
 
 
+class TensorHeader:
+    """A tensor known by its header alone: enough for mlx-lm's sanitize (renaming, moving the conv axis, shifting
+    norms) and for its quantization inference."""
+
+    def __init__(self, shape, dtype):
+        self.shape, self.dtype = tuple(shape), dtype
+
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    def moveaxis(self, source, destination):
+        dims = list(self.shape)
+        dims.insert(destination, dims.pop(source))
+        return TensorHeader(dims, self.dtype)
+
+    def __add__(self, other):
+        return self
+
+
 def quantized_layers(config, checkpoint):
-    """{module path: its quantization settings, or False} as mlx-lm's loader decides them: the config's entry for the
-    path, else, where the checkpoint has the layer's scales, the settings mlx-lm infers from its tensors. Empty
-    without tensors."""
+    """{module path: its quantization settings, or False} as mlx-lm's loader decides them, over the tensor names its
+    sanitize gives: the config's entry for the path; else, where the checkpoint has the layer's scales, the settings
+    mlx-lm infers from its tensors; else False for a quantizable layer stored unquantized. Empty without tensors."""
     if not checkpoint.tensors:
         return {}
     shapes = tuple(sorted((k, v[0], tuple(v[1])) for k, v in checkpoint.tensors.items()))
@@ -192,14 +218,17 @@ def quantized_layers(config, checkpoint):
 def _quantized_layers(config_json, shapes):
     config = json.loads(config_json)
     q = config.get("quantization") or {}
-    tensors = {name: SimpleNamespace(shape=shape, dtype=SAFETENSORS_DTYPES.get(dtype)) for name, dtype, shape in shapes}
     model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(copy.deepcopy(config)))     # lazy: no weights are made
+    headers = {name: TensorHeader(shape, SAFETENSORS_DTYPES.get(dtype)) for name, dtype, shape in shapes}
+    tensors = model.sanitize(headers)                          # the names mlx-lm's loader quantizes by
     found = []
     for path, module in model.named_modules():
         if path in q:
             found.append((path, q[path]))
         elif hasattr(module, "to_quantized") and f"{path}.scales" in tensors:
             found.append((path, utils.infer_quant_config(path, module, tensors)))
+        elif hasattr(module, "to_quantized") and f"{path}.weight" in tensors:
+            found.append((path, False))
     return tuple(found)
 
 
@@ -217,8 +246,12 @@ def outer_copies(config, checkpoint):
     equal the value mlx-lm uses."""
     if "text_config" not in config:
         return None
-    a = effective(config)
-    differ = sorted(k for k in config if k in TEXT_FIELDS - {"model_type"} and config[k] != getattr(a, k))
+    t, a = text(config), effective(config)
+
+    def used(k):                      # the text config's own value, or the one mlx-lm derives when it has none
+        return t[k] if t.get(k) is not None else getattr(a, k)
+    differ = sorted(k for k in config if k in TEXT_FIELDS - {"model_type"} and config[k] is not None
+                    and as_read(config[k]) != as_read(used(k)))
     return (f"{', '.join(differ)} outside text_config differ from the text model's values, which mlx-lm uses"
             if differ else None)
 

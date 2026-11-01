@@ -1,9 +1,10 @@
 """Parity of the qwen3_5 overrides against the stock mlx-lm code, in float32 with TF32 off (03-model-packages.md):
 each changes how the model computes, never what it is used for, and makes it capturable. On the GPU the stock
-recurrence is mlx-lm's Metal kernel (the generic one at the tiny model's Dk = 32, the packed one at the 27B's 128),
-and the override its pure-ops path. At padded positions of a masked call the kernel writes zeros while the ops path
-returns the readout of the kept state; padded rows' outputs are never used (06-state.md), so parity is judged at
-the real positions and on the states."""
+recurrence is one of mlx-lm's Metal kernels, the override its pure-ops path: the generic kernel for the tiny model's
+Dk = 32, the packed kernel for unmasked calls at the 27B's Dk = 128 (every decode step and full prefill chunk), and
+the masked kernel for a padded call. At padded positions the masked kernel writes zeros while the ops path returns
+the readout of the kept state; padded rows' outputs are never used (06-state.md), so a masked call's parity is
+judged at the real positions and on the states."""
 import json
 import os
 import pathlib
@@ -69,7 +70,7 @@ def tiny_parity():
 
 def real_parity(directory):
     """Layer 0 of the 27B with its checkpoint weights: mlx-lm's layer on the stock path against the override, over a
-    right-padded prompt."""
+    full prompt (the packed kernel) and a right-padded one (the masked kernel)."""
     import mlx.nn as nn
 
     config = json.loads((pathlib.Path(directory) / "config.json").read_text())
@@ -82,17 +83,21 @@ def real_parity(directory):
     layer.eval()
     x = mx.array(np.random.default_rng(0).standard_normal((1, 6, layer.hidden_size)).astype(np.float32))
 
-    def run():
+    def run(length):
         cache = ArraysCache(size=2)
-        cache.prepare(lengths=[4])
+        if length is not None:
+            cache.prepare(lengths=[length])
         out = layer(x, cache.make_mask(6), cache)
-        return np.array(out[:, :4]), np.array(cache[0]), np.array(cache[1])
+        return np.array(out[:, :length]), np.array(cache[0]), np.array(cache[1])
 
-    stock = run()
-    with installed(PURE_OPS):
-        pure = run()
-    return {"max_abs": max(float(np.abs(a - b).max()) for a, b in zip(stock, pure, strict=True)),
-            "max_out": float(np.abs(stock[0]).max())}
+    result = {}
+    for name, length in (("full", None), ("padded", 4)):
+        stock = run(length)
+        with installed(PURE_OPS):
+            pure = run(length)
+        result[f"max_abs_{name}"] = max(float(np.abs(a - b).max()) for a, b in zip(stock, pure, strict=True))
+        result[f"max_out_{name}"] = float(np.abs(stock[0]).max())
+    return result
 
 
 def in_fresh_process(*args):
@@ -118,21 +123,30 @@ def test_pure_ops_recurrence():
 
 
 @needs_metal
-@pytest.mark.parametrize("head_dim", [32, 128])
-def test_the_recurrence_with_a_mask_agrees_where_it_is_used(head_dim):
-    """The kernels (generic at Dk = 32, packed at the 27B's 128) against the ops path, on a padded call."""
+@pytest.mark.parametrize("head_dim, masked, kernel", [(32, False, "gated_delta_step_"), (128, False, "packed_btree"),
+                                                      (32, True, "step_mask"), (128, True, "step_mask")])
+def test_each_recurrence_kernel_agrees_with_the_ops_path(head_dim, masked, kernel):
+    """Every Metal kernel the family runs, named from the export so a dispatch change cannot skip one, against the
+    ops path: all positions of a full call, the real positions and the state of a padded one."""
     r = np.random.default_rng(1)
     q, k = (mx.array((r.standard_normal((1, 6, 2, head_dim)) * 0.1).astype(np.float32)) for _ in range(2))
     v = mx.array(r.standard_normal((1, 6, 6, head_dim)).astype(np.float32))
     a, b = (mx.array(r.standard_normal((1, 6, 6)).astype(np.float32)) for _ in range(2))
     a_log, dt_bias = mx.array(r.uniform(-1, 1, 6).astype(np.float32)), mx.array(r.uniform(0, 1, 6).astype(np.float32))
     state = mx.array((r.standard_normal((1, 6, head_dim, head_dim)) * 0.1).astype(np.float32))
-    mask = mx.array([[True] * 4 + [False] * 2])
+    mask = mx.array([[True] * 4 + [False] * 2]) if masked else None
+    events = []
+    mx.export_function(events.append, lambda *t: gated_delta_update(*t, mask, use_kernel=True), q, k, v, a, b, a_log,
+                       dt_bias, state)
+    names = [str(e["arguments"][0]) for e in events if e.get("type") == "primitive" and e["name"] == "CustomKernel"]
+    assert len(names) == 1 and kernel in names[0], names
+    real = 4 if masked else 6
     y_k, s_k = gated_delta_update(q, k, v, a, b, a_log, dt_bias, state, mask, use_kernel=True)
     y_o, s_o = gated_delta_update(q, k, v, a, b, a_log, dt_bias, state, mask, use_kernel=False)
-    np.testing.assert_allclose(np.array(y_k[:, :4]), np.array(y_o[:, :4]), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.array(y_k[:, :real]), np.array(y_o[:, :real]), rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(np.array(s_k), np.array(s_o), rtol=1e-5, atol=1e-6)
-    assert float(mx.abs(y_k[:, 4:]).max()) == 0.0                          # the kernel's padded rows: zeros
+    if masked:
+        assert float(mx.abs(y_k[:, real:]).max()) == 0.0                   # the masked kernel's padded rows: zeros
 
 
 @needs_metal
@@ -146,7 +160,8 @@ def test_pure_ops_recurrence_on_real_weights():
     if json.loads((directory / "config.json").read_text()) != real("qwen3.8-27b-4bit"):
         pytest.skip(f"the cached {REAL} is another revision than the vendored config")
     result = in_fresh_process("real", str(directory))
-    assert result["max_abs"] <= 1e-5 * max(1.0, result["max_out"]), result
+    for name in ("full", "padded"):
+        assert result[f"max_abs_{name}"] <= 1e-5 * max(1.0, result[f"max_out_{name}"]), result
 
 
 def test_no_contiguous():

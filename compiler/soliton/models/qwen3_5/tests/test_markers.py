@@ -136,6 +136,8 @@ def test_calls_outside_the_composite_are_refused_during_capture():
             qwen3_5.gated_delta_update(*args, allow_neg_eigval=True)
         with pytest.raises(MarkerError, match="unexpected keyword"):
             qwen3_5.gated_delta_update(*args, chunk=16)
+        with pytest.raises(MarkerError, match="lower_bound=array"):
+            qwen3_5.gated_delta_update(*args, lower_bound=mx.array(-5.0))
         y, state = qwen3_5.gated_delta_update(*args, use_kernel=False)     # use_kernel changes how only
         assert bool(mx.isnan(y).all()) and bool(mx.isnan(state).all())      # never evaluate a marker: it is NaN
 

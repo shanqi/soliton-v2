@@ -5,6 +5,7 @@ import contextlib
 import difflib
 import hashlib
 import json
+import os
 import pathlib
 import re
 from collections.abc import Callable
@@ -97,12 +98,21 @@ def read_checkpoint(directory):
     return Checkpoint(files, {name: (t[1], t[2]) for name, t in WeightStore(d).tensors.items()})
 
 
+def read_config(directory):
+    """config.json's bytes and object; ValueError when it is not a JSON object."""
+    path = pathlib.Path(directory) / "config.json"
+    data = path.read_bytes()
+    config = json.loads(data)
+    if not isinstance(config, dict):
+        raise ValueError(f"{path} holds a JSON {type(config).__name__}, not an object")
+    return data, config
+
+
 def author(directory, family=None):
     """The ModelSpec of the checkpoint in `directory`; GuardError when the family refuses it, ValueError when its
-    config.json is not JSON."""
+    config.json is not a JSON object."""
     directory = pathlib.Path(directory)
-    config_bytes = (directory / "config.json").read_bytes()
-    config = json.loads(config_bytes)
+    config_bytes, config = read_config(directory)
     family = family or resolve(config)
     checkpoint = read_checkpoint(directory)
     passed = check_guards(family.name, family.all_guards(), config, checkpoint)
@@ -124,12 +134,13 @@ def sha256_file(path):
 
 
 def file_digest(path):
-    """A file's sha256: a Hugging Face cache stores each large file as a blob named by its sha256, so a snapshot link
-    to such a blob gives it without reading the file."""
+    """A file's sha256: a Hugging Face cache stores each large file as a blob named by its sha256, so a snapshot's
+    link to such a blob (the first hop: the blob may link on into a shared store) gives it without reading the file."""
     path = pathlib.Path(path)
-    target = path.resolve()
-    if path.is_symlink() and target.parent.name == "blobs" and SHA256.fullmatch(target.name):
-        return "sha256:" + target.name
+    if path.is_symlink():
+        first = pathlib.Path(os.readlink(path))
+        if first.parent.name == "blobs" and SHA256.fullmatch(first.name):
+            return "sha256:" + first.name
     return sha256_file(path)
 
 
@@ -152,7 +163,7 @@ def write_authored(directory, work, family=None):
     with its target, reason and parity test; source.json, the checkpoint's repo, revision, file hashes, host files,
     license and MLX definition. Returns the ModelSpec; FileNotFoundError when a host file is missing."""
     directory, out = pathlib.Path(directory), pathlib.Path(work) / "authored"
-    family = family or resolve(json.loads((directory / "config.json").read_bytes()))
+    family = family or resolve(read_config(directory)[1])
     spec = author(directory, family)
     host = family.host_files(directory) if family.host_files else {}
     out.mkdir(parents=True, exist_ok=True)

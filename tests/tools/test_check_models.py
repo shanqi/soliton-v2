@@ -81,6 +81,16 @@ def test_every_module_of_the_package_is_read(tool, tree):
     assert "spec.py:2: Guard without a literal name" in out
 
 
+def test_a_parity_test_named_by_a_constant_is_read(tool, tree):
+    named = 'REF = "compiler/soliton/models/fam/tests/test_overrides.py::test_swap"\n' + OVERRIDES.replace(
+        'f"{TESTS}/test_overrides.py::test_swap"', "REF")
+    code, out = problems(tool, package(tree, **{"overrides.py": named}))
+    assert code == 0, out
+    unreadable = OVERRIDES.replace('f"{TESTS}/test_overrides.py::test_swap"', "make_ref()")
+    code, out = problems(tool, package(tree, **{"overrides.py": unreadable}))
+    assert code == 1 and "an expression this check cannot read" in out
+
+
 def test_a_declaration_without_a_parity_test_and_missing_files(tool, tree):
     root = package(tree, **{"overrides.py": 'OVERRIDES = [Override("swap", "why", module, "f", replace)]\n'})
     (root / PACKAGE / "host.py").unlink()

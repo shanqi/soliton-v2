@@ -24,12 +24,22 @@ class WeightError(KeyError):
 
 
 def _tensors(path):
-    """The safetensors header of one file: {name: (dtype, shape, start, end)} with absolute byte offsets."""
-    with open(path, "rb") as f:
-        (n,) = struct.unpack("<Q", f.read(8))
-        header = json.loads(f.read(n))
-    return {name: (t["dtype"], tuple(t["shape"]), 8 + n + t["data_offsets"][0], 8 + n + t["data_offsets"][1])
-            for name, t in header.items() if name != "__metadata__"}
+    """The safetensors header of one file: {name: (dtype, shape, start, end)} with absolute byte offsets; ValueError
+    when the file is not safetensors (truncated, say)."""
+    size = path.stat().st_size
+    try:
+        with open(path, "rb") as f:
+            (n,) = struct.unpack("<Q", f.read(8))
+            if 8 + n > size:
+                raise ValueError(f"a header of {n} bytes in a file of {size}")
+            header = json.loads(f.read(n))
+        found = {name: (t["dtype"], tuple(t["shape"]), 8 + n + t["data_offsets"][0], 8 + n + t["data_offsets"][1])
+                 for name, t in header.items() if name != "__metadata__"}
+    except (struct.error, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"{path}: not a safetensors file ({e})") from None
+    if any(end > size for *_, end in found.values()):
+        raise ValueError(f"{path}: not a safetensors file (tensor data past its end, {size} bytes)")
+    return found
 
 
 def bf16_to_fp32(raw):

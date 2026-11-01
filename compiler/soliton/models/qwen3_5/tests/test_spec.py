@@ -82,12 +82,18 @@ def test_a_text_level_rope_factor_mlx_lm_uses_sets_the_rotary_dims():
     assert build_spec(config, Checkpoint()).component("text").dims["rotary_dims"] == 32
 
 
-def write_checkpoint(directory, config, predicate):
-    """A random tiny model quantized layer by layer with `predicate`, saved with the config it declares."""
+def hub_name(name):
+    """A tensor's name as a Hugging Face checkpoint stores it, before mlx-lm's sanitize renames it."""
+    return name.replace("language_model.model.", "model.language_model.").replace("language_model.lm_head", "lm_head")
+
+
+def write_checkpoint(directory, config, predicate, names=lambda n: n):
+    """A random tiny model quantized layer by layer with `predicate`, saved (under `names`) with its config."""
     mx.random.seed(0)
     model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(config))
     nn.quantize(model, group_size=64, bits=4, class_predicate=predicate)
-    mx.save_safetensors(str(directory / "model.safetensors"), dict(tree_flatten(model.parameters())))
+    weights = {names(k): v for k, v in tree_flatten(model.parameters())}
+    mx.save_safetensors(str(directory / "model.safetensors"), weights)
     (directory / "config.json").write_text(json.dumps(config))
     return model
 
@@ -95,22 +101,29 @@ def write_checkpoint(directory, config, predicate):
 EIGHT_BIT = "language_model.model.layers.1.mlp.down_proj"
 
 
-def test_layers_quantized_unlike_the_config_s_default_are_recorded(tmp_path):
+PLAIN = "language_model.model.layers.2.mlp.up_proj"
+
+
+@pytest.mark.parametrize("names", [lambda n: n, hub_name], ids=["mlx-names", "hub-names"])
+def test_layers_quantized_unlike_the_config_s_default_are_recorded(tmp_path, names):
+    """An 8-bit layer and an unquantized one the config does not list, under MLX's names or the hub's (which mlx-lm's
+    sanitize renames): the spec records what mlx-lm's loader builds."""
     config = tiny()
     write_checkpoint(tmp_path, config, lambda p, m: {"group_size": 64, "bits": 8} if p == EIGHT_BIT else
-                     hasattr(m, "to_quantized"))
+                     False if p == PLAIN else hasattr(m, "to_quantized"), names)
     spec = authoring.author(tmp_path)
     assert spec.quantization == {"mode": "affine", "bits": 4, "group_size": 64,
-                                 "overrides": {EIGHT_BIT: {"bits": 8, "group_size": 64}}}
-    loaded, _ = load_model(tmp_path, lazy=True)                       # mlx-lm agrees, layer by layer
-    layer = dict(loaded.named_modules())[EIGHT_BIT]
-    assert (layer.bits, layer.group_size) == (8, 64)
+                                 "overrides": {EIGHT_BIT: {"bits": 8, "group_size": 64}, PLAIN: False}}
+    loaded = dict(load_model(tmp_path, lazy=True)[0].named_modules())   # mlx-lm agrees, layer by layer
+    assert (loaded[EIGHT_BIT].bits, loaded[EIGHT_BIT].group_size) == (8, 64)
+    assert type(loaded[PLAIN]) is nn.Linear
 
 
-def test_a_layer_in_a_format_soliton_does_not_read_is_refused(tmp_path):
+@pytest.mark.parametrize("names", [lambda n: n, hub_name], ids=["mlx-names", "hub-names"])
+def test_a_layer_in_a_format_soliton_does_not_read_is_refused(tmp_path, names):
     config = tiny()
     write_checkpoint(tmp_path, config, lambda p, m: {"group_size": 32, "bits": 4, "mode": "mxfp4"} if p == EIGHT_BIT
-                     else hasattr(m, "to_quantized"))
+                     else hasattr(m, "to_quantized"), names)
     with pytest.raises(authoring.GuardError, match="quantization-understood.*mxfp4"):
         authoring.author(tmp_path)
 

@@ -127,6 +127,33 @@ def test_refusals_end_in_a_message(cache, tmp_path, capsys):
     assert "no chat template" in capsys.readouterr().err
 
 
+def test_a_blob_linked_on_to_a_shared_store_keeps_its_name_as_its_hash(cache, tmp_path):
+    """Some caches link the repo's blob onward into a shared store; the first hop still names the content."""
+    d = snapshot(cache)
+    blob = (d / "weights.bin").resolve()
+    store = tmp_path / "store" / blob.name[:2]
+    store.mkdir(parents=True)
+    (store / blob.name).write_bytes(blob.read_bytes())
+    blob.unlink()
+    blob.symlink_to(store / blob.name)
+    assert authoring.file_digest(d / "weights.bin") == "sha256:" + blob.name
+    plain = tmp_path / ("e" * 64)                      # a 64-hex name outside a cache's blobs/ is hashed
+    plain.write_bytes(b"x")
+    (tmp_path / "link").symlink_to(plain)
+    assert authoring.file_digest(tmp_path / "link") == "sha256:" + hashlib.sha256(b"x").hexdigest()
+
+
+def test_broken_checkpoints_end_in_a_message(cache, tmp_path, capsys):
+    d = snapshot(cache)
+    (d / "model.safetensors").write_bytes(b"\x10\x00\x00\x00\x00\x00\x00\x00{\"x\":")      # truncated
+    assert run("author", d, "-w", tmp_path / "work") == 1
+    assert "not a safetensors file" in capsys.readouterr().err
+    (d / "model.safetensors").unlink()
+    (d / "config.json").write_text("[1, 2]")
+    assert run("author", d, "-w", tmp_path / "work") == 1
+    assert "holds a JSON list, not an object" in capsys.readouterr().err
+
+
 def test_host_files_name_the_tokenizer_and_chat_template(tmp_path):
     (tmp_path / "tokenizer.json").write_text("{}")
     with pytest.raises(FileNotFoundError, match="no tokenizer_config.json"):

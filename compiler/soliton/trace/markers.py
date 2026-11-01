@@ -84,7 +84,13 @@ class CompositeMarker:
             raise MarkerError(f"{self.kernel_name}: {e}") from None
         for name, p in signature.parameters.items():
             value = bound.arguments.get(name, p.default)
-            if name not in self.inputs and name not in self.ignored and value is not p.default and value != p.default:
+            if name in self.inputs or name in self.ignored or value is p.default:
+                continue
+            try:
+                kept = bool(value == p.default)
+            except (TypeError, ValueError):           # an array, say: never the default
+                kept = False
+            if not kept:
                 raise MarkerError(f"{self.kernel_name}: {name}={value!r} changes what the composite computes")
         arrays = [bound.arguments.get(name, signature.parameters[name].default) for name in self.inputs]
         while len(arrays) > self.required and arrays[-1] is None:

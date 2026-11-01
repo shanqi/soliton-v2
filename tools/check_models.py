@@ -8,8 +8,9 @@ override and composite marker it declares, and a failing-config test for each gu
   string) must be a top-level `def test_...` in a `test_*.py` file under the package's own tests/;
 - each `Guard(...)` needs a literal name, and that name, like the config-keys-accounted guard every family has, must
   appear as a string constant in tests/test_guards.py.
-Tiny-config conformance tests (author → trace → lower → fp32 CPU run vs MLX) join these checks once those stages
-exist.
+The check is static: it cannot see that a test is skipped, nor tell a guard's name in a test case from the same
+string anywhere else in tests/test_guards.py. Tiny-config conformance tests (author → trace → lower → fp32 CPU run vs
+MLX) join these checks once those stages exist.
 
 usage: python3 tools/check_models.py [--root DIR]
 """
@@ -39,6 +40,8 @@ def constants(tree):
 def text_of(node, names):
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
+    if isinstance(node, ast.Name):
+        return names.get(node.id)
     if isinstance(node, ast.JoinedStr):
         parts = []
         for v in node.values:
@@ -98,6 +101,9 @@ def check_package(root, package):
                 ref = None if arg is None else text_of(arg, names)
                 if arg is None:
                     errors.append(f"{where} declares no parity test. Fix: give it parity_test=\"path::test_name\"")
+                elif ref is None:
+                    errors.append(f"{where} gives its parity test as an expression this check cannot read. Fix: a "
+                                  "string literal, an f-string over module-level strings, or such a module-level name")
                 elif not has_test(root, package, ref):
                     errors.append(f"{where} names parity test {ref}, which is no top-level test function under "
                                   f"{rel}/tests/. Fix: write that test against the stock MLX code")

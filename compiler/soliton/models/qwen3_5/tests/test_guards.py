@@ -66,6 +66,18 @@ def test_known_configs_pass_every_guard(config):
     assert passed(config) == [g.name for g in FAMILY.all_guards()]
 
 
+@pytest.mark.parametrize("change", [
+    lambda c: text(c).update(rope_scaling=None),                                       # unset beside rope_parameters
+    lambda c: c.update(rope_parameters=dict(text(c)["rope_parameters"])),               # an exact outer copy
+    lambda c: text(c).update(head_dim=None) or c.update(head_dim=None),                 # derived, at both levels
+    lambda c: c.update(head_dim=text(c)["hidden_size"] // text(c)["num_attention_heads"]) or text(c).pop("head_dim"),
+], ids=["text-rope-scaling-null", "outer-rope-copy", "head-dim-null", "outer-head-dim-derived"])
+def test_settings_mlx_lm_reads_the_same_are_not_refused(change):
+    config = tiny()
+    change(config)
+    assert passed(config) == [g.name for g in FAMILY.all_guards()]
+
+
 def test_a_text_only_checkpoint_passes_too():
     config = tiny()
     flat(config)
