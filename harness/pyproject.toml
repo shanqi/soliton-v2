@@ -15,6 +15,7 @@ dependencies = [
     "coremltools==9.0",
     "numpy>=2.5,<2.6",
     "jsonschema>=4.26,<5",
+    "huggingface_hub>=2.4,<3",
 ]
 
 [project.optional-dependencies]
@@ -25,6 +26,7 @@ soliton = "soliton_harness.cli:main"
 
 # Subcommands of `soliton`; the compiler registers its own in the same group.
 [project.entry-points."soliton.commands"]
+bench = "soliton_harness.bench:add_command"
 placement = "soliton_harness.placement:add_command"
 probe = "soliton_harness.probes:add_command"
 store = "soliton_harness.store:add_command"
