@@ -38,10 +38,15 @@ def package_hash(package):
     return digest.hexdigest()
 
 
-def display_name(package, digest):
-    """soliton-<hash8>-<component>-<package>-<function>: a standalone model is component `model`, function `main`."""
-    stem = re.sub(r"[^a-z0-9_]+", "_", pathlib.Path(package).stem.lower()).strip("_") or "model"
-    return f"soliton-{digest[:8]}-model-{stem if stem[0].isalpha() else 'm' + stem}-main"
+def _token(text, fallback):
+    token = re.sub(r"[^a-z0-9_]+", "_", text.lower()).strip("_") or fallback
+    return token if token[0].isalpha() else "m" + token
+
+
+def display_name(package, digest, function="main"):
+    """soliton-<hash8>-<component>-<package>-<function>: a standalone model is component `model`; its function is
+    `main` unless a function of a multifunction package is named."""
+    return f"soliton-{digest[:8]}-model-{_token(pathlib.Path(package).stem, 'model')}-{_token(function, 'main')}"
 
 
 def diagnostic_driver(directory):
@@ -55,11 +60,29 @@ def diagnostic_driver(directory):
     return copy
 
 
-def traced_run(driver, compiled, name, units, iterations, folder):
+def predict_args(driver, compiled, *, units, name, calls_out, iterations, function=None):
+    """The bench driver's `predict` command line: signposted predictions on zero inputs."""
+    args = [driver, "predict", "--model", compiled, "--units", units, "--display-name", name,
+            "--calls-out", calls_out, "--iterations", iterations]
+    return args + (["--function", function] if function else [])
+
+
+def planned_rows(compiled, function=None, units="cpuAndNeuralEngine"):
+    """The compute plan of one function of a compiled model, from the bench driver: per operation, its preferred and
+    supported devices and estimated cost. (coremltools reads only the plan of a package's default function.)"""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = pathlib.Path(tmp) / "plan.json"
+        hardware.command(str(hardware.driver_path()), "plan", "--model", str(compiled), "--units", units,
+                         "--out", str(out), *(["--function", function] if function else []))
+        rows = json.loads(out.read_text(encoding="utf-8"))
+    return [{**row, "op": row["op"].split(".")[-1]} for row in rows]
+
+
+def traced_run(driver, compiled, name, units, iterations, folder, function=None):
     """Record one signposted run and attribute its trace; returns (observation, trace path)."""
     trace_path, calls_path = folder / f"{units}.trace", folder / f"{units}-calls.json"
-    trace.record(trace_path, [driver, "predict", "--model", compiled, "--units", units, "--display-name", name,
-                              "--calls-out", calls_path, "--iterations", iterations])
+    trace.record(trace_path, predict_args(driver, compiled, units=units, name=name, calls_out=calls_path,
+                                          iterations=iterations, function=function))
     log = json.loads(calls_path.read_text(encoding="utf-8"))
     tables = {schema: trace.parse_table(trace.export(trace_path, schema)) for schema in trace.TABLES}
     numer, denom = log["timebase_numer"], log["timebase_denom"]
@@ -70,8 +93,9 @@ def traced_run(driver, compiled, name, units, iterations, folder):
     return observation, trace_path
 
 
-def collect(package, *, name, levels, iterations, folder, log=print):
-    """Evidence records (without run_id and seq) for one model package; traces are written to `folder`."""
+def collect(package, *, name, levels, iterations, folder, function=None, log=print):
+    """Evidence records (without run_id and seq) for one model package, or one function of a multifunction
+    package; traces are written to `folder`."""
     from ..probes import coreml  # imports Core ML tooling, so only when evidence is collected
 
     folder.mkdir(parents=True, exist_ok=True)
@@ -79,13 +103,16 @@ def collect(package, *, name, levels, iterations, folder, log=print):
     with tempfile.TemporaryDirectory() as tmp:
         compiled = coreml.compile_model(package, pathlib.Path(tmp) / "model.mlmodelc")
         if "plan" in levels:
-            residency = coreml.planned_residency(coreml.planned_devices_at(compiled))
+            rows = planned_rows(compiled, function)
+            if not rows:
+                raise PlacementError(f"the compute plan of function {function or 'main'} has no operations")
+            residency = coreml.planned_residency(rows)
             records.append(evidence.plan_record(residency, function=name))
             log(f"  plan: {', '.join(f'{k} {v:.1%}' for k, v in residency.items())}")
         if "trace" in levels:
             driver = diagnostic_driver(folder)
             for units, engine, control in RUNS:
-                observation, path = traced_run(driver, compiled, name, units, iterations, folder)
+                observation, path = traced_run(driver, compiled, name, units, iterations, folder, function)
                 records.append(evidence.evidence_record(observation, engine=engine, function=name, control=control,
                                                         artifacts=[path.relative_to(folder.parent)]))
                 log(f"  trace {units}: {observation.calls} calls, {observation.ne_intervals} Neural Engine intervals, "
@@ -106,10 +133,12 @@ def hello(fingerprint, digest):
 
 
 def add_command(subparsers):
-    """Register `soliton placement (<model.mlpackage> | --probe) [--levels plan,trace] [--iterations N]`."""
+    """Register `soliton placement (<model.mlpackage> | --probe) [--function F] [--levels plan,trace]
+    [--iterations N]`."""
     parser = subparsers.add_parser("placement", help="verify where a model's functions run")
     parser.add_argument("model", nargs="?", type=pathlib.Path, help="a Core ML model package (.mlpackage)")
     parser.add_argument("--probe", action="store_true", help="verify EXP-0013's probe model")
+    parser.add_argument("--function", help="a function of a multifunction package (default: its main function)")
     parser.add_argument("--levels", default="plan,trace", help="evidence levels to collect (default: plan,trace)")
     parser.add_argument("--iterations", type=int, default=1000, help="predictions per traced run (default: 1000)")
     parser.add_argument("--store", type=pathlib.Path, default=pathlib.Path("harness/results"),
@@ -128,12 +157,12 @@ def run_command(args):
         with tempfile.TemporaryDirectory() as tmp:
             package = coreml.placement_probe(pathlib.Path(tmp)) if args.probe else args.model
             digest = package_hash(package)
-            name = display_name(package, digest)
+            name = display_name(package, digest, args.function or "main")
             print(f"placement of {name}")
             run = store.Store(args.store).create_run(hello(hardware.fingerprint(), digest), None)
             with run:
-                records = [run.write(r) for r in collect(package, name=name, levels=levels,
-                                                          iterations=args.iterations, folder=run.path / "traces")]
+                records = [run.write(r) for r in collect(package, name=name, levels=levels, iterations=args.iterations,
+                                                          folder=run.path / "traces", function=args.function)]
     except (PlacementError, trace.TraceError, hardware.HardwareError, store.StoreError) as exc:
         print(f"error: {exc}")
         return 1

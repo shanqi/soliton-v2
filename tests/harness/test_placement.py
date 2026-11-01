@@ -11,7 +11,7 @@ import sys
 import pytest
 
 from soliton_harness import records
-from soliton_harness.placement import display_name, evidence, package_hash, trace
+from soliton_harness.placement import display_name, evidence, package_hash, predict_args, trace
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "placement"
 NAME = "soliton-3ad06bff-model-probe-main"
@@ -111,12 +111,43 @@ def test_display_names_fit_the_bundle_pattern(tmp_path):
     digest = package_hash(package)
     assert digest == package_hash(package) and len(digest) == 64
     assert display_name(package, digest) == f"soliton-{digest[:8]}-model-m9_probe-main"
+    assert display_name(package, digest, "Decode T8192") == f"soliton-{digest[:8]}-model-m9_probe-decode_t8192"
+
+
+def test_a_named_function_reaches_the_driver():
+    args = predict_args("driver", "m.mlmodelc", units="cpuOnly", name="n", calls_out="c.json", iterations=5)
+    assert "--function" not in args
+    args = predict_args("driver", "m.mlmodelc", units="cpuOnly", name="n", calls_out="c.json", iterations=5,
+                        function="verify8_t8192")
+    assert args[-2:] == ["--function", "verify8_t8192"]
 
 
 def test_bad_arguments_are_refused():
     proc = subprocess.run([sys.executable, "-m", "soliton_harness.cli", "placement", "--levels", "power"],
                           capture_output=True, text=True)
     assert proc.returncode == 2 and "give a model package or --probe" in proc.stdout
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")
+def test_a_named_function_gets_its_own_plan(tmp_path):
+    """The plan of a function other than the package's default one (coremltools only plans the default)."""
+    import coremltools as ct
+
+    from soliton_harness.probes import coreml
+
+    desc = ct.utils.MultiFunctionDescriptor()
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+        desc.add_function(str(coreml.placement_probe(tmp_path / name)), src_function_name="main",
+                          target_function_name=name)
+    desc.default_function_name = "first"
+    ct.utils.save_multifunction(desc, str(tmp_path / "multi.mlpackage"))
+    proc = subprocess.run([sys.executable, "-m", "soliton_harness.cli", "placement", str(tmp_path / "multi.mlpackage"),
+                           "--function", "second", "--levels", "plan", "--store", str(tmp_path / "store")],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "-model-multi-second" in proc.stdout and "plan: neural_engine 100.0%" in proc.stdout
+    assert "verdict: ne_planned" in proc.stdout
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")

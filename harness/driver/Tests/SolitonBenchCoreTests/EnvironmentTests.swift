@@ -9,3 +9,8 @@ import Testing
     #expect(decoded?["thermal_state"] as? String == snapshot.thermalState)
     #expect(decoded?["low_power_mode"] as? Bool == snapshot.lowPowerMode)
 }
+
+@Test func residencyReadingsAreNonZero() {
+    #expect(Residency.wiredBytes() > 0)
+    #expect(Residency.footprintBytes() > 0)
+}

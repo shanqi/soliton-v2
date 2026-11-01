@@ -88,3 +88,17 @@ def test_samples_are_kept_without_a_footprint(tmp_path):
 
 def test_peak_footprint_counts_this_process():
     assert hardware.peak_footprint(os.getpid()) > 1 << 20
+
+
+def test_the_newest_driver_build_is_used(tmp_path, monkeypatch):
+    monkeypatch.delenv("SOLITON_DRIVER", raising=False)
+    release, debug = (tmp_path / c / "soliton-bench-driver" for c in ("release", "debug"))
+    for path, mtime in ((release, 1_000), (debug, 2_000)):
+        path.parent.mkdir()
+        path.write_text("")
+        os.utime(path, (mtime, mtime))
+    assert hardware.driver_path(tmp_path) == debug
+    os.utime(release, (2_000, 2_000))
+    assert hardware.driver_path(tmp_path) == release
+    with pytest.raises(hardware.HardwareError):
+        hardware.driver_path(tmp_path / "missing")

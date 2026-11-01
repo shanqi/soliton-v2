@@ -25,16 +25,17 @@ def sysctl(name):
     return command("sysctl", "-n", name)
 
 
-def driver_path():
-    """$SOLITON_DRIVER, else the release or debug build of harness/driver."""
+def driver_path(builds=None):
+    """$SOLITON_DRIVER, else the most recently built of the release and debug builds of harness/driver (release on a
+    tie), so that a stale build never shadows the current sources."""
     configured = os.environ.get("SOLITON_DRIVER")
     if configured:
         return pathlib.Path(configured)
-    builds = pathlib.Path(__file__).resolve().parents[1] / "driver" / ".build"
-    for config in ("release", "debug"):
-        if (builds / config / "soliton-bench-driver").exists():
-            return builds / config / "soliton-bench-driver"
-    raise HardwareError("the bench driver is not built; run `make build`")
+    builds = builds or pathlib.Path(__file__).resolve().parents[1] / "driver" / ".build"
+    found = [b for b in (builds / c / "soliton-bench-driver" for c in ("release", "debug")) if b.exists()]
+    if not found:
+        raise HardwareError("the bench driver is not built; run `make build`")
+    return max(found, key=lambda b: b.stat().st_mtime)  # max keeps the first (release) of equal times
 
 
 def peak_footprint(pid):

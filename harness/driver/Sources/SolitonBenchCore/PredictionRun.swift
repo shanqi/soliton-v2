@@ -43,9 +43,10 @@ public enum PredictionRun {
         "cpuAndNeuralEngine": .cpuAndNeuralEngine, "cpuAndGPU": .cpuAndGPU, "cpuOnly": .cpuOnly,
     ]
 
-    /// Loads a compiled model under `displayName` and runs `iterations` signposted predictions on zero inputs,
-    /// with a fresh state when the model has states.
-    public static func run(compiledModel url: URL, units: String, displayName: String, iterations: Int) throws -> CallLog {
+    /// Loads a compiled model (or one function of a multifunction model) under `displayName` and runs `iterations`
+    /// signposted predictions on zero inputs, with a fresh state when the model has states.
+    public static func run(compiledModel url: URL, units: String, displayName: String, iterations: Int,
+                           functionName: String? = nil) throws -> CallLog {
         guard let computeUnits = computeUnits[units] else { throw PredictionRunError.unknownComputeUnits(units) }
         var timebase = mach_timebase_info_data_t()
         mach_timebase_info(&timebase)
@@ -53,6 +54,7 @@ public enum PredictionRun {
         let configuration = MLModelConfiguration()
         configuration.computeUnits = computeUnits
         configuration.modelDisplayName = displayName
+        configuration.functionName = functionName
 
         let loadStart = mach_continuous_time()
         let model = try MLModel(contentsOf: url, configuration: configuration)
