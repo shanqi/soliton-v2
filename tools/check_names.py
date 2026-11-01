@@ -17,6 +17,8 @@ import sys
 # Environments, build products and caches hold third-party or generated files, not the project's own text.
 SKIP_DIRS = {".git", ".venv", ".venv-lock", ".build", ".swiftpm", "DerivedData", "__pycache__", ".pytest_cache",
              ".ruff_cache"}
+# Recordings and compiled models: machine-generated bundles (a trace captures the whole system).
+BUNDLES = (".trace", ".mlpackage", ".mlmodelc")
 TEXT_SUFFIXES = {".md", ".py", ".swift", ".c", ".h", ".m", ".mm", ".toml", ".json", ".yaml", ".yml",
                  ".txt", ".plist", ".out", ".sh", ".cfg", ".ini", ""}
 
@@ -29,7 +31,7 @@ def candidates(root, from_stdin):
                 yield root / rel
     else:
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.endswith(BUNDLES))
             for name in sorted(filenames):
                 yield pathlib.Path(dirpath) / name
 

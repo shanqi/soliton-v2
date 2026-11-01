@@ -1,0 +1,145 @@
+"""Placement verification (`soliton placement`): where a model's functions actually run.
+
+L1 (`plan`) reads Core ML's compute plan. L2 (`trace`) records the bench driver's signposted predictions with
+Instruments three times: on CPU_AND_NE, and as controls on CPU_ONLY and CPU_AND_GPU, which check the
+attribution itself. The evidence records go into a diagnostic run of the results store and the traces into
+its traces/ folder; the verdict is computed from the records.
+"""
+import hashlib
+import importlib.metadata
+import json
+import pathlib
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+
+from .. import hardware, store
+from . import evidence, trace
+
+LEVELS = ("plan", "trace")
+# compute units, engine id, control
+RUNS = [("cpuAndNeuralEngine", "soliton/coreml/ne", None), ("cpuOnly", "soliton/coreml/cpu", "cpu_only"),
+        ("cpuAndGPU", "soliton/coreml/gpu", "cpu_and_gpu")]
+ENTITLEMENTS = pathlib.Path(__file__).resolve().parents[2] / "driver" / "diagnostic.entitlements"
+
+
+class PlacementError(RuntimeError):
+    """A placement run that could not collect its evidence."""
+
+
+def package_hash(package):
+    """SHA-256 over a model package's files, in path order."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in pathlib.Path(package).rglob("*") if p.is_file()):
+        digest.update(path.relative_to(package).as_posix().encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def display_name(package, digest):
+    """soliton-<hash8>-<component>-<package>-<function>: a standalone model is component `model`, function `main`."""
+    stem = re.sub(r"[^a-z0-9_]+", "_", pathlib.Path(package).stem.lower()).strip("_") or "model"
+    return f"soliton-{digest[:8]}-model-{stem if stem[0].isalpha() else 'm' + stem}-main"
+
+
+def diagnostic_driver(directory):
+    """A copy of the bench driver signed with get-task-allow, so that Core ML fills its event table."""
+    copy = directory / "soliton-bench-driver-diagnostic"
+    shutil.copy2(hardware.driver_path(), copy)
+    proc = subprocess.run(["codesign", "-s", "-", "-f", "--entitlements", str(ENTITLEMENTS), str(copy)],
+                          capture_output=True, text=True)
+    if proc.returncode:
+        raise PlacementError(f"codesign failed: {proc.stderr.strip()}")
+    return copy
+
+
+def traced_run(driver, compiled, name, units, iterations, folder):
+    """Record one signposted run and attribute its trace; returns (observation, trace path)."""
+    trace_path, calls_path = folder / f"{units}.trace", folder / f"{units}-calls.json"
+    trace.record(trace_path, [driver, "predict", "--model", compiled, "--units", units, "--display-name", name,
+                              "--calls-out", calls_path, "--iterations", iterations])
+    log = json.loads(calls_path.read_text(encoding="utf-8"))
+    tables = {schema: trace.parse_table(trace.export(trace_path, schema)) for schema in trace.TABLES}
+    numer, denom = log["timebase_numer"], log["timebase_denom"]
+    calls = [(start * numer // denom, end * numer // denom) for start, end in log["calls"]]
+    observation = evidence.observe(calls, tables["ane-hw-intervals"], tables["metal-gpu-intervals"],
+                                   tables["coreml-os-signpost"], display_name=name, pid=log["pid"],
+                                   to_ns=trace.clock(tables["time-info"]))
+    return observation, trace_path
+
+
+def collect(package, *, name, levels, iterations, folder, log=print):
+    """Evidence records (without run_id and seq) for one model package; traces are written to `folder`."""
+    from ..probes import coreml  # imports Core ML tooling, so only when evidence is collected
+
+    folder.mkdir(parents=True, exist_ok=True)
+    records = []
+    with tempfile.TemporaryDirectory() as tmp:
+        compiled = coreml.compile_model(package, pathlib.Path(tmp) / "model.mlmodelc")
+        if "plan" in levels:
+            residency = coreml.planned_residency(coreml.planned_devices_at(compiled))
+            records.append(evidence.plan_record(residency, function=name))
+            log(f"  plan: {', '.join(f'{k} {v:.1%}' for k, v in residency.items())}")
+        if "trace" in levels:
+            driver = diagnostic_driver(folder)
+            for units, engine, control in RUNS:
+                observation, path = traced_run(driver, compiled, name, units, iterations, folder)
+                records.append(evidence.evidence_record(observation, engine=engine, function=name, control=control,
+                                                        artifacts=[path.relative_to(folder.parent)]))
+                log(f"  trace {units}: {observation.calls} calls, {observation.ne_intervals} Neural Engine intervals, "
+                    f"{observation.gpu_intervals} GPU intervals, {observation.cpu_segments} CPU segments")
+    return records
+
+
+def hello(fingerprint, digest):
+    return {"kind": "hello", "format": "soliton-record", "format_version": 1,
+            "harness": importlib.metadata.version("soliton-harness"), "run_kind": "diagnostic",
+            "engine": "soliton/coreml/ne", "bundle_hash": f"sha256:{digest}",
+            "metrics": [{"name": "ne_share", "unit": "fraction", "direction": "maximize"}],
+            "fingerprint": fingerprint,
+            "toolchain": {"soliton": importlib.metadata.version("soliton-harness"),
+                          "coremltools": importlib.metadata.version("coremltools"),
+                          "python": platform.python_version()},
+            "placement_summary": None}
+
+
+def add_command(subparsers):
+    """Register `soliton placement (<model.mlpackage> | --probe) [--levels plan,trace] [--iterations N]`."""
+    parser = subparsers.add_parser("placement", help="verify where a model's functions run")
+    parser.add_argument("model", nargs="?", type=pathlib.Path, help="a Core ML model package (.mlpackage)")
+    parser.add_argument("--probe", action="store_true", help="verify EXP-0013's probe model")
+    parser.add_argument("--levels", default="plan,trace", help="evidence levels to collect (default: plan,trace)")
+    parser.add_argument("--iterations", type=int, default=1000, help="predictions per traced run (default: 1000)")
+    parser.add_argument("--store", type=pathlib.Path, default=pathlib.Path("harness/results"),
+                        help="root of the results store (default: harness/results)")
+    parser.set_defaults(handler=run_command)
+
+
+def run_command(args):
+    levels = args.levels.split(",")
+    if (args.model is None) == (not args.probe) or set(levels) - set(LEVELS) or args.iterations < 1:
+        print("error: give a model package or --probe, levels from plan,trace, and --iterations of at least 1")
+        return 2
+    from ..probes import coreml
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            package = coreml.placement_probe(pathlib.Path(tmp)) if args.probe else args.model
+            digest = package_hash(package)
+            name = display_name(package, digest)
+            print(f"placement of {name}")
+            run = store.Store(args.store).create_run(hello(hardware.fingerprint(), digest), None)
+            with run:
+                records = [run.write(r) for r in collect(package, name=name, levels=levels,
+                                                          iterations=args.iterations, folder=run.path / "traces")]
+    except (PlacementError, trace.TraceError, hardware.HardwareError, store.StoreError) as exc:
+        print(f"error: {exc}")
+        return 1
+    result, reasons = evidence.verdict(records)
+    print(f"verdict: {result}")
+    for reason in reasons:
+        print(f"  {reason}")
+    print(f"evidence: {run.path / 'records.jsonl'}")
+    return 0 if result in ("ne_verified", "ne_planned") else 1

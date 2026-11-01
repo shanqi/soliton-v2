@@ -11,3 +11,4 @@
 [settings]
 
 [entitlements]
+"com.apple.security.get-task-allow" = "https://developer.apple.com/documentation/security/resolving-common-notarization-issues (Xcode adds it to development builds so they can be debugged); diagnostic driver builds only"

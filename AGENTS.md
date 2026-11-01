@@ -16,7 +16,7 @@ committed; paths below that start with `knowledge/` exist only in a full working
 ## Correctness and measurement
 - Never edit `tasks/**`, oracle code or gate thresholds as an implementer. — `tools/check_trust_policy.py` against the hash lock `tools/trust-policy.lock`, which only a maintainer re-approves (`--approve`)
 - Headline numbers come only from the harness (`soliton bench`, `soliton eval`), never from ad-hoc runs. — review checklist (Unenforced)
-- Every "runs on the Neural Engine" claim carries the placement verdict of the exact artifact and the evidence levels it reached. — `soliton bench` / `soliton report` label every result with its verdict
+- Every "runs on the Neural Engine" claim carries the placement verdict of the exact artifact and the evidence levels it reached. — `soliton placement` computes the verdict from evidence records; `soliton bench` and `soliton report` will label every result with it
 - Keep every benchmark sample; no re-running for a better result. — `soliton bench` stores all runs; verdicts use all samples
 - Never edit a device profile by hand; regenerate it with `soliton probe`. — each profile records the hash of the raw samples behind every probe (Unenforced: no verifier yet)
 - Never edit or delete a run in a results store; record a new run instead. — `soliton_harness.store` writes each run once, and `soliton store merge` refuses differing copies

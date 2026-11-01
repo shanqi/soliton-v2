@@ -1,0 +1,131 @@
+"""soliton_harness.placement: table parsing, attribution and verdicts.
+
+The fixtures are trimmed exports of a real `soliton placement --probe` run on the reference Mac (first 40
+calls; other processes' labels and names replaced). A full traced run needs Instruments and is not run here.
+"""
+import json
+import pathlib
+import subprocess
+import sys
+
+import pytest
+
+from soliton_harness import records
+from soliton_harness.placement import display_name, evidence, package_hash, trace
+
+FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "placement"
+NAME = "soliton-3ad06bff-model-probe-main"
+
+
+def observed(units):
+    folder = FIXTURES / units
+    log = json.loads((folder / "calls.json").read_text())
+    tables = {schema: trace.parse_table((folder / f"{schema}.xml").read_text()) for schema in trace.TABLES}
+    numer, denom = log["timebase_numer"], log["timebase_denom"]
+    calls = [(start * numer // denom, end * numer // denom) for start, end in log["calls"]]
+    return evidence.observe(calls, tables["ane-hw-intervals"], tables["metal-gpu-intervals"],
+                            tables["coreml-os-signpost"], display_name=log["display_name"], pid=log["pid"],
+                            to_ns=trace.clock(tables["time-info"]))
+
+
+def traced(control=None, engine="soliton/coreml/ne", calls=40, ne=40, with_ne=None, gpu=0, cpu=0, share=1.0):
+    record = {"kind": "evidence", "level": "L2", "source": "instruments", "engine": engine, "function": NAME,
+              "counts": {"calls": calls, "ne_intervals": ne, "calls_with_ne": ne if with_ne is None else with_ne,
+                         "gpu_intervals": gpu, "cpu_segments": cpu},
+              "shares": {"neural_engine": share, "gpu": 0.0, "cpu": 1.0 - share}}
+    return {**record, "control": control} if control else record
+
+
+PLAN = evidence.plan_record({"neural_engine": 1.0}, function=NAME)
+CPU_ONLY = traced("cpu_only", "soliton/coreml/cpu", ne=0, cpu=40, share=0.0)
+CPU_AND_GPU = traced("cpu_and_gpu", "soliton/coreml/gpu", ne=0, gpu=80, share=0.0)
+
+
+def test_tables_resolve_references_and_keep_formatted_values():
+    xml = """<trace-query-result><node><schema name="t"><col><mnemonic>start</mnemonic></col>
+    <col><mnemonic>event-label</mnemonic></col></schema>
+    <row><start-time id="1" fmt="00:00.001">1000</start-time><formatted-label id="2" fmt="a Prediction"><s>a</s>
+    </formatted-label></row>
+    <row><start-time fmt="00:00.002">2000</start-time><formatted-label ref="2"/></row></node></trace-query-result>"""
+    rows = trace.parse_table(xml)
+    assert [r["start"][0] for r in rows] == ["1000", "2000"]
+    assert [r["event-label"][1] for r in rows] == ["a Prediction", "a Prediction"]
+
+
+def test_the_trace_clock_matches_the_drivers_clock():
+    to_ns = trace.clock(trace.parse_table((FIXTURES / "cpuAndNeuralEngine" / "time-info.xml").read_text()))
+    log = json.loads((FIXTURES / "cpuAndNeuralEngine" / "calls.json").read_text())
+    first_call = log["calls"][0][0] * log["timebase_numer"] // log["timebase_denom"]
+    assert 0 < first_call - to_ns(0) < 60 * 10**9  # the calls start within a minute of the trace start
+
+
+def test_the_neural_engine_run_is_attributed_call_by_call():
+    o = observed("cpuAndNeuralEngine")
+    assert (o.calls, o.ne_intervals, o.calls_with_ne, o.gpu_intervals, o.cpu_segments) == (40, 40, 40, 0, 0)
+    assert o.other_ne >= 1  # the compile, the cached load and other models' work are ignored
+    assert 0 < o.ne_busy_ns <= o.wall_ns
+
+
+def test_the_controls():
+    cpu, gpu = observed("cpuOnly"), observed("cpuAndGPU")
+    assert (cpu.ne_intervals, cpu.gpu_intervals, cpu.cpu_segments) == (0, 0, 40)
+    assert gpu.ne_intervals == 0 and gpu.gpu_intervals >= 40 and gpu.cpu_segments == 0
+
+
+def test_the_recorded_run_is_ne_verified():
+    controls = {"cpuAndNeuralEngine": ("soliton/coreml/ne", None), "cpuOnly": ("soliton/coreml/cpu", "cpu_only"),
+                "cpuAndGPU": ("soliton/coreml/gpu", "cpu_and_gpu")}
+    recs = [PLAN] + [evidence.evidence_record(observed(units), engine=engine, function=NAME, control=control,
+                                              artifacts=[f"traces/{units}.trace"])
+                     for units, (engine, control) in controls.items()]
+    for seq, record in enumerate(recs, 1):
+        records.validate({**record, "run_id": "3f2a9c1e7b6d5a40", "seq": seq})
+    assert evidence.verdict(recs)[0] == "ne_verified"
+
+
+@pytest.mark.parametrize("recs, expected, reason", [
+    ([PLAN], "ne_planned", "every op on the Neural Engine"),
+    ([evidence.plan_record({"neural_engine": 0.9, "cpu": 0.1}, function=NAME)], "mixed", "10.0% of the cost off"),
+    ([PLAN, traced(), CPU_ONLY], "unverifiable", "a control run is missing"),
+    ([PLAN, traced(), traced("cpu_only", "soliton/coreml/cpu", ne=3, cpu=40), CPU_AND_GPU], "unverifiable",
+     "CPU-only control showed 3"),
+    ([PLAN, traced(), CPU_ONLY, traced("cpu_and_gpu", "soliton/coreml/gpu", ne=0, gpu=0, cpu=40)], "unverifiable",
+     "CPU-and-GPU control"),
+    ([PLAN, traced(ne=0, cpu=40, share=0.0), CPU_ONLY, CPU_AND_GPU], "fallback", "no call ran there"),
+    ([evidence.plan_record({"cpu": 1.0}, function=NAME), traced(ne=0, cpu=40, share=0.0), CPU_ONLY,
+      traced("cpu_and_gpu", "soliton/coreml/gpu", ne=0, gpu=0, cpu=40)], "cpu_verified", "40 Core ML CPU segments"),
+    ([PLAN, traced(ne=30, with_ne=30), CPU_ONLY, CPU_AND_GPU], "mixed", "30 of 40 calls"),
+    ([PLAN, traced(share=0.9, cpu=40), CPU_ONLY, CPU_AND_GPU], "mixed", "below 95%"),
+    ([PLAN, traced(), CPU_ONLY, CPU_AND_GPU], "ne_verified", "both controls passed"),
+], ids=["plan-only", "plan-mixed", "missing-control", "cpu-control-sees-ne", "gpu-control-sees-no-gpu", "fallback",
+        "cpu-verified", "missing-intervals", "low-share", "verified"])
+def test_verdict_rules(recs, expected, reason):
+    result, reasons = evidence.verdict(recs)
+    assert result == expected and any(reason in r for r in reasons), reasons
+
+
+def test_display_names_fit_the_bundle_pattern(tmp_path):
+    package = tmp_path / "9 Probe.mlpackage"
+    (package / "Data").mkdir(parents=True)
+    (package / "Data" / "weights.bin").write_bytes(b"\0" * 8)
+    digest = package_hash(package)
+    assert digest == package_hash(package) and len(digest) == 64
+    assert display_name(package, digest) == f"soliton-{digest[:8]}-model-m9_probe-main"
+
+
+def test_bad_arguments_are_refused():
+    proc = subprocess.run([sys.executable, "-m", "soliton_harness.cli", "placement", "--levels", "power"],
+                          capture_output=True, text=True)
+    assert proc.returncode == 2 and "give a model package or --probe" in proc.stdout
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")
+def test_the_planned_level_end_to_end(tmp_path):
+    proc = subprocess.run([sys.executable, "-m", "soliton_harness.cli", "placement", "--probe", "--levels", "plan",
+                           "--store", str(tmp_path / "store")], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "verdict: ne_planned" in proc.stdout
+    (run,) = (tmp_path / "store" / "runs").iterdir()
+    hello, plan = (json.loads(line) for line in (run / "records.jsonl").read_text().splitlines())
+    assert hello["run_kind"] == "diagnostic" and plan["level"] == "L1" and plan["shares"] == {"neural_engine": 1.0}
+    assert not (run / "plan.json").exists()

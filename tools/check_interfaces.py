@@ -425,6 +425,10 @@ def tool_lines(*cmd):
     return [line.strip() for line in out.splitlines() if line.strip() and not line.rstrip().endswith(":")]
 
 
+# Symbols the static linker defines for every image (the image's own Mach-O header), so no stub lists them.
+LINKER_DEFINED = {"___dso_handle", "__mh_execute_header", "__mh_dylib_header", "__mh_bundle_header"}
+
+
 def stub_target(symbol):
     """The symbol a reference resolves to: object files call `_objc_msgSend$<selector>` stubs, which the
     linker generates from `_objc_msgSend`, so no interface stub lists them by name."""
@@ -454,7 +458,7 @@ def check_binaries(paths):
                 errors.append(f"{path}: links {dep}, which has no interface stub in the SDK. "
                               "Fix: link only SDK libraries and Soliton targets")
         missing = sorted(s for s in tool_lines("nm", "-u", str(path)) if stub_target(s) not in exports
-                         and s not in defined)
+                         and s not in defined and s not in LINKER_DEFINED)
         if missing:
             shown = ", ".join(missing[:10]) + (f", … ({len(missing)} in all)" if len(missing) > 10 else "")
             errors.append(f"{path}: imports symbols that no SDK interface stub exports and no scanned file defines: "

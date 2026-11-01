@@ -82,12 +82,17 @@ class Store:
         self.index_path = self.root / "index.sqlite"
 
     def create_run(self, hello, plan, started_at=None):
-        """Start a run from its hello and plan records (without run_id and seq) and return it open."""
+        """Start a run from its hello and plan records (without run_id and seq) and return it open.
+
+        A diagnostic run, such as a placement run, has no benchmark plan: pass plan=None.
+        """
         started_at = started_at or utc_now()
-        body = {k: v for k, v in plan.items() if k not in ("run_id", "seq")}
-        run_id = run_id_for(body, hello.get("fingerprint"), started_at)
+        body = {k: v for k, v in plan.items() if k not in ("run_id", "seq")} if plan is not None else None
+        identity = body if body is not None else {k: hello.get(k) for k in ("engine", "bundle_hash", "run_kind")}
+        run_id = run_id_for(identity, hello.get("fingerprint"), started_at)
         records.validate({**hello, "run_id": run_id, "seq": 0})
-        records.validate({**body, "run_id": run_id, "seq": 1})
+        if body is not None:
+            records.validate({**body, "run_id": run_id, "seq": 1})
         path = self.runs_dir / run_id
         try:
             path.mkdir(parents=True)
@@ -95,7 +100,8 @@ class Store:
             raise StoreError(f"run {run_id} already exists in {self.root}") from None
         writer = records.RecordWriter(path / "records.jsonl", run_id)
         writer.write(hello)
-        write_json(path / "plan.json", writer.write(body))
+        if body is not None:
+            write_json(path / "plan.json", writer.write(body))
         write_json(path / "env.json", {"started_at": started_at, "fingerprint": hello["fingerprint"],
                                        "harness": hello["harness"], "toolchain": hello["toolchain"]})
         return Run(path, writer)

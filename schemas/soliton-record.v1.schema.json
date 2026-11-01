@@ -236,6 +236,7 @@
           "properties": {
             "calls": {"$ref": "#/$defs/count"},
             "ne_intervals": {"$ref": "#/$defs/count"},
+            "calls_with_ne": {"$ref": "#/$defs/count"},
             "gpu_intervals": {"$ref": "#/$defs/count"},
             "cpu_segments": {"$ref": "#/$defs/count"}
           }

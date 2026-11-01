@@ -109,7 +109,9 @@ def test_binary_scan(tool, tmp_path):
 
     (tmp_path / "clean.c").write_text('#include <stdio.h>\nint main(void) { puts("ok"); return 0; }\n')
     (tmp_path / "thermal.m").write_text("#import <Foundation/Foundation.h>\n"  # objc_msgSend selector stubs
-                                        "long f(void) { return [[NSProcessInfo processInfo] thermalState]; }\n")
+                                        "extern void *__dso_handle;\n"  # defined by the linker for each image
+                                        "long f(void) { return [[NSProcessInfo processInfo] thermalState]; }\n"
+                                        "void *g(void) { return &__dso_handle; }\n")
     (tmp_path / "missing.c").write_text("void soliton_fixture_missing(void);\n"
                                         "void f(void) { soliton_fixture_missing(); }\n")
     (tmp_path / "extra.c").write_text("int extra(void) { return 1; }\n")

@@ -1,0 +1,3 @@
+<?xml version="1.0"?>
+<trace-query-result><node xpath="fixture: ane-hw-intervals, trimmed and sanitized"><schema name="ane-hw-intervals"><col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col><col><mnemonic>channel-name</mnemonic></col><col><mnemonic>event-depth</mnemonic></col><col><mnemonic>event-label</mnemonic></col><col><mnemonic>state</mnemonic></col><col><mnemonic>color</mnemonic></col></schema>
+</node></trace-query-result>

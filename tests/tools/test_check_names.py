@@ -30,7 +30,8 @@ def test_stdin_checks_only_the_listed_paths(tool, tree, tmp_path):
 
 
 def test_environments_and_build_products_are_skipped(tool, tree, tmp_path):
-    root = tree({".venv/lib/site.py": "zebraquartz\n", "runtime/.build/out.txt": "zebraquartz\n", "a.md": "clean\n"})
+    root = tree({".venv/lib/site.py": "zebraquartz\n", "runtime/.build/out.txt": "zebraquartz\n", "a.md": "clean\n",
+                 "harness/results/runs/r/traces/run.trace/data.txt": "zebraquartz\n"})
     deny = tmp_path / "deny.txt"
     deny.write_text("zebraquartz\n")
     code, out = tool("check_names.py", "--root", root, "--denylist", deny)

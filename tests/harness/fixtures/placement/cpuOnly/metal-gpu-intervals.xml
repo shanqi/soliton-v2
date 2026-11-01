@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<trace-query-result><node xpath="fixture: metal-gpu-intervals, trimmed and sanitized"><schema name="metal-gpu-intervals"><col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col><col><mnemonic>channel-name</mnemonic></col><col><mnemonic>event-label</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>
+<row><v fmt="00:00.703.859">703859166</v><v fmt="12.25 µs">12250</v><v fmt="Vertex">Vertex</v><v fmt="other" /><v fmt="other-process (1)" /></row>
+<row><v fmt="00:00.703.871">703871875</v><v fmt="53.79 µs">53791</v><v fmt="Fragment">Fragment</v><v fmt="other" /><v fmt="other-process (1)" /></row>
+<row><v fmt="00:00.703.883">703883125</v><v fmt="11.67 µs">11666</v><v fmt="Vertex">Vertex</v><v fmt="other" /><v fmt="other-process (1)" /></row>
+<row><v fmt="00:00.703.898">703898291</v><v fmt="96.54 µs">96542</v><v fmt="Vertex">Vertex</v><v fmt="other" /><v fmt="other-process (1)" /></row>
+<row><v fmt="00:00.703.926">703926000</v><v fmt="21.08 µs">21083</v><v fmt="Fragment">Fragment</v><v fmt="other" /><v fmt="other-process (1)" /></row>
+</node></trace-query-result>

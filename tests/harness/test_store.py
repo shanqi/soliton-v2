@@ -63,6 +63,16 @@ def test_listing_a_missing_store_creates_nothing(tmp_path):
     assert store.list() == [] and not store.root.exists()
 
 
+def test_a_diagnostic_run_has_no_plan(tmp_path):
+    hello, _, rest = fixture()
+    store = results.Store(tmp_path / "store")
+    with store.create_run({**hello, "run_kind": "diagnostic"}, None, started_at=STARTED) as run:
+        run.write(rest[2])  # an evidence record
+    assert sorted(p.name for p in run.path.iterdir()) == ["env.json", "records.jsonl"]
+    assert [r["kind"] for r in store.read_run(run.run_id)] == ["hello", "evidence"]
+    assert store.list()[0][0] == run.run_id
+
+
 def test_an_invalid_hello_creates_nothing(tmp_path):
     hello, plan, _ = fixture()
     store = results.Store(tmp_path / "store")

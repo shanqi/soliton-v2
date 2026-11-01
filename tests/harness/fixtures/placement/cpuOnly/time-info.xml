@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<trace-query-result><node xpath="fixture: time-info, trimmed and sanitized"><schema name="time-info"><col><mnemonic>update-time</mnemonic></col><col><mnemonic>mabs-epoch</mnemonic></col><col><mnemonic>mct-epoch</mnemonic></col><col><mnemonic>timebase-info</mnemonic></col><col><mnemonic>trace-start-time</mnemonic></col></schema>
+<row><v fmt="00:00.000.000">0</v><v fmt="16202024354299">16202024354299</v><v fmt="68192556639614">68192556639614</v><v fmt="125/3" /><v fmt="10/31/26, 5:19:08 PM">1793492348.201051950</v></row>
+</node></trace-query-result>

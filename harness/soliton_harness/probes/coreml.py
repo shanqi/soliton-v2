@@ -5,6 +5,7 @@ every op, and the share of the program's estimated cost that each device would t
 """
 import collections
 import importlib.metadata
+import pathlib
 import time
 import warnings
 
@@ -39,9 +40,19 @@ def device_name(device):
     return "unknown"
 
 
+def compile_model(package, destination):
+    """Compile a model package to a .mlmodelc at `destination`."""
+    return pathlib.Path(ct.models.utils.compile_model(str(package), str(destination)))
+
+
 def planned_devices(model, units="cpu_and_ne"):
     """For each op of the main function: its name, preferred and supported devices, and estimated cost."""
-    plan = MLComputePlan.load_from_path(model.get_compiled_model_path(), compute_units=UNITS[units])
+    return planned_devices_at(model.get_compiled_model_path(), units)
+
+
+def planned_devices_at(compiled, units="cpu_and_ne"):
+    """planned_devices for a compiled model (.mlmodelc) on disk."""
+    plan = MLComputePlan.load_from_path(str(compiled), compute_units=UNITS[units])
     rows = []
     for op in plan.model_structure.program.functions["main"].block.operations:
         usage = plan.get_compute_device_usage_for_mlprogram_operation(op)
@@ -68,6 +79,28 @@ def planned_residency(rows):
         totals[r["preferred"]] += r["cost"] if use_cost else 1.0
     total = sum(totals.values())
     return {RESIDENCY_KEYS[d]: v / total for d, v in sorted(totals.items()) if d in RESIDENCY_KEYS} if total else {}
+
+
+def placement_probe(directory):
+    """EXP-0013's probe model, saved as directory/probe.mlpackage: 12 fp16 1x1 convs (768 channels) with ReLU
+    on a (1, 768, 1, 64) input, which the compute plan places entirely on the Neural Engine."""
+    from coremltools.converters.mil import Builder as mb
+    from coremltools.converters.mil.mil import types
+
+    channels, tokens, layers = 768, 64, 12
+    rng = np.random.default_rng(0)
+    weights = [(rng.standard_normal((channels, channels, 1, 1)) / np.sqrt(channels)).astype(np.float16)
+               for _ in range(layers)]
+
+    @mb.program(input_specs=[mb.TensorSpec((1, channels, 1, tokens), dtype=types.fp16)], opset_version=OPSET)
+    def program(x):
+        for w in weights:
+            x = mb.relu(x=mb.conv(x=x, weight=w))
+        return x
+
+    path = pathlib.Path(directory) / "probe.mlpackage"
+    convert(program).save(str(path))
+    return path
 
 
 def predict(model, feed, state=None):
