@@ -48,6 +48,19 @@ def test_parameters_and_their_formats(checkpoint):
         store.load("model.layers.1.input_layernorm.weight")
 
 
+def test_the_author_stage_s_settings_override_config_json(checkpoint):
+    """The spec's quantization (mlx-lm's per-layer settings, inferred from the tensors) names the layers config.json
+    leaves to its defaults."""
+    spec_form = {"mode": "affine", "bits": 8, "group_size": 64,
+                 "overrides": {"model.layers.0.linear_attn.in_proj": {"bits": 4, "group_size": 64}}}
+    store = ir.WeightStore(checkpoint[0], spec_form)
+    assert store.source_format("lm_head.weight") == {"kind": "affine", "bits": 8, "group_size": 64}
+    assert store.source_format("model.layers.0.linear_attn.in_proj.weight")["bits"] == 4
+    unquantized = ir.WeightStore(checkpoint[0], {"bits": 4, "group_size": 64, "overrides": {"lm_head": False}})
+    with pytest.raises(ir.WeightError, match="not quantized"):
+        unquantized.source_format("lm_head.weight")
+
+
 def test_data_reads_back_as_mlx_wrote_it(checkpoint):
     directory, arrays = checkpoint
     store = ir.WeightStore(directory)

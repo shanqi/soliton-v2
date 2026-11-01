@@ -48,6 +48,7 @@ ZOO = [
                           mx.unflatten(a, 1, (2, 2))], [x(3, 4)]),
     ("joins", lambda a, b: [mx.concatenate([a, b], axis=1), *mx.split(a, [1, 3], axis=1), a[1:3, ::2], a[::-1, 1:]],
      [x(3, 4), x(3, 2)]),
+    ("negative strides", lambda a: [a[3:-3:-1], a[::-2], a[-1:-5:-2], a[3:0:-2], a[:, 2:-4:-1]], [x(4, 4)]),
     ("dynamic", lambda a, u, i: [mx.slice_update(a, u, i, axes=(1,)), mx.slice(a, i, (1,), (1, 2)),
                                  mx.take_along_axis(a, mx.array([[0, 2], [1, 1], [3, 0]]), axis=1)],
      [x(3, 4), x(3, 2), mx.array([1], mx.int32)]),
@@ -213,3 +214,31 @@ def test_structural_hashes_see_structure_not_weights():
         check_schedule({"pattern": ["dense"], "repeat": 3}, blocks, schedule)
     with pytest.raises(ScheduleError, match="declares 2 blocks"):
         check_schedule({"pattern": ["dense"], "repeat": 2}, blocks, schedule)
+
+
+def test_a_kind_with_an_underscore_names_its_templates_apart():
+    holder = ir.Module("traced", {}, [])
+    a, slots_a = block_module(1.0, 1e-5, "layers.0.")
+    c, slots_c = block_module(1.0, 1e-6, "layers.1.")
+    blocks = [Block(i, "full_attention", f"layers.{i}.", None) for i in range(2)]
+    templates, _, schedule = group([(blocks[0], a, structural_hash(holder, a, slots_a.__getitem__), slots_a),
+                                    (blocks[1], c, structural_hash(holder, c, slots_c.__getitem__), slots_c)])
+    assert [t.name for t in templates] == ["full_attention", "full_attention_2"]
+    with pytest.raises(ScheduleError, match="block 1 \\(full_attention\\) traces as template full_attention_2"):
+        check_schedule({"pattern": ["full_attention"], "repeat": 2}, blocks, schedule)
+
+
+def test_a_constant_output_keeps_its_data():
+    c = mx.array(np.arange(4, dtype=np.float32))                       # evaluated: a constant of the trace
+    module, imported = trace_of(lambda a: [a + 1, c], [x(4)], "gpu")
+    f = module.function("f")
+    out = f.value_map()[f.results[1].value]
+    assert out.const == {"inline": [0.0, 1.0, 2.0, 3.0]} and ir.verify(module) == []
+
+
+def test_an_unknown_primitive_is_named_with_the_module_before_it():
+    def fn(h, **p):
+        return [mx.erf(h @ p["lin.weight"].T)]
+    cap = capture(fn, [x(1, 8)], {"lin.weight": x(8, 8)}, "gpu", record=False)
+    with pytest.raises(TraceError, match="op2 \\(Erf\\) \\(after module lin\\): primitive Erf is not in the MLX"):
+        import_capture(cap, "f", "block", [(None, None)], [(None, None)])

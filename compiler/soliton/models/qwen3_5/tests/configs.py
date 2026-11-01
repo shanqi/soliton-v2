@@ -42,9 +42,10 @@ def real(name):
 REAL = sorted(p.stem for p in CONFIGS.glob("*.json"))
 
 
-def write_tiny(directory, dtype=mx.float32, quantized=True, **text):
-    """The tiny random model, quantized to 4 bits or not, saved as mlx-lm saves a checkpoint (its parameter names, its
-    config with `text` changed), with stand-in host files. Returns the directory."""
+def write_tiny(directory, dtype=mx.float32, quantized=True, predicate=None, **text):
+    """The tiny random model, quantized to 4 bits (or per `predicate`, nn.quantize's class predicate) or not, saved as
+    mlx-lm saves a checkpoint (its parameter names, its config with `text` changed), with stand-in host files. Returns
+    the directory."""
     config = tiny()
     config["text_config"].update(text)
     if not quantized:
@@ -52,7 +53,7 @@ def write_tiny(directory, dtype=mx.float32, quantized=True, **text):
     mx.random.seed(0)
     model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(config))
     if quantized:
-        nn.quantize(model, group_size=64, bits=4)
+        nn.quantize(model, group_size=64, bits=4, class_predicate=predicate)
     if dtype != mx.float32:
         model.set_dtype(dtype)
     directory = pathlib.Path(directory)

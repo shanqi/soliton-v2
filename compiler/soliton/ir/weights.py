@@ -47,11 +47,24 @@ def bf16_to_fp32(raw):
     return (np.asarray(raw, np.uint32) << 16).view(np.float32)
 
 
+def _settings(quantization):
+    """(defaults, {module path: settings, or False for a module stored unquantized}) from config.json's form (defaults
+    with per-module entries beside them) or the author stage's (defaults with an `overrides` map)."""
+    defaults = {k: quantization[k] for k in ("mode", "bits", "group_size") if k in quantization}
+    if "overrides" in quantization:
+        return defaults, dict(quantization["overrides"])
+    return defaults, {k: v for k, v in quantization.items() if k not in ("mode", "bits", "group_size")}
+
+
 class WeightStore:
-    def __init__(self, directory):
+    """`quantization` is what mlx-lm's loader applies, as the author stage records it (ModelSpec.quantization), when
+    the checkpoint's layers differ from config.json's settings; without it, config.json's settings stand."""
+
+    def __init__(self, directory, quantization=None):
         self.directory = pathlib.Path(directory)
         config = json.loads((self.directory / "config.json").read_text())
-        self.quantization = config.get("quantization") or config.get("quantization_config") or {}
+        self.quantization = (quantization if quantization is not None else
+                             config.get("quantization") or config.get("quantization_config") or {})
         self.tensors = {}
         for path in sorted(self.directory.glob("*.safetensors")):
             self.tensors.update({name: (path, *t) for name, t in _tensors(path).items()})
@@ -73,12 +86,15 @@ class WeightStore:
         return [path]
 
     def source_format(self, path):
-        """{"kind": "fp32" | "fp16" | "bf16"}, or {"kind": "affine", "bits", "group_size"} from config.json (a
-        module's own entry overrides the defaults)."""
+        """{"kind": "fp32" | "fp16" | "bf16"}, or {"kind": "affine", "bits", "group_size"} from the quantization
+        settings (a module's own entry overrides the defaults)."""
         parts = self._parts(path)
         if len(parts) > 1:
-            q = self.quantization.get(path.removesuffix(".weight"))
-            q = q if isinstance(q, dict) else self.quantization
+            defaults, modules = _settings(self.quantization)
+            q = modules.get(path.removesuffix(".weight"), defaults)
+            if q is False:
+                raise WeightError(f"{path}: stored with scales, but its settings say it is not quantized")
+            q = {**defaults, **q}
             if q.get("mode", "affine") != "affine" or len(parts) != 3:
                 raise WeightError(f"{path}: quantization mode {q.get('mode')!r} is not MLX affine")
             return {"kind": "affine", "bits": q["bits"], "group_size": q["group_size"]}

@@ -8,7 +8,8 @@ import hashlib
 from soliton import ir
 
 METADATA = {"family": "qwen3_5", "model_package": "qwen3_5", "source": {"repo": "tests/fixtures/qwen3_5-tiny-4bit",
-            "revision": None}, "mlx": "0.32.4", "mlx_lm": "0.32.2", "device_profile": None}
+            "revision": None}, "mlx": "0.32.4", "mlx_lm": "0.32.2", "device_profile": None,
+            "trace": {"device": "gpu", "entry": "decode", "seq_len": 1, "capacity": None}}
 
 
 def digest(text):

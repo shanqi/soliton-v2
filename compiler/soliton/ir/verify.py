@@ -143,6 +143,20 @@ def _types(op, values, functions, where, problems):
                 problems.append(f"{what}: its {side} {mine} differ from reference function {ref.name}'s {refs}")
 
 
+def _formats(op, values, weights, where, problems):
+    """An op that reads MLX affine weights with its own bits and group size attrs must read them as they are stored."""
+    if "bits" not in op.attrs and "group_size" not in op.attrs:
+        return
+    for vid in op.operands:
+        v = values.get(vid)
+        ref = weights.get(v.weight) if v is not None and v.weight is not None else None
+        if ref is not None and ref.source_format.get("kind") == "affine" and any(
+                op.attrs.get(k, ref.source_format[k]) != ref.source_format[k] for k in ("bits", "group_size")):
+            problems.append(f"{where}: op {op.id} ({op.kind}) reads {ref.id} as {op.attrs.get('bits')}-bit, group "
+                            f"{op.attrs.get('group_size')}; it is stored {ref.source_format['bits']}-bit, group "
+                            f"{ref.source_format['group_size']}")
+
+
 def _downstream(f, values, start=0):
     """Every value computed from `values` by ops number `start` onward (ops are in definition order)."""
     live = set(values)
@@ -224,6 +238,7 @@ def _function(f, module_weights, module_states, functions, stage, problems):
                 problems.append(f"{where}: composite op {op.id} names no reference function "
                                 f"({op.composite.get('reference')!r})")
         _types(op, values, functions, where, problems)
+        _formats(op, values, module_weights, where, problems)
     for p in f.results:
         if p.value not in defined:
             problems.append(f"{where}: result {p.value} is never defined")

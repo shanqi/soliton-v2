@@ -68,7 +68,7 @@ class _Importer:
     def __init__(self, capture, where, weight_id, markers, reference):
         self.version, self.where = capture.mlx, where
         self.weight_id, self.markers, self.reference = weight_id, markers, reference
-        self.values, self.ops, self.histogram = {}, [], Counter()
+        self.values, self.ops, self.histogram, self.module = {}, [], Counter(), None
         self.keywords = {n: k for e in capture.events if e["type"] == "keyword_inputs" for k, n in e["keywords"]}
 
     def declare(self, n, shape, dtype, const=None):
@@ -87,13 +87,16 @@ class _Importer:
         where = f"{self.where} op{index} ({name})"
         results = [self.declare(n, shape, dtype) for n, shape, dtype in e["outputs"]]
         operands = [n for n, _, _ in e["inputs"]]
+        params = [self.keywords[o] for o in operands if o in self.keywords]
         try:
             kind, attrs = decode(self.version, name, list(e["arguments"]),
                                  [(n, shape, self.values[n].dtype) for n, shape, _ in e["outputs"]])
         except SchemaError as err:
-            raise TraceError(f"{where}: {err}") from None
-        provenance = {"primitive": name, "params": [self.keywords[o] for o in operands if o in self.keywords],
-                      "passes": []}
+            near = f" (after module {self.module})" if self.module else ""
+            raise TraceError(f"{where}{near}: {err}") from None
+        if params:
+            self.module = params[0].rsplit(".", 1)[0]
+        provenance = {"primitive": name, "params": params, "passes": []}
         composite = None
         if name == "CustomKernel":
             marker, payload = marker_of(e["arguments"], self.markers, where)
@@ -124,8 +127,9 @@ class _Importer:
                 outputs = [self.declare(n, shape, dtype) for n, shape, dtype in e["outputs"]]
             elif e["type"] == "constants":
                 for n, array in e["constants"]:
-                    self.declare(n, array.shape, array.dtype,
-                                 {"inline": inline(array, f"{self.where} constant {n}")})
+                    data = {"inline": inline(array, f"{self.where} constant {n}")}
+                    self.declare(n, array.shape, array.dtype, data)
+                    self.values[n].const = data            # an output may be a constant, declared before it
             elif e["type"] == "primitive":
                 self.primitive(e)
         if len(inputs) != len(args) or len(outputs) != len(results):

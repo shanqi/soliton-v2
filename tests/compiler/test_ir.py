@@ -126,6 +126,16 @@ def test_type_rule_problems(change, expected):
     assert any(expected in p for p in problems(change)), problems(change)
 
 
+def test_an_affine_weight_is_read_with_its_stored_settings():
+    """The traced linear block reads its 4-bit, group-64 projection as such; read as 8-bit, it is refused."""
+    module = blocks.linear_block()
+    assert ir.verify(module) == []
+    op = next(op for op in module.functions[0].ops if op.kind == "mlx.QuantizedMatmul")
+    op.attrs["bits"] = 8
+    assert any("reads w1 as 8-bit, group 64; it is stored 4-bit, group 64" in p for p in ir.verify(module)), \
+        ir.verify(module)
+
+
 def test_a_composite_must_match_its_reference_function():
     module = blocks.linear_block()
     module.function("gated_delta_reference").args[5], module.function("gated_delta_reference").args[6] = (

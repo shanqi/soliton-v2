@@ -4,6 +4,7 @@ IR, grouped into templates and checked against the spec's schedule; the head tra
 module per entry point and shape, the weight index and the goldens."""
 import json
 import pathlib
+import shutil
 
 import mlx.core as mx
 from mlx.utils import tree_flatten
@@ -96,23 +97,35 @@ def check_states(decls, spec_states, T):
             raise TraceError(f"state {d.name} traces as {list(d.shape)}; the spec declares {list(expected)}")
 
 
-def metadata(spec):
+def metadata(spec, device, entry, S, T):
+    """The module's metadata: the source and toolchain, and how it was traced (the device MLX traced on, the entry
+    point, its new tokens per call and its KV capacity)."""
     return {"family": spec.family, "model_package": spec.family,
             "source": {"repo": spec.source["repo"], "revision": spec.source["revision"]},
-            "mlx": spec.toolchain["mlx"], "mlx_lm": spec.toolchain["mlx_lm"], "device_profile": None}
+            "mlx": spec.toolchain["mlx"], "mlx_lm": spec.toolchain["mlx_lm"], "device_profile": None,
+            "trace": {"device": device, "entry": entry, "seq_len": S, "capacity": T}}
 
 
-def trace_stack(model, family, spec, S, T, weights, types, device="gpu", record=True):
+def capture_step(step, device, record, where):
+    """The step's capture; MLX's own refusals (an unexportable primitive, say) are named by `where`."""
+    try:
+        return capture(step.fn, [a for *_, a in step.args], step.params, device, record)
+    except (RuntimeError, ValueError) as e:
+        raise TraceError(f"{where}: {e}") from None
+
+
+def trace_stack(model, family, spec, S, T, weights, types, device="gpu", record=True, entry=None):
     """The block stack at S new tokens and capacity T: a module of block templates (each function written with its
     first instance's weights), their instances, the composites' reference functions, the weights and every block's
     states. Without `record`, marked calls trace as their stock functions. Returns (module, {template: primitive
     histogram})."""
     plan, refs, traced = family.tracing, References(device), []
     for block in plan.blocks(model):
+        where = f"{family.name} block {block.index} ({block.prefix.rstrip('.')})"
         step = plan.block_step(block, S, T, types)
-        imported = import_capture(capture(step.fn, [a for *_, a in step.args], step.params, device, record),
-                                  f"layer{block.index}", "block", [(r, s) for r, s, _ in step.args], step.results,
-                                  markers=family.markers, reference=refs, where=f"block {block.index}")
+        imported = import_capture(capture_step(step, device, record, where), f"layer{block.index}", "block",
+                                  [(r, s) for r, s, _ in step.args], step.results, markers=family.markers,
+                                  reference=refs, where=where)
         traced.append((block, imported, {w: p.removeprefix(block.prefix) for w, p in imported.weights.items()}))
     references = ir.Module("traced", {}, refs.functions)
     templates, functions, schedule = group([(block, imp.function, structural_hash(references, imp.function,
@@ -124,7 +137,8 @@ def trace_stack(model, family, spec, S, T, weights, types, device="gpu", record=
     component = spec.component(COMPONENT)
     check_schedule(component.block_schedule, [block for block, _, _ in traced], schedule)
     used = sorted({w for t in templates for inst in t.instances for w in inst.bindings.values()})
-    module = ir.Module("traced", metadata(spec), [*functions, *refs.functions], [weights.ref(w) for w in used],
+    module = ir.Module("traced", metadata(spec, device, entry or ("decode" if S == 1 else "prefill"), S, T),
+                       [*functions, *refs.functions], [weights.ref(w) for w in used],
                        _states([imp.function for _, imp, _ in traced], component.states), templates)
     check_states(module.states, component.states, T)
     ir.check(module)
@@ -133,11 +147,10 @@ def trace_stack(model, family, spec, S, T, weights, types, device="gpu", record=
 
 def trace_head(model, family, spec, S, weights, types, device="gpu"):
     """The head at S positions: one function, its weights."""
-    step = family.tracing.head_step(model, S, types)
-    imported = import_capture(capture(step.fn, [a for *_, a in step.args], step.params, device), "head", "head",
-                              [(r, s) for r, s, _ in step.args], step.results, markers=family.markers,
-                              where="the head")
-    module = ir.Module("traced", metadata(spec), [imported.function],
+    step, where = family.tracing.head_step(model, S, types), f"{family.name} head"
+    imported = import_capture(capture_step(step, device, True, where), "head", "head",
+                              [(r, s) for r, s, _ in step.args], step.results, markers=family.markers, where=where)
+    module = ir.Module("traced", metadata(spec, device, "head", S, None), [imported.function],
                        [weights.ref(w) for w in sorted(imported.weights)])
     ir.check(module)
     return module, {"head": dict(sorted(imported.histogram.items()))}
@@ -146,11 +159,12 @@ def trace_head(model, family, spec, S, weights, types, device="gpu"):
 def trace_whole(model, family, spec, S, T, weights, types, device="gpu"):
     """The whole forward pass, embeddings to logits, as one function `stack` (a tiny config's composition check; a
     large model is never traced whole)."""
-    step, refs = family.tracing.stack_step(model, S, T, types), References(device)
-    imported = import_capture(capture(step.fn, [a for *_, a in step.args], step.params, device), "stack",
-                              "decode" if S == 1 else "prefill", [(r, s) for r, s, _ in step.args], step.results,
-                              markers=family.markers, reference=refs, where="the whole stack")
-    module = ir.Module("traced", metadata(spec), [imported.function, *refs.functions],
+    step, refs, where = family.tracing.stack_step(model, S, T, types), References(device), f"{family.name} stack"
+    entry = "decode" if S == 1 else "prefill"
+    imported = import_capture(capture_step(step, device, True, where), "stack", entry,
+                              [(r, s) for r, s, _ in step.args], step.results, markers=family.markers,
+                              reference=refs, where=where)
+    module = ir.Module("traced", metadata(spec, device, entry, S, T), [imported.function, *refs.functions],
                        [weights.ref(w) for w in sorted(imported.weights)],
                        _states([imported.function], spec.component(COMPONENT).states))
     ir.check(module)
@@ -162,22 +176,63 @@ def shapes_of(spec):
     return [(e.name, e.seq_len, T) for e in spec.component(COMPONENT).entry_points for T in e.buckets or [None]]
 
 
+def check_shapes(spec, shapes):
+    """Each (entry, S, T) names an entry point of the spec at its own S; an entry point with buckets takes a capacity
+    T ≥ S (a bucket of the spec, or another for a test), one without takes none."""
+    entries = {e.name: e for e in spec.component(COMPONENT).entry_points}
+    for entry, S, T in shapes:
+        if entry not in entries:
+            raise ValueError(f"{entry} is not an entry point of {spec.family}'s {COMPONENT} component (it has "
+                             f"{', '.join(entries)})")
+        e = entries[entry]
+        if S != e.seq_len:
+            raise ValueError(f"{entry} takes S = {e.seq_len} new tokens per call, not {S}")
+        if e.buckets and (T is None or T < S):
+            raise ValueError(f"{entry} needs a KV capacity T of at least S = {S} (the spec's buckets: "
+                             f"{', '.join(map(str, e.buckets))})")
+        if not e.buckets and T is not None:
+            raise ValueError(f"{entry} has no KV capacity; give it as {entry}={S}")
+    if len(set(shapes)) != len(shapes):
+        raise ValueError("a shape is given twice")
+
+
 def file_name(entry, S, T):
     return f"{entry}@S{S}" + (f",T{T}" if T is not None else "") + ".ir.json"
 
 
-def check_replay(module, step, name, weights, device, key):
-    """Function `name` of the module replayed with MLX equals the step's own MLX run bit for bit, on random float
-    inputs (integer inputs keep their examples)."""
+def replay_inputs(step, key, varied):
+    """Random float inputs for a step; its integer inputs at their examples (a full chunk at position 0) or, when
+    `varied`, at a middle position (in [1, T − S]) and half a chunk of real rows (in [1, S − 1])."""
+    roles = {role: a for role, _, a in step.args}
+    S = roles["hidden"].shape[1]
+    T = roles["mask"].shape[-1] if "mask" in roles else None
     keys = mx.random.split(key, len(step.args))
-    inputs = [(mx.random.normal(a.shape, key=k) * 0.5).astype(a.dtype) if mx.issubdtype(a.dtype, mx.floating) else a
-              for (*_, a), k in zip(step.args, keys, strict=True)]
+    out = []
+    for (role, _, a), k in zip(step.args, keys, strict=True):
+        if mx.issubdtype(a.dtype, mx.floating):
+            out.append((mx.random.normal(a.shape, key=k) * 0.5).astype(a.dtype))
+        elif varied and role == "position" and T is not None and T > S:
+            out.append(mx.array((T - S) // 2 + 1, a.dtype))
+        elif varied and role == "lengths" and S > 1:
+            out.append(mx.full(a.shape, max(1, S // 2), a.dtype))
+        else:
+            out.append(a)
+    return out
+
+
+def check_replay(module, step, name, weights, device, key):
+    """Function `name` of the module replayed with MLX equals the step's own MLX run bit for bit (values, shapes and
+    dtypes), on random float inputs, once at the step's integer examples and once at another position and length."""
     f = module.function(name)
-    expected = run(step.fn, inputs, step.params, device)
-    got = replay.run(module, name, {p.value: x for p, x in zip(f.args, inputs, strict=True)}, weights, device)
-    for port, e in zip(f.results, expected, strict=True):
-        if not mx.array_equal(got[port.value], e, equal_nan=True).item():
-            raise TraceError(f"{name}: result {port.role} replays unlike the MLX run")
+    for varied in (False, True):
+        inputs = replay_inputs(step, key, varied)
+        expected = run(step.fn, inputs, step.params, device)
+        got = replay.run(module, name, {p.value: x for p, x in zip(f.args, inputs, strict=True)}, weights, device)
+        for port, e in zip(f.results, expected, strict=True):
+            g = got[port.value]
+            if g.dtype != e.dtype or g.shape != e.shape or not mx.array_equal(g, e, equal_nan=True).item():
+                raise TraceError(f"{name}: result {port.role} replays unlike the MLX run"
+                                 + (" at another position and length" if varied else ""))
 
 
 def model_weights(model, module):
@@ -196,11 +251,12 @@ def model_weights(model, module):
 def trace(directory, work, shapes=None, device="gpu", check=True, log=print):
     """Stage 2 for the checkpoint in `directory` into work/traced/. `shapes` ([(entry, S, T)]) defaults to the spec's
     entry points and buckets; `check` replays each template's first instance and the head against MLX, bit for bit.
-    Returns the IR files written and the goldens."""
-    directory, out = pathlib.Path(directory), pathlib.Path(work) / "traced"
+    traced/ is built aside and replaces the old one only when the whole stage succeeds. Returns the IR files written
+    and the goldens."""
+    directory, work = pathlib.Path(directory), pathlib.Path(work)
     family = resolve(read_config(directory)[1])
     spec = author(directory, family)
-    authored = pathlib.Path(work) / "authored" / "spec.json"
+    authored = work / "authored" / "spec.json"
     if not authored.is_file():
         raise FileNotFoundError(f"{authored} is missing: run soliton author first")
     if authored.read_text() != spec.dumps():
@@ -208,34 +264,47 @@ def trace(directory, work, shapes=None, device="gpu", check=True, log=print):
     plan = family.tracing
     if plan is None:
         raise TraceError(f"the {family.name} model package has no trace plan")
+    shapes = list(shapes) if shapes else shapes_of(spec)
+    check_shapes(spec, shapes)
     model = load_model(directory, lazy=True)[0]
-    weights = Weights(ir.WeightStore(directory))
+    weights = Weights(ir.WeightStore(directory, spec.quantization or {}))
+    out, partial = work / "traced", work / "traced.partial"
+    shutil.rmtree(partial, ignore_errors=True)
     goldens, written, key = {}, [], mx.random.key(0)
-    with family.patched():
-        types = plan.types(model)
-        blocks = {b.index: b for b in plan.blocks(model)}
-        for entry, S, T in shapes or shapes_of(spec):
-            if entry == "head":
-                module, histograms = trace_head(model, family, spec, S, weights, types, device)
-                checks = [(plan.head_step(model, S, types), "head")]
-            else:
-                module, histograms = trace_stack(model, family, spec, S, T, weights, types, device)
-                checks = [(plan.block_step(blocks[int(t.instances[0].name.removeprefix("layer"))], S, T, types),
-                           t.function) for t in module.templates]
-            if check:
-                arrays = model_weights(model, module)
-                for step, name in checks:
-                    check_replay(module, step, name, arrays, device, key)
-            name = file_name(entry, S, T)
-            path = out / COMPONENT / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(ir.dumps(module))
-            written.append(path)
-            goldens[name.removesuffix(".ir.json")] = histograms
-            parts = [f"{t.name} × {len(t.instances)}" for t in module.templates] or [
-                f"{f.name}, {len(f.ops)} ops" for f in module.functions]
-            log(f"{entry} S={S}" + (f" T={T}" if T else "") + f": {', '.join(parts)}; {path}")
-    (out / "weights.index.json").write_text(json.dumps(weights.index(), indent=1) + "\n")
-    (out / "goldens").mkdir(exist_ok=True)
-    (out / "goldens" / "histograms.json").write_text(json.dumps(goldens, indent=1, sort_keys=True) + "\n")
+    try:
+        with family.patched():
+            types = plan.types(model)
+            blocks = {b.index: b for b in plan.blocks(model)}
+            for entry, S, T in shapes:
+                if entry == "head":
+                    module, histograms = trace_head(model, family, spec, S, weights, types, device)
+                    checks = [(plan.head_step(model, S, types), "head")]
+                else:
+                    module, histograms = trace_stack(model, family, spec, S, T, weights, types, device, entry=entry)
+                    checks = [(plan.block_step(blocks[int(t.instances[0].name.removeprefix("layer"))], S, T, types),
+                               t.function) for t in module.templates]
+                if check:
+                    arrays = model_weights(model, module)
+                    for step, name in checks:
+                        check_replay(module, step, name, arrays, device, key)
+                name = file_name(entry, S, T)
+                (partial / COMPONENT).mkdir(parents=True, exist_ok=True)
+                (partial / COMPONENT / name).write_text(ir.dumps(module))
+                written.append(out / COMPONENT / name)
+                goldens[name.removesuffix(".ir.json")] = histograms
+                parts = [f"{t.name} × {len(t.instances)}" for t in module.templates] or [
+                    f"{f.name}, {len(f.ops)} ops" for f in module.functions]
+                log(f"{entry} S={S}" + (f" T={T}" if T else "") + f": {', '.join(parts)}")
+        (partial / "weights.index.json").write_text(json.dumps(weights.index(), indent=1) + "\n")
+        (partial / "goldens").mkdir()
+        (partial / "goldens" / "histograms.json").write_text(json.dumps(goldens, indent=1, sort_keys=True) + "\n")
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    old = work / "traced.old"
+    shutil.rmtree(old, ignore_errors=True)
+    if out.exists():
+        out.rename(old)
+    partial.rename(out)
+    shutil.rmtree(old, ignore_errors=True)
     return written, goldens

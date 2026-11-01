@@ -54,11 +54,14 @@ def group(blocks):
     distinct hash, named by the first block's kind (with a suffix when one kind has several), its function the first
     block's renamed `block_<template>`, and an instance `layer<i>` per block. Returns (templates, functions,
     {block index: template name})."""
-    by_hash, templates, functions, schedule = {}, [], [], {}
+    by_hash, templates, functions, schedule, per_kind = {}, [], [], {}, {}
     for block, f, digest, slots in blocks:
         if digest not in by_hash:
-            taken = sum(t.name.split("_")[0] == block.kind for t in templates)
-            name = block.kind if not taken else f"{block.kind}_{taken + 1}"
+            n = per_kind[block.kind] = per_kind.get(block.kind, 0) + 1
+            name = block.kind if n == 1 else f"{block.kind}_{n}"
+            while name in {t.name for t in templates}:          # a kind may itself be named like a suffixed one
+                n += 1
+                name = f"{block.kind}_{n}"
             f.name = f"block_{name}"
             template = ir.Template(name, digest, f.name, sorted(set(slots.values())), [])
             by_hash[digest] = template
@@ -78,7 +81,7 @@ def check_schedule(declared, blocks, schedule):
         raise ScheduleError(f"the spec declares {len(kinds)} blocks; the model has {len(blocks)}")
     template_of_kind, kind_of_template = {}, {}
     for block, kind in zip(blocks, kinds, strict=True):
-        t = schedule[block.index]
+        t = schedule[block.index]                    # template names are unique, one per structural hash
         if block.kind != kind:
             raise ScheduleError(f"block {block.index} is {block.kind}; the spec declares {kind}")
         if template_of_kind.setdefault(kind, t) != t or kind_of_template.setdefault(t, kind) != kind:

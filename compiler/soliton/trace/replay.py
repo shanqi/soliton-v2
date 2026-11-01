@@ -4,6 +4,8 @@ captured callable's bit for bit, which checks the importer and the argument sche
 interpreter (a different implementation) can only agree within tolerance. Composites run their reference function."""
 import mlx.core as mx
 
+from soliton.ir.typerules import recorded_slice
+
 from .capture import default_device
 
 DTYPES = {"fp32": mx.float32, "fp16": mx.float16, "bf16": mx.bfloat16, "int8": mx.int8, "int16": mx.int16,
@@ -22,9 +24,8 @@ class ReplayError(RuntimeError):
 
 
 def _slice(x, a):
-    index = [slice(b, e if s > 0 or e >= 0 else None, s) for b, e, s in zip(a["start"], a["stop"], a["strides"],
-                                                                            strict=True)]
-    return [x[tuple(index)]]
+    """MLX's recorded slice arguments (normalized once by MLX) as Python slices, as the type rules read them."""
+    return [x[tuple(recorded_slice(b, e, s) for b, e, s in zip(a["start"], a["stop"], a["strides"], strict=True))]]
 
 
 def _rms_norm(xs, a):

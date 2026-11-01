@@ -21,7 +21,7 @@ from soliton.models.qwen3_5 import FAMILY
 from soliton.models.qwen3_5 import trace as plan
 from soliton.trace import ScheduleError, TraceError, capture, import_capture, replay
 from soliton.trace.capture import run
-from soliton.trace.stage import Weights, model_weights, trace_head, trace_stack, trace_whole
+from soliton.trace.stage import Weights, model_weights, replay_inputs, trace_head, trace_stack, trace_whole
 
 from .configs import write_tiny
 
@@ -78,9 +78,14 @@ def mlx_run(step, inputs, device="gpu"):
         return run(step.fn, inputs, step.params, device)
 
 
-def random_inputs(step):
-    return [(mx.random.normal(a.shape, key=mx.random.key(i)) * 0.5).astype(a.dtype)
-            if mx.issubdtype(a.dtype, mx.floating) else a for i, (*_, a) in enumerate(step.args)]
+def random_inputs(step, varied=False):
+    """Random float inputs; integer inputs at their examples (a full chunk at position 0) or, `varied`, at another
+    position and length (the stage's own check inputs)."""
+    return replay_inputs(step, mx.random.key(0), varied)
+
+
+def same(got, expected):
+    return got.dtype == expected.dtype and got.shape == expected.shape and mx.array_equal(got, expected).item()
 
 
 @pytest.mark.parametrize("dtype, head_dim, quantized, S, attention", [
@@ -100,14 +105,15 @@ def test_every_block_replays_against_mlx_bit_for_bit(tiny, dtype, head_dim, quan
     weights = model_weights(t.model, module)
     for block in plan.blocks(t.model):
         step = plan.block_step(block, S, T, t.types)
-        inputs = random_inputs(step)
-        expected = mlx_run(step, inputs)
         template = next(tm for tm in module.templates if f"layer{block.index}" in {i.name for i in tm.instances})
         f = module.function(template.function)
-        got = replay.run(module, f.name, {p.value: x for p, x in zip(f.args, inputs, strict=True)}, weights,
-                         instance=f"layer{block.index}")
-        for port, e in zip(f.results, expected, strict=True):
-            assert mx.array_equal(got[port.value], e).item(), (block.index, port.role)
+        for varied in (False, True):
+            inputs = random_inputs(step, varied)
+            expected = mlx_run(step, inputs)
+            got = replay.run(module, f.name, {p.value: x for p, x in zip(f.args, inputs, strict=True)}, weights,
+                             instance=f"layer{block.index}")
+            for port, e in zip(f.results, expected, strict=True):
+                assert same(got[port.value], e), (block.index, port.role, varied)
 
 
 def test_the_head_replays_against_mlx_bit_for_bit(tiny):
@@ -118,7 +124,7 @@ def test_the_head_replays_against_mlx_bit_for_bit(tiny):
     (expected,) = mlx_run(step, inputs)
     f = module.function("head")
     got = replay.run(module, "head", {f.args[0].value: inputs[0]}, model_weights(t.model, module))
-    assert mx.array_equal(got[f.results[0].value], expected).item()
+    assert same(got[f.results[0].value], expected)
 
 
 @pytest.mark.parametrize("S", [1, PREFILL])
@@ -129,7 +135,7 @@ def test_the_interpreter_runs_every_block_as_mlx_does(tiny, S):
     weights = t.store.bind(module)
     for block in plan.blocks(t.model):
         step = plan.block_step(block, S, T, t.types)
-        inputs = random_inputs(step)
+        inputs = random_inputs(step, varied=True)
         expected = mlx_run(step, inputs, "cpu")
         template = next(tm for tm in module.templates if f"layer{block.index}" in {i.name for i in tm.instances})
         f = module.function(template.function)

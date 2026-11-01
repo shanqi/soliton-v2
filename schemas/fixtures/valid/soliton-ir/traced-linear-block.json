@@ -8,7 +8,8 @@
     "source": {"repo": "tests/fixtures/qwen3_5-tiny-4bit", "revision": null},
     "mlx": "0.32.4",
     "mlx_lm": "0.32.2",
-    "device_profile": null
+    "device_profile": null,
+    "trace": {"device": "gpu", "entry": "decode", "seq_len": 1, "capacity": null}
   },
   "weights": [
     {

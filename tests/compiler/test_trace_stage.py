@@ -3,13 +3,19 @@ point and shape (block templates with an instance per block, the head alone), th
 refuses a workspace whose authored spec is missing or stale, and its refusals end in a message."""
 import argparse
 import json
+import pathlib
 
+import jsonschema
 import mlx.core as mx
 import pytest
+from mlx_lm.utils import load_model
 
 from soliton import authoring, cli, ir
+from soliton.models.qwen3_5 import FAMILY
 from soliton.models.qwen3_5.tests.configs import write_tiny
-from soliton.trace import stage
+from soliton.trace import TraceError, replay, stage
+
+SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json").read_text())
 
 
 def run(*argv):
@@ -29,34 +35,74 @@ def checkpoint(tmp_path_factory):
 def test_trace_writes_the_stage_two_artifacts(checkpoint, tmp_path, capsys):
     work = tmp_path / "work"
     assert run("author", checkpoint, "-w", work) == 0
-    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,32", "--shape", "prefill=16,32",
+    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,128", "--shape", "prefill=64,128",
                "--shape", "head=1") == 0
     traced = work / "traced"
     out = capsys.readouterr().out
-    assert "decode S=1 T=32: linear × 3, full × 1" in out and f"wrote {traced}" in out
+    assert "decode S=1 T=128: linear × 3, full × 1" in out and f"wrote {traced}" in out
     names = sorted(p.name for p in (traced / "text").iterdir())
-    assert names == ["decode@S1,T32.ir.json", "head@S1.ir.json", "prefill@S16,T32.ir.json"]
-    decode = ir.loads((traced / "text" / "decode@S1,T32.ir.json").read_text())
+    assert names == ["decode@S1,T128.ir.json", "head@S1.ir.json", "prefill@S64,T128.ir.json"]
+    assert sorted(p.name for p in work.iterdir()) == ["authored", "traced"]
+    decode = ir.loads((traced / "text" / "decode@S1,T128.ir.json").read_text())
     assert ir.verify(decode) == []
+    assert decode.metadata["trace"] == {"device": "gpu", "entry": "decode", "seq_len": 1, "capacity": 128}
+    jsonschema.validate(ir.to_dict(decode), SCHEMA)
     assert [(t.name, t.function, [i.name for i in t.instances]) for t in decode.templates] == [
         ("linear", "block_linear", ["layer0", "layer1", "layer2"]), ("full", "block_full", ["layer3"])]
     assert {s.name for s in decode.states} == {"conv[0]", "conv[1]", "conv[2]", "recurrent[0]", "recurrent[1]",
                                                "recurrent[2]", "kv_k[3]", "kv_v[3]"}
     kv = next(s for s in decode.states if s.name == "kv_k[3]")
-    assert (kv.kind, kv.shape[2], kv.capacity, kv.update) == ("kv", 32, "bucketed", "positional")
+    assert (kv.kind, kv.shape[2], kv.capacity, kv.update) == ("kv", 128, "bucketed", "positional")
     store = ir.WeightStore(checkpoint)
     assert all(w.content_hash == store.content_hash(w.path) for w in decode.weights)
     head = ir.loads((traced / "text" / "head@S1.ir.json").read_text())
     assert [f.name for f in head.functions] == ["head"] and {w.path for w in head.weights} == {
         "language_model.model.norm.weight", "language_model.lm_head.weight"}
+    assert head.metadata["trace"] == {"device": "gpu", "entry": "head", "seq_len": 1, "capacity": None}
     index = json.loads((traced / "weights.index.json").read_text())
     lm_head = index["language_model.lm_head.weight"]
     assert lm_head["format"] == {"kind": "affine", "bits": 4, "group_size": 64}
     assert sorted(lm_head["tensors"]) == ["language_model.lm_head.biases", "language_model.lm_head.scales",
                                           "language_model.lm_head.weight"]
     goldens = json.loads((traced / "goldens" / "histograms.json").read_text())
-    assert goldens["decode@S1,T32"]["linear"]["soliton.gated_delta"] == 1
+    assert goldens["decode@S1,T128"]["linear"]["soliton.gated_delta"] == 1
     assert goldens["head@S1"]["head"] == {"QuantizedMatmul": 1, "RMSNorm": 1}
+
+
+def test_a_new_trace_replaces_the_old_one_whole(checkpoint, tmp_path, capsys):
+    """traced/ holds one run's files: a second run with fewer shapes leaves none of the first's, and a failing run
+    leaves the last good one as it was."""
+    work = tmp_path / "work"
+    assert run("author", checkpoint, "-w", work) == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,32", "--shape", "head=1") == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,16") == 0
+    traced = work / "traced"
+    assert sorted(p.name for p in (traced / "text").iterdir()) == ["decode@S1,T16.ir.json"]
+    assert "language_model.lm_head.weight" not in json.loads((traced / "weights.index.json").read_text())
+    assert list(json.loads((traced / "goldens" / "histograms.json").read_text())) == ["decode@S1,T16"]
+    before = {p: p.read_bytes() for p in traced.rglob("*") if p.is_file()}
+    (work / "authored" / "spec.json").write_text("{}")
+    assert run("trace", checkpoint, "-w", work, "--shape", "head=1") == 1
+    assert {p: p.read_bytes() for p in traced.rglob("*") if p.is_file()} == before
+    assert sorted(p.name for p in work.iterdir()) == ["authored", "traced"]
+
+
+def test_layers_quantized_unlike_the_config_s_default_keep_their_settings(tmp_path, capsys):
+    """lm_head and every down projection stored at 8 bits, config.json saying only 4: each weight is recorded with
+    the settings mlx-lm's loader infers for it, as the traced op reads it."""
+    eight = {"group_size": 64, "bits": 8}
+    (tmp_path / "mixed").mkdir()
+    d = write_tiny(tmp_path / "mixed", mx.bfloat16, predicate=lambda path, m: eight if path.endswith(
+        ("down_proj", "lm_head")) else hasattr(m, "to_quantized"))
+    work = tmp_path / "work"
+    assert run("author", d, "-w", work) == 0
+    assert run("trace", d, "-w", work, "--shape", "decode=1,32", "--shape", "head=1") == 0
+    decode = ir.loads((work / "traced" / "text" / "decode@S1,T32.ir.json").read_text())
+    bits = {w.path: w.source_format["bits"] for w in decode.weights if w.source_format["kind"] == "affine"}
+    assert bits["language_model.model.layers.0.mlp.down_proj.weight"] == 8
+    assert bits["language_model.model.layers.0.mlp.up_proj.weight"] == 4
+    index = json.loads((work / "traced" / "weights.index.json").read_text())
+    assert index["language_model.lm_head.weight"]["format"]["bits"] == 8
 
 
 def test_trace_needs_the_authored_spec(checkpoint, tmp_path, capsys):
@@ -76,7 +122,72 @@ def test_the_spec_s_entry_points_and_buckets_are_the_default_shapes(checkpoint):
                                                              ("head", 1, None)]
 
 
+@pytest.mark.parametrize("shape, message", [
+    ("bogus=1,32", "bogus is not an entry point of qwen3_5's text component"),
+    ("prefill=16,32", "prefill takes S = 64 new tokens per call, not 16"),
+    ("decode=1", "decode needs a KV capacity T of at least S = 1"),
+    ("prefill=64,32", "prefill needs a KV capacity T of at least S = 64"),
+    ("head=1,32", "head has no KV capacity; give it as head=1"),
+])
+def test_shapes_are_checked_against_the_spec(checkpoint, tmp_path, capsys, shape, message):
+    work = tmp_path / "work"
+    assert run("author", checkpoint, "-w", work) == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", shape) == 1
+    assert message in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("bad", ["decode", "decode=0", "decode=1,2,3", "=1", "decode=x"])
 def test_shapes_are_checked(bad):
     with pytest.raises(SystemExit):
         run("trace", "x", "-w", "w", "--shape", bad)
+
+
+@pytest.fixture(scope="module")
+def tiny_traced(checkpoint):
+    """The tiny checkpoint's model, spec and dtypes, its prefill stack (S = 64, T = 128) and its head."""
+    model = load_model(checkpoint, lazy=True)[0]
+    spec = authoring.author(checkpoint)
+    weights = stage.Weights(ir.WeightStore(checkpoint))
+    with FAMILY.patched():
+        types = FAMILY.tracing.types(model)
+        stack, _ = stage.trace_stack(model, FAMILY, spec, 64, 128, weights, types, entry="prefill")
+        head, _ = stage.trace_head(model, FAMILY, spec, 1, weights, types)
+    return model, spec, types, stack, head
+
+
+def upcast(xs, a):
+    """The head's projection replayed in float32: the same values as MLX's bfloat16, another dtype."""
+    w, scales, biases = xs[1]
+    return [mx.quantized_matmul(xs[0], w, scales, biases, transpose=True, group_size=a["group_size"],
+                                bits=a["bits"]).astype(mx.float32)]
+
+
+@pytest.mark.parametrize("kind, op, wrong", [
+    ("linear", "mlx.Less", lambda xs, a: [mx.less_equal(*xs)]),     # only a partial chunk tells them apart
+    ("full", "mlx.RoPE", lambda xs, a: [mx.fast.rope(xs[0], a["dims"], traditional=a["traditional"], base=a["base"],
+                                                     scale=a["scale"], offset=0)]),    # only a later position tells
+    ("head", "mlx.QuantizedMatmul", upcast),                         # only the dtype tells
+])
+def test_the_replay_check_catches_a_wrong_replay(tiny_traced, monkeypatch, kind, op, wrong):
+    """The stage's check runs at another position and length besides the examples', and compares dtypes."""
+    model, spec, types, stack, head = tiny_traced
+    with FAMILY.patched():
+        if kind == "head":
+            module, name, step = head, "head", FAMILY.tracing.head_step(model, 1, types)
+        else:
+            block = next(b for b in FAMILY.tracing.blocks(model) if b.kind == kind)
+            module, name, step = stack, f"block_{kind}", FAMILY.tracing.block_step(block, 64, 128, types)
+        weights = stage.model_weights(model, module)
+        stage.check_replay(module, step, name, weights, "gpu", mx.random.key(0))
+        monkeypatch.setitem(replay.OPS, op, wrong)
+        with pytest.raises(TraceError, match="replays unlike the MLX run"):
+            stage.check_replay(module, step, name, weights, "gpu", mx.random.key(0))
+
+
+def test_mlx_s_own_refusals_name_the_block(tiny_traced, checkpoint):
+    """Without the no-contiguous override, MLX cannot export mlx-lm's conv window: the error names the block."""
+    model, spec, types, _, _ = tiny_traced
+    pure_ops = FAMILY.overrides[0]
+    with authoring.installed(pure_ops, *(m.override() for m in FAMILY.markers)), pytest.raises(
+            TraceError, match=r"qwen3_5 block 0 \(language_model.model.layers.0\): .*Contiguous"):
+        stage.trace_stack(model, FAMILY, spec, 1, 32, stage.Weights(ir.WeightStore(checkpoint)), types)

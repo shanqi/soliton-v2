@@ -28,7 +28,19 @@
         },
         "mlx": {"$ref": "#/$defs/version"},
         "mlx_lm": {"$ref": "#/$defs/version"},
-        "device_profile": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]}
+        "device_profile": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "trace": {
+          "description": "How the trace stage captured this module: the device MLX traced on (on the CPU, fused primitives decompose), and the entry point with its new tokens per call and KV capacity (null for the head).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["device", "entry", "seq_len", "capacity"],
+          "properties": {
+            "device": {"enum": ["gpu", "cpu"]},
+            "entry": {"$ref": "#/$defs/name"},
+            "seq_len": {"type": "integer", "minimum": 1},
+            "capacity": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
+          }
+        }
       }
     },
     "weights": {"type": "array", "items": {"$ref": "#/$defs/weight"}},
