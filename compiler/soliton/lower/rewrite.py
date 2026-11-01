@@ -68,3 +68,52 @@ def consistent(module, functions):
                                                             for w in i.bindings.values()}
     return ir.Module(module.stage, module.metadata, out, [w for w in module.weights if w.id in named], module.states,
                      templates)
+
+
+class Graph:
+    """A function's values, producers and readers."""
+
+    def __init__(self, f):
+        self.f, self.values = f, f.value_map()
+        self.producer = {r: op for op in f.ops for r in op.results}
+        self.readers = {}
+        for op in f.ops:
+            for o in op.operands:
+                self.readers.setdefault(o, []).append(op)
+        self.state_role = {p.value: p.role for p in f.args if p.state is not None}
+
+    def made_by(self, v, kind):
+        op = self.producer.get(v)
+        return op if op is not None and op.kind == kind and op.composite is None else None
+
+    def weight(self, v):
+        value = self.values.get(v)
+        return value is not None and value.weight is not None
+
+    def scalar(self, v):
+        """The number an inline scalar constant holds, or None."""
+        value = self.values.get(v)
+        if value is None or value.const is None or "inline" not in value.const or value.shape:
+            return None
+        return float(value.const["inline"])
+
+
+def subgraph(g, v, inputs):
+    """The ops computing v from `inputs` and inline constants, as a function of them; None when v reads anything
+    else (another argument, a weight or a composite)."""
+    needed, stack = set(), [v]
+    while stack:
+        u = stack.pop()
+        value = g.values[u]
+        if u in inputs or (value.const is not None and value.weight is None):
+            continue
+        op = g.producer.get(u)
+        if op is None or op.composite is not None:
+            return None
+        if op.id not in needed:
+            needed.add(op.id)
+            stack.extend(op.operands)
+    ops = [op for op in g.f.ops if op.id in needed]
+    used = {o for op in ops for o in (*op.operands, *op.results)} | set(inputs)
+    return ir.Function("index", "block", [ir.Port(i) for i in inputs], [ir.Port(v)], [],
+                       [g.values[u] for u in sorted(used)], ops)

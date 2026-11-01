@@ -508,10 +508,26 @@ def attention(xs, attrs):
     return [(out, q.dtype)]
 
 
+@rule("soliton.rotate")
+def rotate(xs, attrs):
+    """x (…, S, D) rotated by host-built tables cos and sin (1, 1, dims, S) on its first `dims` features (the rotate-
+    half form, each table's halves repeated): RoPE once the host has made the tables from the positions."""
+    x, cos, sin = arity(xs, 3)
+    required(attrs, "dims")
+    need(not attrs.get("traditional"), "only the rotate-half form takes tables")
+    for t in (cos, sin):
+        need(matches(t.shape, (1, 1, attrs["dims"], x.shape[-2])), f"a table {list(t.shape)} is not "
+             f"{[1, 1, attrs['dims'], x.shape[-2]]}")
+    need(attrs["dims"] % 2 == 0 and (not known(x.shape[-1]) or attrs["dims"] <= x.shape[-1]),
+         f"rotates {attrs['dims']} of {x.shape[-1]} features")
+    return [(x.shape, x.dtype)]
+
+
 @rule("soliton.causal_conv1d")
 def causal_conv1d(xs, attrs):
     """x (B, S, C), the window of the last K - 1 inputs (B, K - 1, C), the depthwise weight (C, K, 1) and optionally
-    the real lengths (B,): the output (B, S, C) and the next window."""
+    what picks the next window: the real lengths (B,), or the host's one-hot selection (1, 1, K - 1 + S, K - 1) over
+    [window ; x] (B = 1). The output (B, S, C) and the next window."""
     x, window, w, *lengths = arity(xs, 3, 4)
     rank_of(x, 3)
     rank_of(window, 3)
@@ -522,8 +538,14 @@ def causal_conv1d(xs, attrs):
     same(w.shape[2], 1, "the depthwise weight's last axis")
     same(window.shape[0], x.shape[0], "batch of the window")
     need(attrs.get("activation") in (None, "silu"), f"activation {attrs.get('activation')!r}")
-    if lengths:
-        need(not is_float(lengths[0]) and len(lengths[0].shape) == 1, "lengths must be integers (B,)")
+    if lengths and is_float(lengths[0]):
+        k = window.shape[1]
+        rows = k + x.shape[1] if known(k, x.shape[1]) else None
+        need(matches(lengths[0].shape, (1, 1, rows, k)), f"the selection {list(lengths[0].shape)} is not "
+             f"{[1, 1, rows, k]}")
+        same(x.shape[0], 1, "batch of a selected window")
+    elif lengths:
+        need(len(lengths[0].shape) == 1, "lengths must be integers (B,)")
         same(lengths[0].shape[0], x.shape[0], "batch of the lengths")
     return [(x.shape, x.dtype), (window.shape, window.dtype)]
 

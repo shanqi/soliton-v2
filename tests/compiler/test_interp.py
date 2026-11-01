@@ -250,6 +250,25 @@ def test_the_embedding_matches_mlx_lm():
     close(OPS["host.embedding_lookup"]([table, ids[0]], attrs)[0][0, :, 0, :].T, expected[0], 1e-6)
 
 
+def test_rope_by_host_tables_is_rope_by_positions():
+    """soliton.rotate with host.rope_tables' cos and sin equals soliton.rope at the same positions, bit for bit."""
+    x, attrs = normal(1, 3, 5, 16), {"dims": 8, "base": 1e4, "scale": 1.0}
+    positions = np.arange(7, 12, dtype=np.int32)
+    cos, sin = OPS["host.rope_tables"]([positions], {**attrs, "dtype": "fp32"})
+    np.testing.assert_array_equal(OPS["soliton.rotate"]([x, cos, sin], attrs)[0],
+                                  OPS["soliton.rope"]([x, np.array(7, np.int32)], attrs)[0])
+
+
+def test_a_conv_window_the_host_selects_is_the_one_lengths_give():
+    x, window, w = normal(1, 6, 5), normal(1, 3, 5), normal(5, 4, 1)
+    for n in (0, 2, 6):
+        select = OPS["host.conv_select"]([np.array([n], np.int32)], {"window": 3, "chunk": 6, "dtype": "fp32"})[0]
+        by_lengths = OPS["soliton.causal_conv1d"]([x, window, w, np.array([n], np.int32)], {})
+        by_select = OPS["soliton.causal_conv1d"]([x, window, w, select], {})
+        for a, b in zip(by_lengths, by_select, strict=True):
+            np.testing.assert_array_equal(a, b)
+
+
 def test_kv_write_is_a_positional_slice_update():
     cache, new = normal(1, 2, 8, 4), normal(1, 2, 3, 4)
     np.testing.assert_array_equal(OPS["soliton.kv_write"]([cache, new, np.array(4, np.int32)], {"axis": 2})[0],

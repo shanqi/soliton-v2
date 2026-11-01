@@ -73,6 +73,17 @@ def rope(args, attrs):
                    attrs.get("traditional", False))]
 
 
+@reference("soliton.rotate")
+def rotate_by_tables(args, attrs):
+    """RoPE from host tables cos, sin (1, 1, dims, S): x·cos + rotate_half(x)·sin on the first dims features."""
+    x, cos, sin = args
+    dims, half = attrs["dims"], attrs["dims"] // 2
+    c, s = np.swapaxes(np.asarray(cos), -1, -2), np.swapaxes(np.asarray(sin), -1, -2)        # (1, 1, S, dims)
+    x1, x2, rest = x[..., :half], x[..., half:dims], x[..., dims:]
+    out = np.concatenate([x1 * c[..., :half] - x2 * s[..., :half], x2 * c[..., half:] + x1 * s[..., half:]], -1)
+    return [np.concatenate([out, rest], -1)]
+
+
 @reference("soliton.attention")
 def attention(args, attrs):
     """softmax(q kᵀ · scale + mask) v (GQA), times sigmoid(gate) with an output gate; mask kind "none", "causal" or
@@ -89,14 +100,18 @@ def attention(args, attrs):
 @reference("soliton.causal_conv1d")
 def causal_conv1d(args, attrs):
     """mlx-lm's DeltaNet conv: a depthwise causal conv over [window ; x], then the activation; the next window is the
-    last K - 1 inputs, or with lengths the K - 1 inputs ending at each row's real length."""
+    last K - 1 inputs, or with lengths the K - 1 inputs ending at each row's real length, or the rows the host's
+    one-hot selection picks."""
     x, window, w, *lengths = args
     taps = w.shape[1]
     rows = np.concatenate([window, x], axis=1)                                 # (B, K - 1 + S, C)
     s = x.shape[1]
     y = sum(rows[:, j:j + s] * np.asarray(w, np.float32)[:, j, 0] for j in range(taps))
     y = silu(y) if attrs.get("activation") == "silu" else y
-    if lengths:
+    if lengths and np.issubdtype(np.asarray(lengths[0]).dtype, np.floating):
+        nxt = np.swapaxes(np.asarray(lengths[0], np.float32)[0, 0], 0, 1) @ rows[0]           # the host's selection
+        nxt = nxt[None]
+    elif lengths:
         ends = np.clip(np.asarray(lengths[0], np.intp), 0, s)
         nxt = np.stack([rows[b, e:e + taps - 1] for b, e in enumerate(ends)])
     else:
