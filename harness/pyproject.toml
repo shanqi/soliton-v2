@@ -27,6 +27,7 @@ soliton = "soliton_harness.cli:main"
 # Subcommands of `soliton`; the compiler registers its own in the same group.
 [project.entry-points."soliton.commands"]
 bench = "soliton_harness.bench:add_command"
+eval = "soliton_harness.eval:add_command"
 placement = "soliton_harness.placement:add_command"
 probe = "soliton_harness.probes:add_command"
 store = "soliton_harness.store:add_command"

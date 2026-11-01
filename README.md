@@ -4,9 +4,10 @@ Soliton runs MLX model definitions on the Apple Neural Engine, with placement pr
 evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 
 > Status: milestone M0. The repository skeleton, the repository checks, the shared schemas, the harness
-> core (records, verdict statistics, results store), the first device probes, placement verification and
-> the stock MLX baseline (`soliton bench`) are in place; the compiler and runtime hold no functionality
-> yet. The protected task contract for the first build is in `tasks/m1-qwen38-27b-4bit-exact/`.
+> core (records, verdict statistics, results store), the first device probes, placement verification, the
+> stock MLX baseline (`soliton bench`) and its fp32 reference mode (`soliton eval refs`) are in place; the
+> compiler and runtime hold no functionality yet. The protected task contract for the first build is in
+> `tasks/m1-qwen38-27b-4bit-exact/`.
 
 ## Repository layout
 
@@ -14,7 +15,7 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 |---|---|
 | `compiler/` | Python package `soliton`: author → trace → lower → package (skeleton) |
 | `runtime/` | Swift package with `SolitonRuntime` and its C ABI `CSoliton`; the Python binding `soliton_runtime` in `runtime/python/` (skeletons) |
-| `harness/` | Python package `soliton_harness`, the judge: strict records, verdict statistics, the results store, device probes (`soliton probe`), placement verification (`soliton placement`), benchmarks of the stock MLX baseline (`soliton bench`) and the `soliton` command so far; the Swift bench driver in `harness/driver/` (the machine state and signposted diagnostic runs) |
+| `harness/` | Python package `soliton_harness`, the judge: strict records, verdict statistics, the results store, device probes (`soliton probe`), placement verification (`soliton placement`), benchmarks of the stock MLX baseline (`soliton bench`), its fp32 reference mode (`soliton eval refs`) and the `soliton` command so far; the Swift bench driver in `harness/driver/` (the machine state and signposted diagnostic runs) |
 | `schemas/` | JSON schemas (v1) for the model spec, IR, bundle manifest, device profile, harness records, evaluation reports and benchmark matrices, with valid and invalid fixtures |
 | `tests/` | cross-tree tests: repository checks and schema conformance |
 | `tasks/` | protected task contracts: objective, workload, oracle commands, gates |
