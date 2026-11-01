@@ -28,8 +28,8 @@ committed; paths below that start with `knowledge/` exist only in a full working
 - Respect the dependency rules between trees and modules (`knowledge/docs/architecture/components.md`); the harness never imports the compiler. — `tools/check_imports.py`
 - Give every new Python module a dependency rule, in `tools/check_imports.py` and the architecture documents, before writing it. — `tools/check_imports.py`
 - Model-specific code lives only in `compiler/soliton/models/<family>/`; the runtime, passes and back ends stay model-agnostic. — `tools/check_imports.py` module rules + review
-- Every authoring override and composite marker ships a parity test against the stock MLX code. — planned `tools/check_models.py`
-- Every model package ships tiny-config conformance tests (author → trace → lower → fp32 CPU run vs MLX). — planned `tools/check_models.py`
+- Every authoring override and composite marker ships a parity test against the stock MLX code, and every guard a failing-config test. — `tools/check_models.py`
+- Every model package ships tiny-config conformance tests (author → trace → lower → fp32 CPU run vs MLX). — planned `tools/check_models.py` (once trace and lower exist)
 - Every IR pass ships an equivalence test against the reference interpreter. — planned `tests/passes/` coverage check
 - No run-time op between a compressed constant and its consumer. — IR verifier
 - No fp32 or bool values and no integer arithmetic inside Neural Engine regions; integers appear only as compressed-constant data. — IR verifier

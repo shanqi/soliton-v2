@@ -2,7 +2,7 @@
 # compiler/, harness/ and runtime/python/.
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "compiler/soliton/models"]
 addopts = "-ra --strict-markers"
 
 [tool.ruff]

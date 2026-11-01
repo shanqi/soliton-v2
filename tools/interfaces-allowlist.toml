@@ -8,6 +8,8 @@
 
 [environment]
 "MLX_ENABLE_TF32" = "https://github.com/ml-explore/mlx/blob/v0.32.4/mlx/utils.h (enable_tf32() reads it; default 1); set to 0 for reference-mode processes"
+"HF_HOME" = "https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables (the Hugging Face cache root, default ~/.cache/huggingface); `soliton author` reads it to find a cached checkpoint"
+"HF_HUB_CACHE" = "https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables (the hub cache, default $HF_HOME/hub); `soliton author` reads it to find a cached checkpoint"
 
 [settings]
 

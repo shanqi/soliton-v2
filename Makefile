@@ -27,6 +27,7 @@ check: env
 	$(PY) -m ruff check .
 	$(PY) tools/check_imports.py
 	$(PY) tools/check_interfaces.py
+	$(PY) tools/check_models.py
 	$(PY) tools/check_trust_policy.py
 	@denylist="$$(git config --get soliton.denylist)"; \
 	if [ -n "$$denylist" ]; then $(PY) tools/check_names.py --denylist "$$denylist"; \
