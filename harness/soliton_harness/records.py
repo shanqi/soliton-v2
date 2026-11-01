@@ -4,31 +4,16 @@ Strict: unknown kinds and keys, booleans used as numbers, non-finite numbers and
 rejected, and a stream starts with its one `hello` record, keeps one run id and numbers its records
 0, 1, 2, ... A writer never reopens an existing stream, so records are only ever appended.
 """
-import functools
 import json
 import math
 import os
 import pathlib
 
-import jsonschema
-
-SCHEMA = "soliton-record.v1.schema.json"
+from . import schemas
 
 
 class RecordError(ValueError):
     """A record, or a stream of records, that breaks the record format."""
-
-
-def schemas_dir():
-    """The shared schemas: $SOLITON_SCHEMAS, else the schemas/ directory of this working copy."""
-    configured = os.environ.get("SOLITON_SCHEMAS")
-    return pathlib.Path(configured) if configured else pathlib.Path(__file__).resolve().parents[2] / "schemas"
-
-
-@functools.cache
-def validator():
-    schema = json.loads((schemas_dir() / SCHEMA).read_text(encoding="utf-8"))
-    return jsonschema.Draft202012Validator(schema)
 
 
 def check_finite(value, where=""):
@@ -47,10 +32,9 @@ def validate(record):
     if not isinstance(record, dict):
         raise RecordError("a record is a JSON object")
     check_finite(record)
-    error = jsonschema.exceptions.best_match(validator().iter_errors(record))
+    error = schemas.first_error("soliton-record", record)
     if error is not None:
-        where = "".join(f"/{part}" for part in error.absolute_path) or "/"
-        raise RecordError(f"{where}: {error.message}")
+        raise RecordError(error)
 
 
 def reject_constant(token):

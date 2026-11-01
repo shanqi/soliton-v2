@@ -131,6 +131,25 @@ def compare(baseline, candidate, *, direction, relative_noise_floor, alpha=ALPHA
     return Comparison(verdict, ratio, se, noise, t, df, p, a.size, b.size, reason)
 
 
+def against_reference(reference, values, *, relative_noise_floor):
+    """Whether repeated measurements reproduce one recorded value.
+
+    Returns (verdict, ratio, noise), with ratio = mean(values) / reference and noise = max(standard error
+    of the ratio, relative_noise_floor * ratio). The verdict is `inconclusive` when the measurements are
+    too spread to judge (a standard error above twice the floor), else `reproduced` if |ratio - 1| <=
+    2 * noise and `differs` otherwise.
+    """
+    a = runs(values, "measurements")
+    if not reference > 0:
+        raise ValueError("the reference must be positive")
+    ratio = float(a.mean() / reference)
+    se = ratio * float(a.std(ddof=1) / a.mean()) / math.sqrt(a.size) if a.size > 1 else 0.0
+    noise = max(se, relative_noise_floor * ratio)
+    if se > 2.0 * relative_noise_floor * ratio:
+        return "inconclusive", ratio, noise
+    return ("reproduced" if abs(ratio - 1.0) <= 2.0 * noise else "differs"), ratio, noise
+
+
 def noise_floor(values):
     """Relative run-to-run noise of one configuration measured repeatedly (A/A): std / mean of its runs."""
     a = runs(values, "runs")

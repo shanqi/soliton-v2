@@ -425,6 +425,12 @@ def tool_lines(*cmd):
     return [line.strip() for line in out.splitlines() if line.strip() and not line.rstrip().endswith(":")]
 
 
+def stub_target(symbol):
+    """The symbol a reference resolves to: object files call `_objc_msgSend$<selector>` stubs, which the
+    linker generates from `_objc_msgSend`, so no interface stub lists them by name."""
+    return "_objc_msgSend" if symbol.startswith("_objc_msgSend$") else symbol
+
+
 def check_binaries(paths):
     if sdk_path() is None:
         return ["the binary scan needs Xcode's command-line tools (xcrun, otool, nm)"], 0
@@ -447,7 +453,8 @@ def check_binaries(paths):
             elif not sdk_provides(dep):
                 errors.append(f"{path}: links {dep}, which has no interface stub in the SDK. "
                               "Fix: link only SDK libraries and Soliton targets")
-        missing = sorted(s for s in tool_lines("nm", "-u", str(path)) if s not in exports and s not in defined)
+        missing = sorted(s for s in tool_lines("nm", "-u", str(path)) if stub_target(s) not in exports
+                         and s not in defined)
         if missing:
             shown = ", ".join(missing[:10]) + (f", … ({len(missing)} in all)" if len(missing) > 10 else "")
             errors.append(f"{path}: imports symbols that no SDK interface stub exports and no scanned file defines: "

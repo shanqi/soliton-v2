@@ -108,22 +108,26 @@ def test_binary_scan(tool, tmp_path):
         subprocess.run(["clang", *map(str, args)], check=True, capture_output=True)
 
     (tmp_path / "clean.c").write_text('#include <stdio.h>\nint main(void) { puts("ok"); return 0; }\n')
+    (tmp_path / "thermal.m").write_text("#import <Foundation/Foundation.h>\n"  # objc_msgSend selector stubs
+                                        "long f(void) { return [[NSProcessInfo processInfo] thermalState]; }\n")
     (tmp_path / "missing.c").write_text("void soliton_fixture_missing(void);\n"
                                         "void f(void) { soliton_fixture_missing(); }\n")
     (tmp_path / "extra.c").write_text("int extra(void) { return 1; }\n")
     (tmp_path / "app.c").write_text("int extra(void);\nint main(void) { return extra(); }\n")
     cc("-o", tmp_path / "clean", tmp_path / "clean.c")
     cc("-c", "-o", tmp_path / "missing.o", tmp_path / "missing.c")
+    cc("-c", "-o", tmp_path / "thermal.o", tmp_path / "thermal.m")
     lib = tmp_path / "lib" / "libextra.dylib"
     lib.parent.mkdir()
     cc("-dynamiclib", "-o", lib, "-install_name", lib, tmp_path / "extra.c")
     cc("-o", tmp_path / "app", tmp_path / "app.c", "-L", lib.parent, "-lextra")
 
-    code, out = tool("check_interfaces.py", "--binaries", tmp_path / "clean", tmp_path / "missing.o", tmp_path / "app")
+    code, out = tool("check_interfaces.py", "--binaries", tmp_path / "clean", tmp_path / "thermal.o",
+                     tmp_path / "missing.o", tmp_path / "app")
     assert code == 1
     assert "missing.o: imports symbols that no SDK interface stub exports" in out
     assert "_soliton_fixture_missing" in out
     assert f"app: links {lib}, which has no interface stub in the SDK" in out
     assert "app: imports symbols that no SDK interface stub exports and no scanned file defines: _extra" in out
-    assert "clean:" not in out
+    assert "clean:" not in out and "thermal.o" not in out
     assert out.count("error:") == 3, out
