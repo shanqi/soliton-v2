@@ -1,0 +1,129 @@
+"""The IR's data model (05-ir-and-passes.md): a module of functions over SSA values, with weights by reference,
+persistent states, block templates and device regions. Field for field it mirrors the `soliton-ir` v1 format
+(schemas/soliton-ir.v1.schema.json); serialize.py converts between the two.
+"""
+from dataclasses import dataclass, field
+
+FORMAT, FORMAT_VERSION = "soliton-ir", 1
+DTYPES = frozenset({"fp32", "fp16", "bf16", "int8", "int16", "int32", "uint8", "uint32", "bool", "int4", "uint4"})
+STAGES = ("traced", "raised", "lowered")
+ENTRIES = frozenset({"decode", "prefill", "head", "verify", "block", "reference"})
+DEVICES = frozenset({"ne", "gpu", "cpu", "host"})
+NAMESPACES = frozenset({"mlx", "soliton", "ne", "host"})
+STATE_KINDS = frozenset({"kv", "conv", "recurrent"})
+
+
+@dataclass
+class Value:
+    """An SSA value. A dimension is an int or a symbol such as "T", fixed per bucket. A constant is bound to a
+    weight of the module (`const={"weight": id}`) or given in place (`const={"inline": data}`)."""
+    id: str
+    shape: tuple
+    dtype: str
+    layout: str = "std"
+    role: str | None = None
+    const: dict | None = None
+
+    @property
+    def weight(self):
+        return (self.const or {}).get("weight")
+
+
+@dataclass
+class Op:
+    """A namespaced op (`mlx.*`, `soliton.*`, `ne.*` or `host.*`). A composite also names the function holding its
+    reference semantics: `composite={"reference": name, "version": n}`."""
+    id: str
+    kind: str
+    operands: list
+    results: list
+    attrs: dict = field(default_factory=dict)
+    provenance: dict = field(default_factory=lambda: {"params": [], "passes": []})
+    composite: dict | None = None
+
+    @property
+    def namespace(self):
+        return self.kind.split(".", 1)[0]
+
+
+@dataclass
+class Port:
+    value: str
+    role: str | None = None
+
+
+@dataclass
+class Region:
+    """Ops assigned to one device; a region off the Neural Engine carries the declaration that placed it."""
+    device: str
+    ops: list
+    declaration: str | None = None
+
+
+@dataclass
+class Function:
+    name: str
+    entry: str
+    args: list
+    results: list
+    states: list = field(default_factory=list)
+    values: list = field(default_factory=list)
+    ops: list = field(default_factory=list)
+    regions: list | None = None
+
+    def value_map(self):
+        return {v.id: v for v in self.values}
+
+
+@dataclass
+class StateDecl:
+    name: str
+    kind: str
+    shape: tuple
+    dtype: str
+    capacity: str
+    update: str
+
+
+@dataclass
+class WeightRef:
+    """A weight by reference: its checkpoint path, source format, target encoding (set by the weights pass) and
+    content hash."""
+    id: str
+    path: str
+    shape: tuple
+    source_format: dict
+    target_encoding: str | None
+    content_hash: str
+
+
+@dataclass
+class Instance:
+    name: str
+    bindings: dict
+
+
+@dataclass
+class Template:
+    """A block function shared by every block with the same structural hash; each instance binds its weight slots."""
+    name: str
+    structural_hash: str
+    function: str
+    weight_slots: list
+    instances: list
+
+
+@dataclass
+class Module:
+    stage: str
+    metadata: dict
+    functions: list
+    weights: list = field(default_factory=list)
+    states: list = field(default_factory=list)
+    templates: list = field(default_factory=list)
+
+    def function(self, name):
+        return next(f for f in self.functions if f.name == name)
+
+    def weight(self, id):
+        return next(w for w in self.weights if w.id == id)
