@@ -2,6 +2,7 @@
 shapes and dtype kinds its rule infers, and each rule refuses operands that do not fit."""
 from dataclasses import dataclass
 
+import mlx.core as mx
 import numpy as np
 import pytest
 
@@ -223,12 +224,38 @@ def test_the_transpose_attrs_of_each_tier():
         ir.infer("ne.transpose", [S((1, 8, 1, 4))], {"axes": [0, 3, 2, 1]})
 
 
-@pytest.mark.parametrize("n", [5, 6, 7])
-def test_slices_have_pythons_lengths(n):
-    """Every (start, stop, stride) MLX can record, negative ones included (x[::-1] is start n-1, stop -n-1)."""
-    x = np.arange(n)
-    for start in range(-n - 2, n + 2):
-        for stop in range(-n - 2, n + 2):
-            for stride in (-3, -2, -1, 1, 2, 3):
-                (shape, _), = ir.infer("mlx.Slice", [S((n,))], {"start": [start], "stop": [stop], "strides": [stride]})
-                assert shape == x[start:stop:stride].shape, (start, stop, stride)
+def recorded_slices(n):
+    """(start, stop, stride) as MLX records x[start:stop:step] for an axis of n, with MLX's own result."""
+    x = mx.arange(n).astype(mx.float32)
+    found = []
+    for step in (-3, -2, -1, 1, 2, 3):
+        for start in [None, *range(-n - 2, n + 2)]:
+            for stop in [None, *range(-n - 2, n + 2)]:
+                events = []
+                mx.export_function(events.append, lambda t, sl=slice(start, stop, step): t[sl], x)
+                prims = [e for e in events if e.get("type") == "primitive"]
+                if prims and prims[0]["name"] == "Slice":
+                    (a,), (b,), (s,) = prims[0]["arguments"]
+                    found.append((a, b, s, np.array(x[start:stop:step])))
+    return found
+
+
+@pytest.mark.parametrize("n", [5, 6])
+def test_slices_have_the_lengths_mlx_records(n):
+    """Every slice of an n-axis MLX records, negative strides included (x[::-1] records start n-1, stop -n-1; a
+    negative recorded start under a negative stride is empty), sized by the rule and cut by the reference as MLX."""
+    cases = recorded_slices(n)
+    assert len(cases) > 400
+    for a, b, s, expected in cases:
+        attrs = {"start": [a], "stop": [b], "strides": [s]}
+        (shape, _), = ir.infer("mlx.Slice", [S((n,))], attrs)
+        assert shape == expected.shape, (a, b, s)
+        np.testing.assert_array_equal(interp.OPS["mlx.Slice"]([np.arange(n, dtype=np.float32)], attrs)[0], expected)
+
+
+@pytest.mark.parametrize("state", ["fp32", "fp16"])
+def test_the_gated_delta_state_comes_out_float32(state):
+    """mlx-lm's pure-ops recurrence, the composite's reference, computes its gates in float32, so the next state is
+    float32 whatever the state's dtype; the output keeps q's dtype."""
+    specs = [S(s.shape, "bf16") for s in GD[:5]] + [S((2,)), S((2,), "bf16"), S((1, 2, 4, 4), state)]
+    assert ir.infer("soliton.gated_delta", specs, {}) == [((1, 3, 2, 4), "bf16"), ((1, 2, 4, 4), "fp32")]

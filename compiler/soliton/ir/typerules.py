@@ -139,15 +139,21 @@ def reshaped(source, shape):
     return tuple(shape)
 
 
-def sliced(shape, start, stop, strides):
-    """Slice lengths with Python's semantics (negative indices and strides, clamped bounds); over a symbolic axis
-    only a forward slice with non-negative bounds has a known length."""
+def recorded_slice(a, b, s):
+    """The Python slice of a start, stop and stride as MLX records them: MLX has normalized them once, so a
+    negative start under a negative stride is past the start of the axis, an empty slice."""
+    return slice(0, 0) if s < 0 and a < 0 else slice(a, b, s)
+
+
+def sliced(shape, start, stop, strides, recorded=True):
+    """Slice lengths of MLX's recorded arguments (or, not `recorded`, of Python's slices); over a symbolic axis only
+    a forward slice with non-negative bounds has a known length."""
     need(len(start) == len(stop) == len(strides) == len(shape), "start, stop and strides need one entry per axis")
     out = []
     for d, a, b, s in zip(shape, start, stop, strides, strict=True):
         need(s != 0, "a slice stride is 0")
         if known(d, a, b, s):
-            out.append(len(range(*slice(a, b, s).indices(d))))
+            out.append(len(range(*(recorded_slice(a, b, s) if recorded else slice(a, b, s)).indices(d))))
         else:
             out.append(max(0, (b - a + s - 1) // s) if known(a, b, s) and a >= 0 and b >= 0 and s > 0 else None)
     return tuple(out)
@@ -307,7 +313,7 @@ def slice_(xs, attrs):
 def ne_slice(xs, attrs):
     (x,) = arity(xs, 1)
     strides = attrs.get("stride", [1] * len(x.shape))
-    return [(sliced(x.shape, attrs["begin"], attrs["end"], strides), x.dtype)]
+    return [(sliced(x.shape, attrs["begin"], attrs["end"], strides, recorded=False), x.dtype)]
 
 
 @rule("mlx.Split")
@@ -525,7 +531,8 @@ def causal_conv1d(xs, attrs):
 @rule("soliton.gated_delta")
 def gated_delta(xs, attrs):
     """q, k (B, S, Hk, Dk), v (B, S, Hv, Dv), a, b (B, S, Hv), A_log, dt_bias (Hv,), the state (B, Hv, Dv, Dk) and
-    optionally a mask (B, S): the output (B, S, Hv, Dv) and the next state."""
+    optionally a mask (B, S): the output (B, S, Hv, Dv) in q's dtype and the next state in float32, as mlx-lm's
+    pure-ops path computes them (its gates are float32), which is the composite's reference."""
     q, k, v, a, b, a_log, dt_bias, state, *mask = arity(xs, 8, 9)
     for t in (q, k, v, state):
         rank_of(t, 4)
@@ -545,7 +552,7 @@ def gated_delta(xs, attrs):
     need(not known(Hv, Hk) or Hv % Hk == 0, "value heads are not a multiple of key heads")
     if mask:
         need(matches(mask[0].shape, (B, S)), f"the mask {list(mask[0].shape)} is not {[B, S]}")
-    return [(v.shape, q.dtype), (state.shape, state.dtype)]
+    return [(v.shape, q.dtype), (state.shape, promote(state.dtype, "fp32"))]       # the gates are float32
 
 
 @rule("soliton.kv_write")

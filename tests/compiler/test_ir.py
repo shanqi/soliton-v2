@@ -213,19 +213,19 @@ def test_states_follow_the_rules_of_their_kind():
     assert any("state conv[0]: a conv state is fixed with overwrite updates" in p for p in found)
 
 
-def stateful(read_by_output=True, new_consumed=True):
-    """A lowered recurrent step: s' = s * a + x, y = s' * b (or y = s * b when s' only leaves through the state)."""
+def stateful(variant="sound"):
+    """A lowered recurrent step on the Neural Engine: s' = s * k + x, y = s' * k. Variants break EXP-0012's rules: the
+    next state feeds nothing but its state write ("unread") or only a reduction nobody uses ("dead"), or a second read
+    of the old state does not lead to the next one ("stray")."""
     s, s2 = V("s", (1, 8, 1, 4), "fp16", "bc1s"), V("s2", (1, 8, 1, 4), "fp16", "bc1s")
-    t = V("t", (1, 8, 1, 4), "fp16", "bc1s")
+    t, r = V("t", (1, 8, 1, 4), "fp16", "bc1s"), V("r", (1, 1, 1, 4), "fp16", "bc1s")
     k = V("k", (1,), "fp16", const={"inline": [0.5]})
     ops = [ir.Op("op0", "ne.mul", ["s", "k"], ["t"]), ir.Op("op1", "ne.add", ["t", "x"], ["s2"])]
-    if not read_by_output:      # a second read of the old state that the next value does not depend on
-        ops.append(ir.Op("op2", "ne.mul", ["s", "k"], ["y"]))
-    elif new_consumed:
-        ops.append(ir.Op("op2", "ne.mul", ["s2", "k"], ["y"]))
-    else:
-        ops.append(ir.Op("op2", "ne.mul", ["t", "k"], ["y"]))
-    values = [X, s, s2, t, k, V("y", (1, 8, 1, 4), "fp16", "bc1s")]
+    ops.append(ir.Op("op2", "ne.mul", [{"sound": "s2", "unread": "t", "dead": "t", "stray": "s"}[variant], "k"],
+                     ["y"]))
+    if variant == "dead":
+        ops.append(ir.Op("op3", "ne.reduce_sum", ["s2"], ["r"], {"axes": [1]}))
+    values = [X, s, s2, t, r, k, V("y", (1, 8, 1, 4), "fp16", "bc1s")]
 
     def ports(f):
         return ([ir.Port("x"), ir.Port("s", "recurrent", "recurrent[0]")],
@@ -234,12 +234,35 @@ def stateful(read_by_output=True, new_consumed=True):
     return lowered(values, ops, ["x", "s"], ["y", "s2"], states=[state], ports=ports)
 
 
-def test_a_state_s_next_value_is_consumed_and_depends_on_every_read():
+def test_a_state_s_next_value_feeds_a_result_and_depends_on_every_read():
     assert ir.verify(stateful()) == []
-    assert any("next value of state recurrent[0] (s2) has no consumer besides the state write" in p
-               for p in ir.verify(stateful(new_consumed=False)))
+    for variant in ("unread", "dead"):
+        assert any("next value of state recurrent[0] (s2) feeds no result besides its state write" in p
+                   for p in ir.verify(stateful(variant))), variant
     assert any("op op2 reads state recurrent[0] but the next value does not depend on it" in p
-               for p in ir.verify(stateful(read_by_output=False)))
+               for p in ir.verify(stateful("stray")))
+
+
+def test_a_cache_the_host_writes_is_plain_io():
+    """`readonly_io`: the Neural Engine reads the old cache, the host writes the next one; EXP-0012's rules are for
+    states the Neural Engine writes."""
+    cache, nxt = V("cache", (1, 8, 1, 6), "fp16", "bc1s"), V("nxt", (1, 8, 1, 6), "fp16", "bc1s")
+    new, keys = V("new", (1, 8, 1, 1), "fp16", "bc1s"), V("keys", (1, 8, 1, 7), "fp16", "bc1s")
+    pos = V("pos", (), "int32")
+    f = ir.Function("main", "decode", [ir.Port("cache", "kv_k", "kv_k[0]"), ir.Port("new"), ir.Port("pos")],
+                    [ir.Port("keys"), ir.Port("nxt", "kv_k_out", "kv_k[0]")], ["kv_k[0]"], [cache, nxt, new, keys, pos],
+                    [ir.Op("op0", "ne.concat", ["cache", "new"], ["keys"], {"axis": 3}),
+                     ir.Op("op1", "host.kv_store", ["cache", "new", "pos"], ["nxt"])],
+                    regions=[ir.Region("ne", ["op0"]), ir.Region("host", ["op1"], "readonly_io: the host writes K/V")])
+    state = ir.StateDecl("kv_k[0]", "kv", (1, 8, 1, 6), "fp16", "bucketed", "positional")
+    assert ir.verify(ir.Module("lowered", METADATA, [f], [], [state])) == []
+
+
+def test_ragged_inline_data_is_a_problem_not_a_crash():
+    module = sound()
+    module.functions[0].values[2].const = {"inline": [[1.0, 2.0], [3.0]]}
+    found = ir.verify(module)
+    assert any("constant c holds ragged data" in p for p in found)
 
 
 def test_template_slots_stand_for_the_constants_of_their_function():

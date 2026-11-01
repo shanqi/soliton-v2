@@ -43,7 +43,10 @@ def _unsafe_constant(v):
     """Why an inline constant is unsafe on the Neural Engine, or None: non-finite values, values beyond fp16's range,
     or, in a small constant, nonzero values below fp16's smallest normal, which the Neural Engine flushes to zero or
     computes wrongly."""
-    data = np.asarray(v.const["inline"], dtype=np.float64)
+    try:
+        data = np.asarray(v.const["inline"], dtype=np.float64)
+    except ValueError:
+        return "holds ragged data"
     if not np.isfinite(data).all():
         return "holds non-finite values"
     mag = np.abs(data)
@@ -140,27 +143,33 @@ def _types(op, values, functions, where, problems):
                 problems.append(f"{what}: its {side} {mine} differ from reference function {ref.name}'s {refs}")
 
 
-def _reaches(f, start, value):
-    """Whether `value` depends on the results of op number `start` of f (ops are in definition order)."""
-    live = set(f.ops[start].results)
-    for op in f.ops[start + 1:]:
+def _downstream(f, values, start=0):
+    """Every value computed from `values` by ops number `start` onward (ops are in definition order)."""
+    live = set(values)
+    for op in f.ops[start:]:
         if live.intersection(op.operands):
             live.update(op.results)
-    return value in live
+    return live
 
 
 def _state_flow(f, where, problems):
-    """EXP-0012's rules for a state a function reads and writes: its next value has a consumer besides the state
-    write, and every read of its current value is an ancestor of the next value."""
+    """EXP-0012's rules for a state that a Neural Engine region writes (a Core ML state; a KV cache the host writes,
+    as `readonly_io` does, is plain I/O): its next value also feeds a result that is not a state, and every read of
+    its current value is an ancestor of the next value."""
+    in_ne = {op_id for r in f.regions or [] if r.device == "ne" for op_id in r.ops}
+    producer = {vid: op.id for op in f.ops for vid in op.results}
     current = {p.state: p.value for p in f.args if p.state is not None}
     following = {p.state: p.value for p in f.results if p.state is not None}
+    outputs = {p.value for p in f.results if p.state is None}
     for state in sorted(current.keys() & following.keys()):
         old, new = current[state], following[state]
-        if not any(new in op.operands for op in f.ops):
-            problems.append(f"{where}: the next value of state {state} ({new}) has no consumer besides the state "
+        if producer.get(new) not in in_ne:
+            continue
+        if not _downstream(f, [new]) & outputs:
+            problems.append(f"{where}: the next value of state {state} ({new}) feeds no result besides its state "
                             "write")
         for i, op in enumerate(f.ops):
-            if old in op.operands and not _reaches(f, i, new):
+            if old in op.operands and new not in _downstream(f, op.results, i + 1):
                 problems.append(f"{where}: op {op.id} reads state {state} but the next value does not depend on it")
 
 
@@ -179,10 +188,14 @@ def _function(f, module_weights, module_states, functions, stage, problems):
         if v.weight is not None and v.weight not in module_weights:
             problems.append(f"{where}: constant {v.id} is bound to unknown weight {v.weight}")
         if (v.const or {}).get("inline") is not None and all(isinstance(d, int) for d in v.shape):
-            data_shape = np.shape(v.const["inline"])
-            if data_shape != tuple(v.shape):
-                problems.append(f"{where}: constant {v.id} holds data of shape {list(data_shape)}, declared "
-                                f"{list(v.shape)}")
+            try:
+                data_shape = np.shape(v.const["inline"])
+            except ValueError:
+                problems.append(f"{where}: constant {v.id} holds ragged data")
+            else:
+                if data_shape != tuple(v.shape):
+                    problems.append(f"{where}: constant {v.id} holds data of shape {list(data_shape)}, declared "
+                                    f"{list(v.shape)}")
     defined = {v.id for v in f.values if v.const is not None}
     for p in f.args:
         if p.value not in values:

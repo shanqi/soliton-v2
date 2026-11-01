@@ -5,6 +5,8 @@ arrives as (codes, scales, biases). semantic.py holds `soliton.*` and lowered.py
 interpreter's dtype policy (cast(), and the package docstring)."""
 import numpy as np
 
+from soliton.ir.typerules import recorded_slice
+
 OPS = {}
 NUMPY_DTYPES = {"fp32": np.float32, "fp16": np.float16, "int8": np.int8, "int16": np.int16, "int32": np.int32,
                 "uint8": np.uint8, "uint32": np.uint32, "bool": np.bool_}
@@ -188,7 +190,7 @@ def concatenate(args, attrs):
 
 
 def _slices(start, stop, strides):
-    return tuple(slice(a, b, s) for a, b, s in zip(start, stop, strides, strict=True))
+    return tuple(recorded_slice(a, b, s) for a, b, s in zip(start, stop, strides, strict=True))
 
 
 @reference("mlx.Slice")

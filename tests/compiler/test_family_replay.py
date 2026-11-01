@@ -171,16 +171,23 @@ def capture(model, S, with_lengths, dtype=mx.float32):
     return ir.Module("traced", METADATA, [function], refs), weights, step
 
 
-CASES = [(64, False, 1, False), (64, False, 16, True), (64, True, 16, True), (256, False, 1, False),
-         (256, True, 5, False)]
+# head_dim, 4-bit, S, lengths, and the attention path MLX takes: fused SDPA, or decomposed into Matmul and Softmax
+# (with head_dim 256, from S = 9 on the M5)
+CASES = [(64, False, 1, False, "fused"), (64, False, 16, True, "fused"), (64, True, 16, True, "fused"),
+         (256, False, 1, False, "fused"), (256, True, 5, False, "fused"), (256, True, 16, True, "decomposed")]
 
 
-@pytest.mark.parametrize("head_dim, quantized, S, with_lengths", CASES)
-def test_the_trace_verifies_and_replays(head_dim, quantized, S, with_lengths):
+@pytest.mark.parametrize("head_dim, quantized, S, with_lengths, attention", CASES)
+def test_the_trace_verifies_and_replays(head_dim, quantized, S, with_lengths, attention):
     model = tiny(head_dim, quantized, mx.float32)
     module, weights, step = capture(model, S, with_lengths)
     f = module.functions[0]
-    assert {op.kind for op in f.ops} <= set(interp.OPS) and ir.verify(module) == [], ir.verify(module)[:5]
+    kinds = {op.kind for op in f.ops}
+    if attention == "fused":
+        assert "mlx.ScaledDotProductAttention" in kinds, kinds
+    else:
+        assert "mlx.Softmax" in kinds and "mlx.ScaledDotProductAttention" not in kinds, kinds
+    assert kinds <= set(interp.OPS) and ir.verify(module) == [], ir.verify(module)[:5]
     rng = np.random.default_rng(0)
     inputs = [rng.standard_normal((1, S, 256)).astype(np.float32), np.array(3, np.int32),
               np.where(np.arange(T)[None, :] <= 3 + np.arange(S)[:, None], 0.0, -1e9).astype(np.float32)[None, None],
