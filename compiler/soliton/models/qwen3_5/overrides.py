@@ -34,16 +34,10 @@ def _gated_delta_types(q, k, v, a, b, a_log, dt_bias, state, mask=None):
     return [(v.shape, q.dtype), (state.shape, mx.float32)]
 
 
-def _gated_delta_call(args, kwargs):
-    if kwargs.get("lower_bound") is not None or kwargs.get("allow_neg_eigval"):
-        return "lower_bound and allow_neg_eigval change the gates the composite stands for"
-    return None
-
-
 MARKERS = [
     CompositeMarker("soliton.gated_delta", 1, "mlx_lm.models.gated_delta.gated_delta_update", qwen3_5,
                     "gated_delta_update", inputs=("q", "k", "v", "a", "b", "A_log", "dt_bias", "state", "mask"),
                     required=8, outputs=("y", "state_out"), output_types=_gated_delta_types,
                     parity_test=f"{TESTS}/test_markers.py::test_gated_delta", attrs={"state_layout": "B,Hv,Dv,Dk"},
-                    check_call=_gated_delta_call),
+                    ignored=("use_kernel",)),
 ]

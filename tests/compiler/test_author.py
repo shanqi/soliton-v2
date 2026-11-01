@@ -1,4 +1,5 @@
-"""`soliton author` and `soliton models`: the stage-1 artifacts of a checkpoint directory, and refusals."""
+"""`soliton author` and `soliton models`: the stage-1 artifacts of a checkpoint, how a repo id finds its snapshot
+in the Hugging Face cache, and refusals that end in a message, not a traceback."""
 import argparse
 import hashlib
 import json
@@ -8,10 +9,13 @@ import jsonschema
 import pytest
 
 from soliton import authoring, cli
+from soliton.models.qwen3_5 import host_files
 from soliton.models.qwen3_5.tests.configs import real
 
 SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-model-spec.v1.schema.json")
                     .read_text())
+REPO = "mlx-community/Qwen3.8-27B-4bit"
+REV = "0" * 40
 
 
 def run(*argv):
@@ -23,22 +27,42 @@ def run(*argv):
     return args.handler(args)
 
 
-@pytest.fixture
-def checkpoint(tmp_path):
-    d = tmp_path / "models--mlx-community--Qwen3.8-27B-4bit" / "snapshots" / ("0" * 40)
+def snapshot(cache, revision=REV, with_ref=False):
+    """A cached snapshot laid out as huggingface_hub writes it: files are links to content-named blobs."""
+    repo = cache / f"models--{REPO.replace('/', '--')}"
+    d = repo / "snapshots" / revision
     d.mkdir(parents=True)
-    (d / "config.json").write_text(json.dumps(real("qwen3.8-27b-4bit")))
-    (d / "README.md").write_text("---\nlicense: apache-2.0\nlibrary_name: mlx\n---\n# card\n")
-    (d / "model.safetensors").write_bytes(b"\0" * 1000)
+    (repo / "blobs").mkdir(exist_ok=True)
+    files = {"config.json": json.dumps(real("qwen3.8-27b-4bit")).encode(),
+             "README.md": b"---\nlicense: apache-2.0\n---\n",
+             "tokenizer.json": b"{}", "tokenizer_config.json": b"{}", "chat_template.jinja": b"{{ messages }}",
+             "model.safetensors.index.json": b"{}"}
+    for name, data in files.items():
+        (d / name).write_bytes(data)
+    weights = b"\0" * 1000
+    blob = repo / "blobs" / hashlib.sha256(weights).hexdigest()
+    blob.write_bytes(weights)
+    (d / "weights.bin").symlink_to(blob)
+    if with_ref:
+        (repo / "refs").mkdir(exist_ok=True)
+        (repo / "refs" / "main").write_text(revision)
     return d
 
 
-def test_author_writes_the_stage_one_artifacts(checkpoint, tmp_path, capsys):
+@pytest.fixture
+def cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    return tmp_path / "hub"
+
+
+def test_author_writes_the_stage_one_artifacts(cache, tmp_path, capsys):
+    d = snapshot(cache)
     work = tmp_path / "work"
-    assert run("author", checkpoint, "-w", work) == 0
+    assert run("author", REPO, "-w", work) == 0
     spec = json.loads((work / "authored" / "spec.json").read_text())
     jsonschema.validate(spec, SCHEMA)
-    assert spec["source"]["repo"] == "mlx-community/Qwen3.8-27B-4bit"
+    assert spec["source"] == {"repo": REPO, "revision": REV, "config_sha256": "sha256:" + hashlib.sha256(
+        (d / "config.json").read_bytes()).hexdigest()}
     overrides = json.loads((work / "authored" / "overrides.json").read_text())
     assert [(o["name"], o["target"]) for o in overrides] == [
         ("pure-ops-recurrence", "mlx_lm.models.qwen3_5.gated_delta_update"),
@@ -46,32 +70,74 @@ def test_author_writes_the_stage_one_artifacts(checkpoint, tmp_path, capsys):
         ("composite:gated_delta", "mlx_lm.models.qwen3_5.gated_delta_update")]
     source = json.loads((work / "authored" / "source.json").read_text())
     assert source["license"] == "apache-2.0" and source["mlx_module"] == "mlx_lm.models.qwen3_5"
-    assert source["files"]["model.safetensors"] == {"bytes": 1000,
-                                                    "sha256": "sha256:" + hashlib.sha256(b"\0" * 1000).hexdigest()}
+    assert source["host"] == {"tokenizer": ["tokenizer.json", "tokenizer_config.json"],
+                              "chat_template": "chat_template.jinja"}
+    assert source["files"]["weights.bin"] == {"bytes": 1000, "sha256": "sha256:" + hashlib.sha256(b"\0" * 1000)
+                                              .hexdigest()}                  # from the blob's name, not re-read
     assert "guards passed" in capsys.readouterr().out
 
 
-def test_author_refuses_what_the_package_refuses(checkpoint, tmp_path, capsys):
-    config = json.loads((checkpoint / "config.json").read_text())
-    config["text_config"]["hidden_act"] = "gelu"
-    (checkpoint / "config.json").write_text(json.dumps(config))
-    assert run("author", checkpoint, "-w", tmp_path / "work") == 1
-    assert "guard hidden-act-silu" in capsys.readouterr().err
-    assert not (tmp_path / "work").exists()
+@pytest.mark.parametrize("setup, ref, expected", [
+    (lambda c: snapshot(c), REPO, REV),                                      # no refs/: the only snapshot
+    (lambda c: (snapshot(c), snapshot(c, "1" * 40, with_ref=True)), REPO, "1" * 40),
+    (lambda c: (snapshot(c), snapshot(c, "1" * 40)), f"{REPO}@{REV}", REV),
+])
+def test_a_repo_id_finds_its_snapshot(cache, setup, ref, expected):
+    setup(cache)
+    assert cli.checkpoint_directory(ref).name == expected
 
 
-def test_an_unknown_family_names_the_closest_ones(tmp_path):
-    with pytest.raises(authoring.UnknownFamily, match="closest registered: qwen3_5"):
-        authoring.resolve({"model_type": "qwen3_6"})
-
-
-def test_a_repo_id_resolves_through_the_hub_cache(checkpoint, tmp_path, monkeypatch):
-    (checkpoint.parents[1] / "refs").mkdir()
-    (checkpoint.parents[1] / "refs" / "main").write_text("0" * 40)
-    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
-    assert cli.checkpoint_directory("mlx-community/Qwen3.8-27B-4bit") == checkpoint
+def test_ambiguous_or_missing_snapshots_are_named(cache):
+    snapshot(cache)
+    snapshot(cache, "1" * 40)
+    with pytest.raises(FileNotFoundError, match="name one as"):
+        cli.checkpoint_directory(REPO)
+    with pytest.raises(FileNotFoundError, match="no snapshot " + "2" * 40):
+        cli.checkpoint_directory(f"{REPO}@{'2' * 40}")
     with pytest.raises(FileNotFoundError, match="download the checkpoint first"):
         cli.checkpoint_directory("mlx-community/Unknown-1B")
+
+
+def test_the_cache_follows_huggingface_hub_s_variables(tmp_path, monkeypatch):
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert cli.hub_cache() == tmp_path / "xdg" / "huggingface" / "hub"
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "home"))
+    assert cli.hub_cache() == tmp_path / "home" / "hub"
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "old"))
+    assert cli.hub_cache() == tmp_path / "old"
+
+
+def test_refusals_end_in_a_message(cache, tmp_path, capsys):
+    d = snapshot(cache)
+    config = json.loads((d / "config.json").read_text())
+    config["text_config"]["hidden_act"] = "gelu"
+    (d / "config.json").write_text(json.dumps(config))
+    assert run("author", d, "-w", tmp_path / "work") == 1
+    assert "guard hidden-act-silu" in capsys.readouterr().err and not (tmp_path / "work").exists()
+    (d / "config.json").write_text("{not json")
+    assert run("author", d, "-w", tmp_path / "work") == 1
+    assert "soliton author:" in capsys.readouterr().err
+    (d / "config.json").write_text(json.dumps(real("qwen3.8-27b-4bit")))
+    (tmp_path / "a-file").write_text("")
+    assert run("author", d, "-w", tmp_path / "a-file") == 1
+    (d / "chat_template.jinja").unlink()
+    assert run("author", d, "-w", tmp_path / "work") == 1
+    assert "no chat template" in capsys.readouterr().err
+
+
+def test_host_files_name_the_tokenizer_and_chat_template(tmp_path):
+    (tmp_path / "tokenizer.json").write_text("{}")
+    with pytest.raises(FileNotFoundError, match="no tokenizer_config.json"):
+        host_files(tmp_path)
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"chat_template": "{{ messages }}"}))
+    assert host_files(tmp_path)["chat_template"] == "tokenizer_config.json"
+
+
+def test_an_unknown_family_names_the_closest_ones():
+    with pytest.raises(authoring.UnknownFamily, match="closest registered: qwen3_5.*add-a-model"):
+        authoring.resolve({"model_type": "qwen3_6"})
 
 
 def test_models_lists_the_families(capsys):

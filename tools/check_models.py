@@ -3,10 +3,13 @@
 
 A package needs its files (spec.py, guards.py, overrides.py, host.py and tests/), a parity test for each authoring
 override and composite marker it declares, and a failing-config test for each guard. Declarations are read with
-`ast`: the parity test of each `Override(...)` or `CompositeMarker(...)` call (the `parity_test` argument, a
-"path::function" string) must name a test function that exists, and the name of each `Guard(...)` (and the
-generic config-keys-accounted guard of a `ConfigKeys(...)`) must appear in tests/test_guards.py. Tiny-config
-conformance tests (author → trace → lower → fp32 CPU run vs MLX) join these checks once those stages exist.
+`ast` from every module of the package outside tests/:
+- each `Override(...)` or `CompositeMarker(...)` call's parity test (its `parity_test` argument, a "path::name"
+  string) must be a top-level `def test_...` in a `test_*.py` file under the package's own tests/;
+- each `Guard(...)` needs a literal name, and that name, like the config-keys-accounted guard every family has, must
+  appear as a string constant in tests/test_guards.py.
+Tiny-config conformance tests (author → trace → lower → fp32 CPU run vs MLX) join these checks once those stages
+exist.
 
 usage: python3 tools/check_models.py [--root DIR]
 """
@@ -55,54 +58,69 @@ def calls(tree, name):
             yield node
 
 
-def parity_tests(path):
-    """(call name, line, parity-test reference or None) for each override and marker declared in `path`."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    names = constants(tree)
-    for call_name, index in DECLARATIONS.items():
-        for node in calls(tree, call_name):
-            arg = next((k.value for k in node.keywords if k.arg == "parity_test"), None)
-            if arg is None and index is not None and len(node.args) > index:
-                arg = node.args[index]
-            yield call_name, node.lineno, None if arg is None else text_of(arg, names)
+def argument(node, keyword, index):
+    found = next((k.value for k in node.keywords if k.arg == keyword), None)
+    if found is None and index is not None and len(node.args) > index:
+        found = node.args[index]
+    return found
 
 
-def guard_names(path):
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    found = [n.args[0].value for n in calls(tree, "Guard") if n.args and isinstance(n.args[0], ast.Constant)]
-    return found + ([KEYS_GUARD] if any(True for _ in calls(tree, "ConfigKeys")) else [])
+def modules(package):
+    return sorted(p for p in package.rglob("*.py") if "tests" not in p.relative_to(package).parts)
 
 
-def has_test(root, ref):
+def has_test(root, package, ref):
+    """Whether `ref` names a top-level test function in a test_*.py file under the package's tests/."""
     m = TEST_REF.match(ref or "")
-    if not m or not (root / m["path"]).is_file():
+    if not m:
         return False
-    tree = ast.parse((root / m["path"]).read_text(encoding="utf-8"))
-    return any(isinstance(n, ast.FunctionDef) and n.name == m["name"] for n in ast.walk(tree))
+    path = (root / m["path"]).resolve()
+    tests = (package / "tests").resolve()
+    if tests not in path.parents or not path.name.startswith("test_") or not path.is_file():
+        return False
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return m["name"].startswith("test_") and any(isinstance(n, ast.FunctionDef) and n.name == m["name"]
+                                                 for n in tree.body)
+
+
+def check_package(root, package):
+    rel, errors = package.relative_to(root), []
+    errors += [f"{rel}: no {f}. Fix: every model package has {', '.join(REQUIRED)}" for f in REQUIRED
+               if not (package / f).is_file()]
+    guards = [KEYS_GUARD]
+    for path in modules(package):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        names = constants(tree)
+        for call_name, index in DECLARATIONS.items():
+            for node in calls(tree, call_name):
+                where = f"{path.relative_to(root)}:{node.lineno}: {call_name}"
+                arg = argument(node, "parity_test", index)
+                ref = None if arg is None else text_of(arg, names)
+                if arg is None:
+                    errors.append(f"{where} declares no parity test. Fix: give it parity_test=\"path::test_name\"")
+                elif not has_test(root, package, ref):
+                    errors.append(f"{where} names parity test {ref}, which is no top-level test function under "
+                                  f"{rel}/tests/. Fix: write that test against the stock MLX code")
+        for node in calls(tree, "Guard"):
+            name = argument(node, "name", 0)
+            if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                guards.append(name.value)
+            else:
+                errors.append(f"{path.relative_to(root)}:{node.lineno}: Guard without a literal name. Fix: name each "
+                              "guard with a string literal, so its failing-config test can be checked")
+    test_guards = package / "tests" / "test_guards.py"
+    if test_guards.is_file():
+        tested = {n.value for n in ast.walk(ast.parse(test_guards.read_text(encoding="utf-8")))
+                  if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+        errors += [f"{rel}: guard {name} has no failing-config test in tests/test_guards.py. Fix: add a config that "
+                   "fails it" for name in guards if name not in tested]
+    return errors
 
 
 def check(root):
-    errors, packages = [], 0
     models = root / MODELS
-    for package in sorted(p for p in models.iterdir() if (p / "__init__.py").is_file()) if models.is_dir() else []:
-        packages += 1
-        rel = package.relative_to(root)
-        missing = [f for f in REQUIRED if not (package / f).is_file()]
-        errors += [f"{rel}: no {f}. Fix: every model package has {', '.join(REQUIRED)}" for f in missing]
-        if (package / "overrides.py").is_file():
-            for call_name, line, ref in parity_tests(package / "overrides.py"):
-                where = f"{rel}/overrides.py:{line}: {call_name}"
-                if ref is None:
-                    errors.append(f"{where} declares no parity test. Fix: give it parity_test=\"path::test_name\"")
-                elif not has_test(root, ref):
-                    errors.append(f"{where} names parity test {ref}, which does not exist. Fix: write that test "
-                                  "against the stock MLX code")
-        if (package / "guards.py").is_file() and (package / "tests/test_guards.py").is_file():
-            tests = (package / "tests/test_guards.py").read_text(encoding="utf-8")
-            errors += [f"{rel}/guards.py: guard {name} has no failing-config test in tests/test_guards.py. Fix: add a "
-                       f"config that fails it" for name in guard_names(package / "guards.py")
-                       if f'"{name}"' not in tests and f"'{name}'" not in tests]
-    return errors, packages
+    packages = sorted(p for p in models.iterdir() if (p / "__init__.py").is_file()) if models.is_dir() else []
+    return [e for package in packages for e in check_package(root, package)], len(packages)
 
 
 def main():

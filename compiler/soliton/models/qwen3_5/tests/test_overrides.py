@@ -1,7 +1,12 @@
 """Parity of the qwen3_5 overrides against the stock mlx-lm code, in float32 with TF32 off (03-model-packages.md):
-each changes how the model computes, never what, and makes it capturable."""
+each changes how the model computes, never what it is used for, and makes it capturable. On the GPU the stock
+recurrence is mlx-lm's Metal kernel (the generic one at the tiny model's Dk = 32, the packed one at the 27B's 128),
+and the override its pure-ops path. At padded positions of a masked call the kernel writes zeros while the ops path
+returns the readout of the kept state; padded rows' outputs are never used (06-state.md), so parity is judged at
+the real positions and on the states."""
 import json
 import os
+import pathlib
 import subprocess
 import sys
 
@@ -10,14 +15,19 @@ import numpy as np
 import pytest
 from mlx_lm.models import qwen3_5
 from mlx_lm.models.cache import ArraysCache
+from mlx_lm.models.gated_delta import gated_delta_update
 
+import soliton
 from soliton.authoring import installed
 from soliton.models.qwen3_5.overrides import OVERRIDES
 
-from .configs import tiny
+from .configs import real, tiny
 
 PURE_OPS, NO_CONTIGUOUS = OVERRIDES
 PROMPT = [[11, 503, 7, 99, 1000, 42, 3, 250]]
+COMPILER = pathlib.Path(__file__).resolve().parents[4]
+REAL = "mlx-community/Qwen3.8-27B-4bit"
+needs_metal = pytest.mark.skipif(not mx.metal.is_available(), reason="the stock recurrence kernel needs Metal")
 
 
 def model():
@@ -42,31 +52,101 @@ def kernels(fn, *args):
     return sum(e.get("type") == "primitive" and e["name"] == "CustomKernel" for e in events)
 
 
-def gpu_parity():
-    """Run in a fresh process with MLX_ENABLE_TF32=0: the stock model (the Metal kernel recurrence) against the
-    pure-ops override, and how far TF32 is off."""
+def tf32_error():
+    a, b = (np.random.default_rng(0).standard_normal(s).astype(np.float32) for s in ((64, 512), (512, 256)))
+    exact = a.astype(np.float64) @ b.astype(np.float64)
+    return float(np.abs(np.array(mx.array(a) @ mx.array(b)) - exact).max() / np.abs(exact).max())
+
+
+def tiny_parity():
+    """The tiny model: the stock path (the Metal kernel recurrence) against the pure-ops override."""
     m = model()
     stock = np.array(generate(m))
     with installed(PURE_OPS):
         pure = np.array(generate(m))
-    a, b = (np.random.default_rng(0).standard_normal(s).astype(np.float32) for s in ((64, 512), (512, 256)))
-    exact = a.astype(np.float64) @ b.astype(np.float64)
-    tf32 = float(np.abs(np.array(mx.array(a) @ mx.array(b)) - exact).max() / np.abs(exact).max())
-    return {"max_abs": float(np.abs(stock - pure).max()), "max_logit": float(np.abs(stock).max()), "tf32_error": tf32}
+    return {"max_abs": float(np.abs(stock - pure).max()), "max_logit": float(np.abs(stock).max())}
 
 
-@pytest.mark.skipif(not mx.metal.is_available(), reason="the stock recurrence kernel needs Metal")
+def real_parity(directory):
+    """Layer 0 of the 27B with its checkpoint weights: mlx-lm's layer on the stock path against the override, over a
+    right-padded prompt."""
+    import mlx.nn as nn
+
+    config = json.loads((pathlib.Path(directory) / "config.json").read_text())
+    layer = qwen3_5.GatedDeltaNet(qwen3_5.TextModelArgs.from_dict(config["text_config"]))
+    nn.quantize(layer, group_size=64, bits=4)
+    prefix, weights = "language_model.model.layers.0.linear_attn.", {}
+    for shard in sorted(pathlib.Path(directory).glob("model*.safetensors")):
+        weights |= {k[len(prefix):]: v for k, v in mx.load(str(shard)).items() if k.startswith(prefix)}
+    layer.load_weights(list(weights.items()))
+    layer.eval()
+    x = mx.array(np.random.default_rng(0).standard_normal((1, 6, layer.hidden_size)).astype(np.float32))
+
+    def run():
+        cache = ArraysCache(size=2)
+        cache.prepare(lengths=[4])
+        out = layer(x, cache.make_mask(6), cache)
+        return np.array(out[:, :4]), np.array(cache[0]), np.array(cache[1])
+
+    stock = run()
+    with installed(PURE_OPS):
+        pure = run()
+    return {"max_abs": max(float(np.abs(a - b).max()) for a, b in zip(stock, pure, strict=True)),
+            "max_out": float(np.abs(stock[0]).max())}
+
+
+def in_fresh_process(*args):
+    """Run this module as `python -m` with MLX_ENABLE_TF32=0, importing this checkout's compiler first."""
+    env = {**os.environ, "MLX_ENABLE_TF32": "0",
+           "PYTHONPATH": os.pathsep.join([str(COMPILER), *filter(None, [os.environ.get("PYTHONPATH")])])}
+    out = subprocess.run([sys.executable, "-m", __name__, *args], env=env, capture_output=True, text=True, check=True)
+    result = json.loads(out.stdout.strip().splitlines()[-1])
+    assert result["soliton"] == soliton.__file__, result                   # the code under test, not another copy
+    assert result["tf32_error"] < 1e-5, result                             # full fp32 matmuls, or bounds mean little
+    return result
+
+
+@needs_metal
 def test_pure_ops_recurrence():
     layer = model().language_model.model.layers[0].linear_attn
     x = mx.random.normal((1, 4, 256))
-    assert kernels(lambda t: layer(t), x) == 1                            # stock: the kernel no back end lowers
+    assert kernels(lambda t: layer(t), x) == 1                             # stock: the kernel no back end lowers
     with installed(PURE_OPS):
         assert kernels(lambda t: layer(t), x) == 0
-    env = {**os.environ, "MLX_ENABLE_TF32": "0"}
-    out = subprocess.run([sys.executable, "-m", __name__], env=env, capture_output=True, text=True, check=True)
-    result = json.loads(out.stdout.strip().splitlines()[-1])
-    assert result["tf32_error"] < 1e-5, result                           # full fp32 matmuls, or the bound means little
-    assert result["max_abs"] <= 2e-5 * max(1.0, result["max_logit"]), result   # EXP-0011: 3.3e-6 at |logit| 2.2
+    result = in_fresh_process("tiny")
+    assert result["max_abs"] <= 2e-5 * max(1.0, result["max_logit"]), result    # EXP-0011: 3.3e-6 at |logit| 2.2
+
+
+@needs_metal
+@pytest.mark.parametrize("head_dim", [32, 128])
+def test_the_recurrence_with_a_mask_agrees_where_it_is_used(head_dim):
+    """The kernels (generic at Dk = 32, packed at the 27B's 128) against the ops path, on a padded call."""
+    r = np.random.default_rng(1)
+    q, k = (mx.array((r.standard_normal((1, 6, 2, head_dim)) * 0.1).astype(np.float32)) for _ in range(2))
+    v = mx.array(r.standard_normal((1, 6, 6, head_dim)).astype(np.float32))
+    a, b = (mx.array(r.standard_normal((1, 6, 6)).astype(np.float32)) for _ in range(2))
+    a_log, dt_bias = mx.array(r.uniform(-1, 1, 6).astype(np.float32)), mx.array(r.uniform(0, 1, 6).astype(np.float32))
+    state = mx.array((r.standard_normal((1, 6, head_dim, head_dim)) * 0.1).astype(np.float32))
+    mask = mx.array([[True] * 4 + [False] * 2])
+    y_k, s_k = gated_delta_update(q, k, v, a, b, a_log, dt_bias, state, mask, use_kernel=True)
+    y_o, s_o = gated_delta_update(q, k, v, a, b, a_log, dt_bias, state, mask, use_kernel=False)
+    np.testing.assert_allclose(np.array(y_k[:, :4]), np.array(y_o[:, :4]), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.array(s_k), np.array(s_o), rtol=1e-5, atol=1e-6)
+    assert float(mx.abs(y_k[:, 4:]).max()) == 0.0                          # the kernel's padded rows: zeros
+
+
+@needs_metal
+def test_pure_ops_recurrence_on_real_weights():
+    from soliton.cli import checkpoint_directory
+
+    try:
+        directory = checkpoint_directory(REAL)
+    except FileNotFoundError:
+        pytest.skip(f"{REAL} is not in the local cache")
+    if json.loads((directory / "config.json").read_text()) != real("qwen3.8-27b-4bit"):
+        pytest.skip(f"the cached {REAL} is another revision than the vendored config")
+    result = in_fresh_process("real", str(directory))
+    assert result["max_abs"] <= 1e-5 * max(1.0, result["max_out"]), result
 
 
 def test_no_contiguous():
@@ -89,4 +169,5 @@ def test_no_contiguous():
 
 
 if __name__ == "__main__":
-    print(json.dumps(gpu_parity()))
+    result = tiny_parity() if sys.argv[1] == "tiny" else real_parity(sys.argv[2])
+    print(json.dumps({**result, "tf32_error": tf32_error(), "soliton": soliton.__file__}))

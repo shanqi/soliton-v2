@@ -10,6 +10,9 @@
 "MLX_ENABLE_TF32" = "https://github.com/ml-explore/mlx/blob/v0.32.4/mlx/utils.h (enable_tf32() reads it; default 1); set to 0 for reference-mode processes"
 "HF_HOME" = "https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables (the Hugging Face cache root, default ~/.cache/huggingface); `soliton author` reads it to find a cached checkpoint"
 "HF_HUB_CACHE" = "https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables (the hub cache, default $HF_HOME/hub); `soliton author` reads it to find a cached checkpoint"
+"HUGGINGFACE_HUB_CACHE" = "https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables (the older name of HF_HUB_CACHE, still honored); `soliton author` reads it to find a cached checkpoint"
+"PYTHONPATH" = "https://docs.python.org/3.13/using/cmdline.html#envvar-PYTHONPATH (module search path); the qwen3_5 parity tests run the code under test in a fresh interpreter with TF32 off"
+"XDG_CACHE_HOME" = "https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables (the base of the default HF_HOME, ~/.cache when unset); `soliton author` reads it to find a cached checkpoint"
 
 [settings]
 

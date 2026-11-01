@@ -3,6 +3,8 @@ mlx-lm's gated_delta_update, as a composite; while capture() is active its calls
 node with a versioned name and a JSON attribute payload, which the export callback records as a single CustomKernel,
 and otherwise the stock function runs. A marker kernel is traced, never compiled or executed (EXP-0014)."""
 import contextlib
+import importlib
+import inspect
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,7 +23,8 @@ class MarkerError(RuntimeError):
 
 @contextlib.contextmanager
 def capture():
-    """Marked calls record markers while this is active; compile must be off, or compiled helpers hide them."""
+    """Marked calls record markers while this is active; compile must be off, or compiled helpers hide them, and it
+    is enabled again when the outermost capture ends. A marked output evaluated during capture is NaN."""
     mx.disable_compile()
     _capture.append(True)
     try:
@@ -38,9 +41,11 @@ def capturing():
 
 @dataclass
 class CompositeMarker:
-    """`function` (dotted path) is called as `module.attribute` by the MLX definition. Its first `required` inputs
-    are arrays; the remaining ones may be absent (None), which the payload records. `output_types(*inputs)` gives each
-    output's (shape, dtype); `check_call(args, kwargs)` returns why a call is outside the composite, or None."""
+    """`function` (dotted path) is called as `module.attribute` by the MLX definition. A marked call is bound to the
+    stock function's signature, positional or keyword alike: its first `required` inputs are arrays, the remaining
+    ones may be absent (None), which the payload records; the parameters in `ignored` change how the stock function
+    computes, never what; any other parameter must keep its default. `output_types(*inputs)` gives each output's
+    (shape, dtype)."""
     composite: str
     version: int
     function: str
@@ -52,7 +57,11 @@ class CompositeMarker:
     output_types: Callable
     parity_test: str
     attrs: dict = field(default_factory=dict)
-    check_call: Callable | None = None
+    ignored: tuple = ()
+
+    def stock_signature(self):
+        module, _, name = self.function.rpartition(".")
+        return inspect.signature(getattr(importlib.import_module(module), name))
 
     @property
     def kernel_name(self):
@@ -66,22 +75,37 @@ class CompositeMarker:
         return mx.fast.metal_kernel(name=self.kernel_name, input_names=list(self.inputs[:n]),
                                     output_names=list(self.outputs), source=SOURCE + self.payload(n))
 
+    def bind(self, signature, args, kwargs):
+        """The call's composite inputs, in order and without trailing absent ones; MarkerError when the call is
+        outside the composite."""
+        try:
+            bound = signature.bind(*args, **kwargs)
+        except TypeError as e:
+            raise MarkerError(f"{self.kernel_name}: {e}") from None
+        for name, p in signature.parameters.items():
+            value = bound.arguments.get(name, p.default)
+            if name not in self.inputs and name not in self.ignored and value is not p.default and value != p.default:
+                raise MarkerError(f"{self.kernel_name}: {name}={value!r} changes what the composite computes")
+        arrays = [bound.arguments.get(name, signature.parameters[name].default) for name in self.inputs]
+        while len(arrays) > self.required and arrays[-1] is None:
+            arrays.pop()
+        if any(a is None for a in arrays) or len(arrays) < self.required:
+            missing = [n for n, a in zip(self.inputs, arrays, strict=False) if a is None]
+            raise MarkerError(f"{self.kernel_name}: inputs {', '.join(missing)} must be arrays during capture "
+                              "(state shims make every state an input)")
+        return arrays
+
     def mark(self, stock):
+        signature = self.stock_signature()
+
         def marked(*args, **kwargs):
             if not capturing():
                 return stock(*args, **kwargs)
-            if self.check_call is not None and (problem := self.check_call(args, kwargs)):
-                raise MarkerError(f"{self.kernel_name}: {problem}")
-            arrays = list(args[:len(self.inputs)])
-            while len(arrays) > self.required and arrays[-1] is None:
-                arrays.pop()
-            if len(arrays) < self.required or any(a is None for a in arrays):
-                raise MarkerError(f"{self.kernel_name}: inputs {', '.join(self.inputs[:self.required])} must be arrays "
-                                  "during capture (state shims make every state an input)")
+            arrays = self.bind(signature, args, kwargs)
             types = self.output_types(*arrays)
             return tuple(self.kernel(len(arrays))(inputs=arrays, output_shapes=[s for s, _ in types],
                                                   output_dtypes=[d for _, d in types], grid=(1, 1, 1),
-                                                  threadgroup=(1, 1, 1)))
+                                                  threadgroup=(1, 1, 1), init_value=float("nan")))
         return marked
 
     def override(self):

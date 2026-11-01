@@ -2,7 +2,7 @@
 and Gated DeltaNet in a three-plus-one layout), the text component."""
 from soliton.authoring import Family, register
 
-from .guards import GUARDS, KEYS, keys_of
+from .guards import GUARDS, config_levels
 from .host import host_files
 from .overrides import MARKERS, OVERRIDES
 from .spec import build_spec
@@ -15,7 +15,7 @@ SUPPORT = [
     ("Qwen3.8-27B 4-bit", "decode, prefill, head", "exact, fp16", "planned: the target (step 1.12)"),
 ]
 
-FAMILY = register(Family("qwen3_5", ("qwen3_5",), "mlx_lm.models.qwen3_5", build_spec, GUARDS, KEYS, keys_of,
-                         OVERRIDES, MARKERS, SUPPORT))
+FAMILY = register(Family("qwen3_5", ("qwen3_5",), "mlx_lm.models.qwen3_5", build_spec, GUARDS, config_levels,
+                         OVERRIDES, MARKERS, host_files, SUPPORT))
 
 __all__ = ["FAMILY", "SUPPORT", "build_spec", "host_files"]
