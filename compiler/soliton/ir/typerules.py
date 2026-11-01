@@ -9,6 +9,8 @@ the weight), so its input width is the last dimension times 32 / bits; Neural En
 import math
 import re
 
+from .module import DTYPES
+
 RULES = {}
 FLOATS = ("fp16", "bf16", "fp32")
 PACKED = "uint32"
@@ -44,6 +46,11 @@ def matches(declared, inferred):
 def need(ok, message):
     if not ok:
         raise TypeRuleError(message)
+
+
+def required(attrs, *names):
+    missing = [n for n in names if n not in attrs]
+    need(not missing, f"needs the {', '.join(missing)} attr{'s' if len(missing) > 1 else ''}")
 
 
 def arity(xs, *counts):
@@ -107,7 +114,7 @@ def matrix(w, attrs, what="weight"):
     """(out, in) of a projection weight: dense (O, I), or MLX affine codes (O, I * bits / 32) uint32."""
     rank_of(w, 2)
     if w.dtype == PACKED:
-        need("bits" in attrs, f"an affine {what} needs the bits attr")
+        need("bits" in attrs and "group_size" in attrs, f"an affine {what} needs the bits and group_size attrs")
         return w.shape[0], w.shape[1] * 32 // attrs["bits"] if known(w.shape[1]) else None
     need(is_float(w), f"{what} must be float or affine codes, not {w.dtype}")
     return tuple(w.shape)
@@ -124,16 +131,26 @@ def reshaped(source, shape):
     if -1 in shape:
         need(shape.count(-1) == 1, f"shape {shape} has more than one -1")
         rest, total = size([d for d in shape if d != -1]), size(source)
-        shape[shape.index(-1)] = total // rest if rest and total is not None else None
+        if rest is not None and total is not None:
+            need(rest > 0 and total % rest == 0, f"cannot reshape {list(source)} to {shape}")
+        shape[shape.index(-1)] = total // rest if rest is not None and total is not None else None
     elif known(*shape, *source):
         need(size(shape) == size(source), f"cannot reshape {list(source)} to {shape}")
     return tuple(shape)
 
 
 def sliced(shape, start, stop, strides):
+    """Slice lengths with Python's semantics (negative indices and strides, clamped bounds); over a symbolic axis
+    only a forward slice with non-negative bounds has a known length."""
     need(len(start) == len(stop) == len(strides) == len(shape), "start, stop and strides need one entry per axis")
-    return tuple((max(0, (b - a + s - 1) // s) if known(a, b, s) else None)
-                 for a, b, s in zip(start, stop, strides, strict=True))
+    out = []
+    for d, a, b, s in zip(shape, start, stop, strides, strict=True):
+        need(s != 0, "a slice stride is 0")
+        if known(d, a, b, s):
+            out.append(len(range(*slice(a, b, s).indices(d))))
+        else:
+            out.append(max(0, (b - a + s - 1) // s) if known(a, b, s) and a >= 0 and b >= 0 and s > 0 else None)
+    return tuple(out)
 
 
 def reduced(shape, axes, keepdims):
@@ -161,9 +178,16 @@ def compare(xs, attrs):
 
 
 @rule(*(f"mlx.{k}" for k in UNARY), *(f"ne.{k}" for k in ("exp", "log", "sqrt", "rsqrt", "sigmoid", "silu", "tanh")),
-      "mlx.Softmax", "soliton.l2_norm", "soliton.kv_read", "soliton.state_write", "ne.overwrite_state")
+      "mlx.Softmax", "soliton.kv_read", "soliton.state_write", "ne.overwrite_state")
 def unary(xs, attrs):
     (x,) = arity(xs, 1)
+    return [(x.shape, x.dtype)]
+
+
+@rule("soliton.l2_norm")
+def l2_norm(xs, attrs):
+    (x,) = arity(xs, 1)
+    required(attrs, "eps")
     return [(x.shape, x.dtype)]
 
 
@@ -176,6 +200,7 @@ def select(xs, attrs):
 @rule("mlx.AsType", "soliton.cast")
 def as_type(xs, attrs):
     (x,) = arity(xs, 1)
+    need(attrs["dtype"] in DTYPES, f"casts to unknown dtype {attrs['dtype']!r}")
     return [(x.shape, attrs["dtype"])]
 
 
@@ -185,12 +210,21 @@ def reshape(xs, attrs):
     return [(reshaped(x.shape, attrs["shape"]), x.dtype)]
 
 
-@rule("mlx.Transpose", "ne.transpose")
-def transpose(xs, attrs):
-    (x,) = arity(xs, 1)
-    axes = attrs["axes"] if "axes" in attrs else attrs["perm"]
+def permuted(x, axes):
     need(sorted(axis_of(a, len(x.shape)) for a in axes) == list(range(len(x.shape))), f"{axes} is not a permutation")
     return [(tuple(x.shape[a] for a in axes), x.dtype)]
+
+
+@rule("mlx.Transpose")
+def transpose(xs, attrs):
+    (x,) = arity(xs, 1)
+    return permuted(x, attrs["axes"])
+
+
+@rule("ne.transpose")
+def ne_transpose(xs, attrs):
+    (x,) = arity(xs, 1)
+    return permuted(x, attrs["perm"])
 
 
 @rule("mlx.Squeeze")
@@ -206,6 +240,7 @@ def expand_dims(xs, attrs):
     (x,) = arity(xs, 1)
     rank = len(x.shape) + len(attrs["axes"])
     axes = {axis_of(a, rank) for a in attrs["axes"]}
+    need(len(axes) == len(attrs["axes"]), f"axes {attrs['axes']} repeat an axis")
     dims = iter(x.shape)
     return [(tuple(1 if i in axes else next(dims) for i in range(rank)), x.dtype)]
 
@@ -317,6 +352,7 @@ def dynamic_slice_update(xs, attrs):
 def gather_axis(xs, attrs):
     src, idx = arity(xs, 2)
     need(len(idx.shape) == len(src.shape) and not is_float(idx), "indices need the source's rank and integers")
+    axis_of(attrs["axis"], len(src.shape))
     return [(idx.shape, src.dtype)]
 
 
@@ -342,14 +378,19 @@ def quantized_matmul(xs, attrs):
 @rule("mlx.Reduce")
 def reduce(xs, attrs):
     (x,) = arity(xs, 1)
+    need(attrs.get("reduce_type") in ("sum", "max", "min", "prod"), f"reduces by {attrs.get('reduce_type')!r}")
     return [(reduced(x.shape, attrs["axes"], attrs.get("keepdims", True)), x.dtype)]
 
 
 @rule("mlx.RMSNorm", "soliton.rms_norm")
 def rms_norm(xs, attrs):
+    """x, and optionally a weight: (D,), or the scalar MLX passes when the weight is None (normalize_qk)."""
     x, *w = arity(xs, 1, 2)
+    required(attrs, "eps")
     if w:
-        same(w[0].shape[-1], x.shape[-1], "norm weight against the input")
+        rank_of(w[0], 0, 1)
+        if w[0].shape:
+            same(w[0].shape[0], x.shape[-1], "norm weight against the input")
     return [(x.shape, x.dtype)]
 
 
@@ -357,6 +398,7 @@ def rms_norm(xs, attrs):
 def rope(xs, attrs):
     x, offset = arity(xs, 2)
     scalar(offset, "the offset")
+    required(attrs, "base")
     need(attrs["dims"] % 2 == 0 and (not known(x.shape[-1]) or attrs["dims"] <= x.shape[-1]),
          f"rotates {attrs['dims']} of {x.shape[-1]} features")
     return [(x.shape, x.dtype)]
@@ -383,6 +425,7 @@ def check_mask(mask, out, keys):
 @rule("mlx.ScaledDotProductAttention")
 def sdpa(xs, attrs):
     q, k, v, *mask = arity(xs, 3, 4)
+    required(attrs, "scale")
     out = attention_shape(q, k, v)
     if mask:
         check_mask(mask[0], out, k.shape[2])
@@ -410,7 +453,8 @@ def linear(xs, attrs):
     x, w, *bias = arity(xs, 2, 3)
     out = projected(x.shape, w, attrs)
     if bias:
-        same(bias[0].shape[-1], out[-1], "bias against the output width")
+        rank_of(bias[0], 1)
+        same(bias[0].shape[0], out[-1], "bias against the output width")
     return [(out, x.dtype)]
 
 
@@ -435,7 +479,9 @@ def embedding(xs, attrs):
 def gated_rms_norm(xs, attrs):
     x, z, w = arity(xs, 3)
     need(matches(x.shape, z.shape), f"the gate {list(z.shape)} differs from the input {list(x.shape)}")
-    same(w.shape[-1], x.shape[-1], "norm weight against the input")
+    required(attrs, "eps")
+    rank_of(w, 1)
+    same(w.shape[0], x.shape[-1], "norm weight against the input")
     return [(x.shape, x.dtype)]
 
 
@@ -443,6 +489,9 @@ def gated_rms_norm(xs, attrs):
 def attention(xs, attrs):
     """q (B, H, L, D), k (B, Hk, S, D), v (B, Hk, S, Dv), then the mask if attrs mask is "array", then the gate
     (B, H, L, Dv) if attrs output_gate is set."""
+    required(attrs, "scale")
+    need(attrs.get("mask", "none") in ("none", "causal", "array"), f"mask kind {attrs.get('mask')!r}")
+    need(attrs.get("output_gate") in (None, "sigmoid"), f"output gate {attrs.get('output_gate')!r}")
     extra = (attrs.get("mask", "none") == "array") + bool(attrs.get("output_gate"))
     q, k, v, *rest = arity(xs, 3 + extra)
     out = attention_shape(q, k, v)
@@ -464,8 +513,12 @@ def causal_conv1d(xs, attrs):
     same(window.shape[2], x.shape[2], "channels of the window")
     same(w.shape[0], x.shape[2], "channels of the weight")
     same(window.shape[1], w.shape[1] - 1 if known(w.shape[1]) else None, "window against the kernel")
+    same(w.shape[2], 1, "the depthwise weight's last axis")
+    same(window.shape[0], x.shape[0], "batch of the window")
+    need(attrs.get("activation") in (None, "silu"), f"activation {attrs.get('activation')!r}")
     if lengths:
         need(not is_float(lengths[0]) and len(lengths[0].shape) == 1, "lengths must be integers (B,)")
+        same(lengths[0].shape[0], x.shape[0], "batch of the lengths")
     return [(x.shape, x.dtype), (window.shape, window.dtype)]
 
 
@@ -476,6 +529,10 @@ def gated_delta(xs, attrs):
     q, k, v, a, b, a_log, dt_bias, state, *mask = arity(xs, 8, 9)
     for t in (q, k, v, state):
         rank_of(t, 4)
+    for t in (a, b):
+        rank_of(t, 3)
+    for t in (a_log, dt_bias):
+        rank_of(t, 1)
     need(matches(q.shape, k.shape), "queries and keys differ")
     B, S, Hk, Dk = q.shape
     Hv, Dv = v.shape[2], v.shape[3]
@@ -520,7 +577,8 @@ def conv1x1(xs, attrs):
     same(cin, w.shape[1] * groups if known(w.shape[1]) else None, "input channels against the kernel and groups")
     need(not known(w.shape[0]) or w.shape[0] % groups == 0, "output channels are not a multiple of groups")
     if bias:
-        same(bias[0].shape[-1], w.shape[0], "bias against the output channels")
+        rank_of(bias[0], 1)
+        same(bias[0].shape[0], w.shape[0], "bias against the output channels")
     return [((b, w.shape[0], h, s), x.dtype)]
 
 
@@ -531,6 +589,7 @@ def einsum(xs, attrs):
     need(m is not None, f"equation {spec!r} is not of the form 'ab,bc->ac'")
     terms = m.group(1).split(",")
     arity(xs, len(terms))
+    need(all(len(t) == 4 for t in (*terms, m.group(2))), f"equation {spec!r}: Neural Engine matmuls are rank 4")
     dims = {}
     for term, x in zip(terms, xs, strict=True):
         need(len(term) == len(x.shape), f"term {term} against shape {list(x.shape)}")
@@ -588,6 +647,7 @@ def rope_tables(xs, attrs):
     """cos and sin (1, 1, dims, S) for positions (S,), halves repeated for the rotate-half form."""
     (positions,) = arity(xs, 1)
     rank_of(positions, 1)
+    required(attrs, "base")
     need(not is_float(positions) and attrs["dims"] % 2 == 0, "integer positions and an even number of dims")
     shape = (1, 1, attrs["dims"], positions.shape[0])
     return [(shape, attrs.get("dtype", "fp16"))] * 2
@@ -600,6 +660,7 @@ def make_mask(xs, attrs):
     offset, *length = arity(xs, 1, 2)
     scalar(offset, "the offset")
     t, s = attrs["capacity"], attrs["chunk"]
+    need(attrs.get("pattern") in ("readonly_io", "state_blend"), f"KV pattern {attrs.get('pattern')!r}")
     keys = {"readonly_io": t + s if known(t, s) else None, "state_blend": t}[attrs["pattern"]]
     return [((1, keys, 1, s), attrs.get("dtype", "fp16"))]
 

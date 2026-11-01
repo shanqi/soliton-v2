@@ -1,13 +1,18 @@
-"""The reference interpreter (05-ir-and-passes.md): executes a function of the IR on the host in float32 with NumPy
-reference implementations (reference.py for `mlx.*`, semantic.py for `soliton.*`, lowered.py for `ne.*` and `host.*`),
-so that every pass can be checked for equivalence. Composite ops run through their reference function or through their
-own reference implementation."""
+"""The reference interpreter (05-ir-and-passes.md): executes a function of the IR on the host with NumPy reference
+implementations (reference.py for `mlx.*`, semantic.py for `soliton.*`, lowered.py for `ne.*` and `host.*`), so that
+every pass can be checked for equivalence. Composite ops run through their reference function or through their own
+reference implementation.
+
+Dtype policy: floating-point values are computed in float32; a cast to fp16 or bf16 (or an op's fp16 or bf16 output
+dtype attr) rounds to that precision and the value stays float32, so the rounding is visible but the arithmetic does
+not change. Integer and boolean values keep their dtype. Every argument and constant is checked against its declared
+shape as it enters, and every result as it is produced."""
 import numpy as np
 
 from . import lowered, semantic  # noqa: F401  (they register their ops)
-from .reference import OPS, dequantize_affine
+from .reference import NUMPY_DTYPES, OPS, cast, dequantize_affine
 
-__all__ = ["OPS", "InterpError", "dequantize_affine", "run"]
+__all__ = ["OPS", "InterpError", "cast", "dequantize_affine", "instance_weights", "run"]
 
 
 class InterpError(RuntimeError):
@@ -25,24 +30,47 @@ def _check_shape(value, array, symbols, where):
             raise InterpError(f"{where}: {value.id} has shape {list(array.shape)}, declared {list(value.shape)}")
 
 
-def _constant(module, value, weights):
+def _constant(value, weights, symbols, where):
+    """A constant's data: inline data in its declared dtype, or the weight it is bound to (an MLX affine weight is
+    (codes, scales, biases), its codes declared as uint32)."""
     if value.weight is None:
-        return np.asarray(value.const["inline"], dtype=np.float32)
+        array = cast(value.const["inline"], value.dtype if value.dtype in NUMPY_DTYPES or value.dtype == "bf16"
+                     else "fp32")
+        _check_shape(value, array, symbols, where)
+        return array
     if weights is None or value.weight not in weights:
         raise InterpError(f"no data for weight {value.weight} (constant {value.id})")
-    return weights[value.weight]
+    data = weights[value.weight]
+    if isinstance(data, tuple) != (value.dtype == "uint32"):
+        kind = "affine codes, scales and biases" if isinstance(data, tuple) else "a dense array"
+        raise InterpError(f"{where}: weight {value.weight} is {kind}, but constant {value.id} is {value.dtype}")
+    _check_shape(value, np.asarray(data[0] if isinstance(data, tuple) else data), symbols, where)
+    return data
 
 
-def run(module, name, inputs, weights=None, composites="reference", symbols=None):
+def instance_weights(module, name, instance, weights):
+    """The weights as seen by instance `instance` of the template whose function is `name`: each constant's weight is
+    a slot of the template's first instance, rebound to the weight `instance` binds to that slot."""
+    template = next((t for t in module.templates if t.function == name), None)
+    inst = next((i for i in template.instances if i.name == instance), None) if template else None
+    if inst is None:
+        raise InterpError(f"{name}: no template instance {instance!r}")
+    slot_of = {w: slot for slot, w in template.instances[0].bindings.items()}
+    return {**weights, **{w: weights[inst.bindings[slot]] for w, slot in slot_of.items()}}
+
+
+def run(module, name, inputs, weights=None, composites="reference", symbols=None, instance=None):
     """Execute function `name` of `module`; returns {result value id: array}.
 
     inputs maps argument value ids to arrays; weights maps weight ids to arrays, or to (codes, scales, biases) for MLX
     affine weights. Composite ops run their reference function (`composites="reference"`) or their own reference
-    implementation (`"op"`)."""
+    implementation (`"op"`). With `instance`, a template function runs with that instance's weights."""
     f = module.function(name)
     values = f.value_map()
     symbols = {} if symbols is None else symbols
-    env = {v.id: _constant(module, v, weights) for v in f.values if v.const is not None}
+    if instance is not None:
+        weights = instance_weights(module, name, instance, weights or {})
+    env = {v.id: _constant(v, weights, symbols, f"{name} constant") for v in f.values if v.const is not None}
     for port in f.args:
         array = np.asarray(inputs[port.value])
         _check_shape(values[port.value], array, symbols, f"{name} argument")

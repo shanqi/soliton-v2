@@ -442,3 +442,137 @@ def test_symbolic_dimensions_bind_once():
 
 def test_every_reference_op_is_in_an_ir_namespace():
     assert all(kind.split(".")[0] in {"mlx", "soliton", "ne", "host"} for kind in OPS)
+
+
+# --------------------------------------------------------------------------------------------- dtype policy, constants
+def single(op, values, args, results):
+    f = ir.Function("main", "block", [ir.Port(a) for a in args], [ir.Port(r) for r in results], values=values, ops=[op])
+    return ir.Module("traced", blocks.METADATA, [f])
+
+
+def test_inline_constants_keep_their_dtype():
+    V = ir.Value
+    m = single(ir.Op("op0", "mlx.DynamicSliceUpdate", ["buf", "upd", "pos"], ["out"], {"axes": [2]}),
+               [V("buf", (1, 2, 8, 4), "fp32"), V("upd", (1, 2, 1, 4), "fp32"), V("pos", (), "int32",
+                                                                                const={"inline": 5}),
+                V("out", (1, 2, 8, 4), "fp32")], ["buf", "upd"], ["out"])
+    out = interp.run(m, "main", {"buf": np.zeros((1, 2, 8, 4)), "upd": np.ones((1, 2, 1, 4))})["out"]
+    assert out[0, :, 5].sum() == 8 and out.sum() == 8
+    m = single(ir.Op("op0", "mlx.Add", ["a", "k"], ["b"]),
+               [V("a", (3,), "int32"), V("k", (), "int32", const={"inline": 7}), V("b", (3,), "int32")], ["a"], ["b"])
+    assert interp.run(m, "main", {"a": np.array([1, 2, 3], np.int32)})["b"].dtype == np.int32
+
+
+def test_constants_are_checked_against_their_declarations():
+    module, weights, inputs = fixture()
+    with pytest.raises(interp.InterpError, match="v3 has shape"):
+        interp.run(module, "block_linear", inputs, {**weights, "w0": np.ones(32, np.float32)})
+    with pytest.raises(interp.InterpError, match="weight w1 is a dense array, but constant v4 is uint32"):
+        interp.run(module, "block_linear", inputs, {**weights, "w1": np.ones((104, 64), np.float32)})
+    with pytest.raises(interp.InterpError, match="weight w0 is affine codes, scales and biases, but constant v3"):
+        interp.run(module, "block_linear", inputs, {**weights, "w0": weights["w1"]})
+
+
+def test_casts_round_to_their_precision_and_stay_float32():
+    x = normal(64, scale=100.0)
+    fp16 = OPS["mlx.AsType"]([x], {"dtype": "fp16"})[0]
+    assert fp16.dtype == np.float32 and np.array_equal(fp16, x.astype(np.float16).astype(np.float32))
+    bf16 = OPS["soliton.cast"]([x], {"dtype": "bf16"})[0]
+    np.testing.assert_array_equal(bf16, mlx_cpu(lambda a: a.astype(mx.bfloat16).astype(mx.float32), x))
+    assert OPS["mlx.Full"]([np.array(True)], {"shape": [2]})[0].dtype == np.bool_
+    assert OPS["mlx.AsType"]([x], {"dtype": "int32"})[0].dtype == np.int32
+    table = normal(10, 8)
+    rows = OPS["soliton.embedding"]([table, np.array([1, 4])], {"dtype": "bf16"})[0]
+    np.testing.assert_array_equal(rows, interp.cast(table[[1, 4]], "bf16"))
+
+
+def test_rms_norm_with_the_scalar_weight_matches_mlx():
+    x = normal(1, 3, 2, 32)
+    expected = mlx_cpu(lambda a: mx.fast.rms_norm(a, None, 1e-6), x)
+    close(OPS["mlx.RMSNorm"]([x, np.array(1.0, np.float32)], {"eps": 1e-6})[0], expected, 2e-6)
+
+
+def test_a_template_instance_runs_with_its_own_weights():
+    module, weights, inputs = fixture()
+    other = {f"w{i + 5}": w for i, w in enumerate(fixture()[1].values())}        # a second block: new data
+    module.weights += [ir.WeightRef(f"w{i + 5}", w.path.replace("layers.0", "layers.1"), w.shape, w.source_format,
+                                    None, w.content_hash) for i, w in enumerate(module.weights)]
+    t = module.templates[0]
+    rebound = {slot: f"w{int(w[1:]) + 5}" for slot, w in t.instances[0].bindings.items()}
+    t.instances.append(ir.Instance("layer1", rebound))
+    assert ir.verify(module) == []
+    by_instance = interp.run(module, "block_linear", inputs, {**weights, **other}, instance="layer1")
+    by_weights = interp.run(module, "block_linear", inputs, {f"w{int(k[1:]) - 5}": v for k, v in other.items()})
+    for k in by_instance:
+        np.testing.assert_array_equal(by_instance[k], by_weights[k])
+    with pytest.raises(interp.InterpError, match="no template instance 'layer9'"):
+        interp.run(module, "block_linear", inputs, weights, instance="layer9")
+
+
+# --------------------------------------------------------------------------------------------- references against MLX
+POSITIVE = rng.uniform(0.5, 2.0, (2, 3, 4)).astype(np.float32)
+OTHER = np.where(rng.random((2, 3, 4)) > 0.5, POSITIVE, rng.uniform(0.5, 2.0, (2, 3, 4))).astype(np.float32)
+
+
+@pytest.mark.parametrize("kind, n, attrs, fn", [
+    *((f"mlx.{k}", 2, {}, getattr(mx, f)) for k, f in (
+        ("Add", "add"), ("Subtract", "subtract"), ("Multiply", "multiply"), ("Divide", "divide"), ("Power", "power"),
+        ("Maximum", "maximum"), ("Minimum", "minimum"), ("Equal", "equal"), ("NotEqual", "not_equal"),
+        ("Greater", "greater"), ("Less", "less"), ("LessEqual", "less_equal"))),
+    *((f"mlx.{k}", 1, {}, getattr(mx, f)) for k, f in (
+        ("Negative", "negative"), ("Abs", "abs"), ("Square", "square"), ("Exp", "exp"), ("Log", "log"),
+        ("Sqrt", "sqrt"), ("Rsqrt", "rsqrt"), ("Sin", "sin"), ("Cos", "cos"))),
+    ("mlx.Reduce", 1, {"reduce_type": "prod", "axes": [2]}, lambda x: mx.prod(x, 2, keepdims=True)),
+    ("mlx.Reduce", 1, {"reduce_type": "min", "axes": [0, 2]}, lambda x: mx.min(x, (0, 2), keepdims=True)),
+    ("mlx.Squeeze", 1, {"axes": [0]}, lambda x: mx.squeeze(x[:1], 0)),
+    ("mlx.Broadcast", 1, {"shape": [2, 2, 3, 4]}, lambda x: mx.broadcast_to(x, (2, 2, 3, 4))),
+])
+def test_primitives_match_mlx(kind, n, attrs, fn):
+    arrays = [POSITIVE, OTHER][:n]
+    if kind == "mlx.Squeeze":
+        arrays = [POSITIVE[:1]]
+    got = OPS[kind](arrays, attrs)[0]
+    expected = mlx_cpu(fn, *([POSITIVE] if kind == "mlx.Squeeze" else arrays))
+    assert np.shape(got) == expected.shape and np.asarray(got).dtype.kind == expected.dtype.kind
+    np.testing.assert_allclose(np.asarray(got, np.float64), expected.astype(np.float64), rtol=2e-6, atol=1e-7)
+
+
+def test_arange_full_split_and_slice_update_match_mlx():
+    np.testing.assert_array_equal(OPS["mlx.Arange"]([], {"start": 0.0, "stop": 7.0, "step": 2.0, "dtype": "int32"})[0],
+                                  mlx_cpu(lambda: mx.arange(0.0, 7.0, 2.0, dtype=mx.int32)))
+    np.testing.assert_array_equal(OPS["mlx.Full"]([np.array(1.5, np.float32)], {"shape": [2, 3]})[0],
+                                  mlx_cpu(lambda: mx.full((2, 3), 1.5)))
+    for got, e in zip(OPS["mlx.Split"]([POSITIVE], {"indices": [1, 3], "axis": 2}),
+                      mlx_cpu(lambda x: tuple(mx.split(x, [1, 3], axis=2)), POSITIVE), strict=True):
+        np.testing.assert_array_equal(got, e)
+    update = normal(2, 2, 2)
+    expected = POSITIVE.copy()
+    expected[:, 1:3, ::2] = update
+    np.testing.assert_array_equal(OPS["mlx.SliceUpdate"]([POSITIVE, update], {"start": [0, 1, 0], "stop": [2, 3, 4],
+                                                                                "strides": [1, 1, 2]})[0], expected)
+
+
+B = (1, 8, 1, 4)
+
+
+@pytest.mark.parametrize("kind, attrs, fn, shapes", [
+    *((f"ne.{k}", {}, getattr(mx, f), [B, (1, 8, 1, 1)]) for k, f in (
+        ("add", "add"), ("sub", "subtract"), ("mul", "multiply"), ("real_div", "divide"), ("maximum", "maximum"),
+        ("minimum", "minimum"))),
+    *((f"ne.{k}", {}, f, [B]) for k, f in (
+        ("exp", mx.exp), ("log", mx.log), ("sqrt", mx.sqrt), ("rsqrt", mx.rsqrt), ("sigmoid", mx.sigmoid),
+        ("silu", nn.silu), ("tanh", mx.tanh))),
+    ("ne.softmax", {"axis": 1}, lambda x: mx.softmax(x, axis=1), [B]),
+    *((f"ne.reduce_{k}", {"axes": [1]}, lambda x, f=f: f(x, 1, keepdims=True), [B])
+      for k, f in (("sum", mx.sum), ("mean", mx.mean), ("max", mx.max))),
+    ("ne.einsum", {"equation": "bchq,bkhc->bkhq"}, lambda a, b: mx.einsum("bchq,bkhc->bkhq", a, b),
+     [(1, 8, 2, 3), (1, 5, 2, 8)]),
+    ("ne.matmul", {"transpose_x": True}, lambda a, b: mx.swapaxes(a, -1, -2) @ b, [(1, 2, 8, 3), (1, 2, 8, 5)]),
+    ("ne.concat", {"axis": 3}, lambda a, b: mx.concatenate([a, b], 3), [B, (1, 8, 1, 2)]),
+    ("ne.reshape", {"shape": [1, 2, 4, 4]}, lambda x: x.reshape(1, 2, 4, 4), [B]),
+    ("ne.transpose", {"perm": [0, 3, 2, 1]}, lambda x: x.transpose(0, 3, 2, 1), [B]),
+    ("ne.slice", {"begin": [0, 2, 0, 0], "end": [1, 6, 1, 4]}, lambda x: x[:, 2:6], [B]),
+])
+def test_neural_engine_ops_match_mlx(kind, attrs, fn, shapes):
+    arrays = [rng.uniform(0.5, 2.0, s).astype(np.float32) for s in shapes]
+    close(OPS[kind](arrays, attrs)[0], mlx_cpu(fn, *arrays), 2e-6)

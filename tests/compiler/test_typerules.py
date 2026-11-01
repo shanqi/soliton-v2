@@ -156,7 +156,7 @@ def test_the_reference_agrees_with_the_rule(kind):
      "not a multiple"),
     ("soliton.attention", [S((1, 4, 3, 8)), S((1, 2, 5, 8)), S((1, 2, 5, 8)), S((2, 1, 3, 5), "bool")],
      {"scale": 1.0, "mask": "array"}, "does not broadcast to"),
-    ("soliton.linear", [S((2, 8)), S((16, 8), "uint32")], {}, "needs the bits attr"),
+    ("soliton.linear", [S((2, 8)), S((16, 8), "uint32")], {"bits": 4}, "needs the bits and group_size attrs"),
     ("soliton.embedding", [W(10, 64), S((3,), "int32")], AFFINE, "needs the dtype attr"),
     ("soliton.attention", [S((1, 4, 3, 8)), S((1, 2, 5, 8)), S((1, 2, 5, 8))], {"scale": 1.0, "mask": "array"},
      "takes 4 operands"),
@@ -169,6 +169,25 @@ def test_the_reference_agrees_with_the_rule(kind):
     ("ne.blend_state", [S((1, 8, 1, 6)), S((1, 8, 1, 2)), S((1, 1, 3, 6))], {}, "write matrix"),
     ("host.sample", [S((2, 3, 4))], {}, "needs rank 2"),
     ("soliton.nonexistent", [], {}, "has no type rule"),
+    ("mlx.RMSNorm", [S((2, 8)), S((8, 8))], {"eps": 1e-6}, "needs rank 0 or 1"),
+    ("mlx.RMSNorm", [S((2, 8))], {}, "needs the eps attr"),
+    ("mlx.ExpandDims", [S((2, 3))], {"axes": [1, 1]}, "repeat an axis"),
+    ("mlx.Reshape", [S((2, 3))], {"shape": [4, -1]}, "cannot reshape"),
+    ("mlx.Slice", [S((5,))], {"start": [0], "stop": [5], "strides": [0]}, "stride is 0"),
+    ("mlx.RoPE", [S((1, 2, 3, 8)), S((), "int32")], {"dims": 4}, "needs the base attr"),
+    ("mlx.ScaledDotProductAttention", [S((1, 4, 3, 8)), S((1, 2, 5, 8)), S((1, 2, 5, 8))], {}, "needs the scale attr"),
+    ("soliton.attention", [S((1, 4, 3, 8)), S((1, 2, 5, 8)), S((1, 2, 5, 8))], {"mask": "none"},
+     "needs the scale attr"),
+    ("soliton.attention", [S((1, 4, 3, 8)), S((1, 2, 5, 8)), S((1, 2, 5, 8))], {"scale": 1.0, "mask": "sliding"},
+     "mask kind 'sliding'"),
+    ("soliton.l2_norm", [S((2, 8))], {}, "needs the eps attr"),
+    ("soliton.cast", [S((2, 3))], {"dtype": "fp8"}, "unknown dtype"),
+    ("soliton.gated_delta", [*GD[:3], S((1, 3, 5, 2)), *GD[4:]], {}, "needs rank 3"),
+    ("soliton.gated_delta", [*GD[:5], S((3, 2)), *GD[6:]], {}, "needs rank 1"),
+    ("soliton.causal_conv1d", [S((1, 5, 6)), S((1, 3, 6)), S((6, 4, 3))], {}, "depthwise weight's last axis"),
+    ("soliton.causal_conv1d", [S((1, 5, 6)), S((2, 3, 6)), S((6, 4, 1))], {}, "batch of the window"),
+    ("soliton.linear", [S((2, 8)), S((16, 8)), S((1, 16))], {}, "needs rank 1"),
+    ("host.make_mask", [S((), "int32")], {"pattern": "paged", "capacity": 8, "chunk": 1}, "KV pattern 'paged'"),
 ])
 def test_rules_refuse_operands_that_do_not_fit(kind, specs, attrs, expected):
     with pytest.raises(ir.TypeRuleError, match=expected):
@@ -191,3 +210,25 @@ def test_symbolic_dimensions():
 ])
 def test_promotion_follows_mlx(dtypes, expected):
     assert ir.typerules.promote(*dtypes) == expected
+
+
+def test_rms_norm_takes_the_scalar_weight_mlx_emits():
+    """mx.fast.rms_norm(x, None, eps), as mlx-lm's normalize_qk calls it, traces as RMSNorm(x, 1.0) with a scalar."""
+    assert ir.infer("mlx.RMSNorm", [S((1, 1, 2, 32)), S(())], {"eps": 1e-6}) == [((1, 1, 2, 32), "fp32")]
+
+
+def test_the_transpose_attrs_of_each_tier():
+    assert ir.infer("mlx.Transpose", [S((2, 3, 4))], {"axes": [2, 0, 1]}) == [((4, 2, 3), "fp32")]
+    with pytest.raises(KeyError, match="perm"):                # the verifier reports it as a missing attr
+        ir.infer("ne.transpose", [S((1, 8, 1, 4))], {"axes": [0, 3, 2, 1]})
+
+
+@pytest.mark.parametrize("n", [5, 6, 7])
+def test_slices_have_pythons_lengths(n):
+    """Every (start, stop, stride) MLX can record, negative ones included (x[::-1] is start n-1, stop -n-1)."""
+    x = np.arange(n)
+    for start in range(-n - 2, n + 2):
+        for stop in range(-n - 2, n + 2):
+            for stride in (-3, -2, -1, 1, 2, 3):
+                (shape, _), = ir.infer("mlx.Slice", [S((n,))], {"start": [start], "stop": [stop], "strides": [stride]})
+                assert shape == x[start:stop:stride].shape, (start, stop, stride)

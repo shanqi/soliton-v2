@@ -1,17 +1,23 @@
 """Invariants of a module (05-ir-and-passes.md, "Verifier invariants"): verify() returns the problems as messages,
 check() raises on any. Every op's results must agree with its type rule (typerules.py), and a composite's signature
 with its reference function's. The Neural Engine rules apply to ops in `ne` regions, once partitioning has assigned
-them."""
+them; the state rules of EXP-0012 apply to lowered functions. The limit on states per function and the last-axis
+warning need the device profile and run in P12."""
 import numpy as np
 
 from .module import DEVICES, DTYPES, ENTRIES, NAMESPACES, STAGES, STATE_KINDS
 from .typerules import TypeRuleError, infer, matches
 
-NE_DTYPES = frozenset({"fp16", "int8", "int16"})
+NE_VALUES = frozenset({"fp16"})
 NE_MAX_RANK = 5
+COMPRESSED = frozenset({"int4", "uint4", "int8", "uint8"})     # the storage dtypes of compressed constants
+CONSTANT_CONSUMERS = {"ne.conv1x1": (1,), "ne.grouped_conv1x1": (1,)}   # ops that read them, at these operands
+FLOATS = frozenset({"fp16", "bf16", "fp32"})
 RUNTIME_INDEXED_WRITES = frozenset({"mlx.DynamicSliceUpdate", "mlx.Scatter", "mlx.ScatterAxis"})
+STATE_RULES = {"kv": ("bucketed", "positional"), "conv": ("fixed", "overwrite"), "recurrent": ("fixed", "overwrite")}
 SMALL_CONSTANT = 64          # up to this many elements a constant acts like a folded scalar, such as a norm's eps
 FP16_MIN_NORMAL = 2.0 ** -14
+FP16_MAX = 65504.0
 
 
 class VerifyError(ValueError):
@@ -34,15 +40,49 @@ def _duplicates(names):
 
 
 def _unsafe_constant(v):
-    """Why an inline constant is unsafe on the Neural Engine, or None: non-finite values, or, in a small constant,
-    nonzero values below fp16's smallest normal, which the Neural Engine flushes to zero or computes wrongly."""
+    """Why an inline constant is unsafe on the Neural Engine, or None: non-finite values, values beyond fp16's range,
+    or, in a small constant, nonzero values below fp16's smallest normal, which the Neural Engine flushes to zero or
+    computes wrongly."""
     data = np.asarray(v.const["inline"], dtype=np.float64)
     if not np.isfinite(data).all():
         return "holds non-finite values"
     mag = np.abs(data)
+    if (mag > FP16_MAX).any():
+        return f"holds values beyond fp16's range ({FP16_MAX:g})"
     if data.size <= SMALL_CONSTANT and ((mag > 0) & (mag < FP16_MIN_NORMAL)).any():
         return "holds values below fp16's smallest normal (2^-14)"
     return None
+
+
+def _ne_op(op, values, where, problems):
+    """An op in an `ne` region: an `ne.*` op over fp16 values, whose integers are compressed-constant data read
+    directly by a conv (no run-time op between a compressed constant and its consumer)."""
+    what = f"{where}: op {op.id} ({op.kind})"
+    if op.kind in RUNTIME_INDEXED_WRITES:
+        problems.append(f"{where}: op {op.id} ({op.kind}) writes at a run-time index on the Neural Engine")
+    elif op.namespace != "ne":
+        problems.append(f"{what} is in an ne region, where only ne.* ops run")
+    for position, vid in [*enumerate(op.operands), *((None, r) for r in op.results)]:
+        v = values.get(vid)
+        if v is None:
+            continue
+        if v.const is not None:
+            if v.dtype in COMPRESSED:
+                if position not in CONSTANT_CONSUMERS.get(op.kind, ()):
+                    problems.append(f"{what} reads compressed constant {vid} ({v.dtype}): it must feed a conv's "
+                                    "weight directly, with no run-time op between it and its consumer")
+            elif v.dtype not in FLOATS:
+                problems.append(f"{what}: constant {vid} is {v.dtype} on the Neural Engine (float data or compressed "
+                                "weights only)")
+            elif "inline" in v.const and (why := _unsafe_constant(v)):
+                problems.append(f"{where}: constant {vid} read by op {op.id} on the Neural Engine {why}")
+            continue
+        if v.dtype not in NE_VALUES:
+            problems.append(f"{where}: value {vid} of op {op.id} is {v.dtype} on the Neural Engine (fp16 only; "
+                            "integers appear only as compressed-constant data)")
+        if len(v.shape) > NE_MAX_RANK:
+            problems.append(f"{where}: value {vid} of op {op.id} has rank {len(v.shape)} on the Neural Engine "
+                            f"(at most {NE_MAX_RANK})")
 
 
 def _regions(f, values, problems):
@@ -64,22 +104,7 @@ def _regions(f, values, problems):
         if op.id not in owner:
             problems.append(f"{where}: op {op.id} is in no region")
         elif owner[op.id] == "ne":
-            if op.kind in RUNTIME_INDEXED_WRITES:
-                problems.append(f"{where}: op {op.id} ({op.kind}) writes at a run-time index on the Neural Engine")
-            for vid in (*op.operands, *op.results):
-                v = values.get(vid)
-                if v is None:
-                    continue
-                if v.const is not None:
-                    if "inline" in v.const and v.dtype in ("fp16", "bf16", "fp32") and (why := _unsafe_constant(v)):
-                        problems.append(f"{where}: constant {vid} read by op {op.id} on the Neural Engine {why}")
-                    continue
-                if v.dtype not in NE_DTYPES:
-                    problems.append(f"{where}: value {vid} of op {op.id} is {v.dtype} on the Neural Engine "
-                                    f"(only {', '.join(sorted(NE_DTYPES))})")
-                if len(v.shape) > NE_MAX_RANK:
-                    problems.append(f"{where}: value {vid} of op {op.id} has rank {len(v.shape)} on the Neural Engine "
-                                    f"(at most {NE_MAX_RANK})")
+            _ne_op(op, values, where, problems)
 
 
 def _types(op, values, functions, where, problems):
@@ -95,6 +120,9 @@ def _types(op, values, functions, where, problems):
         return
     except KeyError as e:
         problems.append(f"{what} lacks attr {e}")
+        return
+    except Exception as e:          # operands a rule cannot even read are a problem of the op, never a crash
+        problems.append(f"{what}: its operands do not fit the op ({type(e).__name__}: {e})")
         return
     if len(inferred) != len(op.results):
         problems.append(f"{what} gives {len(inferred)} results, declares {len(op.results)}")
@@ -112,7 +140,31 @@ def _types(op, values, functions, where, problems):
                 problems.append(f"{what}: its {side} {mine} differ from reference function {ref.name}'s {refs}")
 
 
-def _function(f, module_weights, module_states, functions, problems):
+def _reaches(f, start, value):
+    """Whether `value` depends on the results of op number `start` of f (ops are in definition order)."""
+    live = set(f.ops[start].results)
+    for op in f.ops[start + 1:]:
+        if live.intersection(op.operands):
+            live.update(op.results)
+    return value in live
+
+
+def _state_flow(f, where, problems):
+    """EXP-0012's rules for a state a function reads and writes: its next value has a consumer besides the state
+    write, and every read of its current value is an ancestor of the next value."""
+    current = {p.state: p.value for p in f.args if p.state is not None}
+    following = {p.state: p.value for p in f.results if p.state is not None}
+    for state in sorted(current.keys() & following.keys()):
+        old, new = current[state], following[state]
+        if not any(new in op.operands for op in f.ops):
+            problems.append(f"{where}: the next value of state {state} ({new}) has no consumer besides the state "
+                            "write")
+        for i, op in enumerate(f.ops):
+            if old in op.operands and not _reaches(f, i, new):
+                problems.append(f"{where}: op {op.id} reads state {state} but the next value does not depend on it")
+
+
+def _function(f, module_weights, module_states, functions, stage, problems):
     where = f"function {f.name}"
     if f.entry not in ENTRIES:
         problems.append(f"{where}: unknown entry kind {f.entry!r}")
@@ -126,6 +178,11 @@ def _function(f, module_weights, module_states, functions, problems):
             problems.append(f"{where}: value {v.id} has a shape that is not static: {list(v.shape)}")
         if v.weight is not None and v.weight not in module_weights:
             problems.append(f"{where}: constant {v.id} is bound to unknown weight {v.weight}")
+        if (v.const or {}).get("inline") is not None and all(isinstance(d, int) for d in v.shape):
+            data_shape = np.shape(v.const["inline"])
+            if data_shape != tuple(v.shape):
+                problems.append(f"{where}: constant {v.id} holds data of shape {list(data_shape)}, declared "
+                                f"{list(v.shape)}")
     defined = {v.id for v in f.values if v.const is not None}
     for p in f.args:
         if p.value not in values:
@@ -165,8 +222,46 @@ def _function(f, module_weights, module_states, functions, problems):
         elif decl is not None and p.value in values and tuple(values[p.value].shape) != tuple(decl.shape):
             problems.append(f"{where}: port {p.value} has shape {list(values[p.value].shape)}, state {p.state} "
                             f"{list(decl.shape)}")
+    if stage == "lowered":
+        _state_flow(f, where, problems)
     if f.regions is not None:
         _regions(f, values, problems)
+
+
+def _templates(module, functions, weights, problems):
+    """A template function is written with its first instance's weights: each of its weight constants is a slot of
+    that instance, and every instance binds each slot to a weight of the same shape and source format."""
+    for t in module.templates:
+        where = f"template {t.name}"
+        slots = set(t.weight_slots)
+        for inst in t.instances:
+            if set(inst.bindings) != slots:
+                problems.append(f"{where}: instance {inst.name} binds {sorted(inst.bindings)} instead of the slots "
+                                f"{sorted(slots)}")
+            problems.extend(f"{where}: instance {inst.name} binds slot {slot} to unknown weight {w}"
+                            for slot, w in inst.bindings.items() if w not in weights)
+        f = functions.get(t.function)
+        if f is None:
+            problems.append(f"{where}: unknown function {t.function}")
+            continue
+        if not t.instances:
+            continue
+        first = t.instances[0]
+        slot_of = {w: slot for slot, w in first.bindings.items()}
+        constants = [v for v in f.values if v.weight is not None]
+        problems.extend(f"{where}: constant {v.id} of {f.name} is bound to weight {v.weight}, which no slot of the "
+                        f"first instance {first.name} binds" for v in constants if v.weight not in slot_of)
+        unused = slots - {slot_of[v.weight] for v in constants if v.weight in slot_of}
+        if unused:
+            problems.append(f"{where}: slots {sorted(unused)} stand for no weight constant of {f.name}")
+        for inst in t.instances[1:]:
+            for slot in sorted(slots & set(inst.bindings) & set(first.bindings)):
+                mine, ref = weights.get(inst.bindings[slot]), weights.get(first.bindings[slot])
+                if mine is not None and ref is not None and (tuple(mine.shape), mine.source_format) != (
+                        tuple(ref.shape), ref.source_format):
+                    problems.append(f"{where}: instance {inst.name} binds slot {slot} to {mine.id} "
+                                    f"{list(mine.shape)} {mine.source_format}; the slot holds {list(ref.shape)} "
+                                    f"{ref.source_format}")
 
 
 def verify(module):
@@ -181,21 +276,16 @@ def verify(module):
         if s.kind not in STATE_KINDS or s.dtype not in DTYPES or not _static(s.shape):
             problems.append(f"state {s.name}: kind {s.kind!r}, dtype {s.dtype!r} and shape {list(s.shape)} must be "
                             "a known kind and dtype and a static shape")
-    weights = {w.id for w in module.weights}
+        elif (s.capacity, s.update) != STATE_RULES[s.kind]:
+            capacity, update = STATE_RULES[s.kind]
+            problems.append(f"state {s.name}: a {s.kind} state is {capacity} with {update} updates, not {s.capacity} "
+                            f"with {s.update}")
+    weights = {w.id: w for w in module.weights}
     states = {s.name: s for s in module.states}
     functions = {f.name: f for f in module.functions}
     for f in module.functions:
-        _function(f, weights, states, functions, problems)
-    for t in module.templates:
-        if t.function not in functions:
-            problems.append(f"template {t.name}: unknown function {t.function}")
-        slots = set(t.weight_slots)
-        for inst in t.instances:
-            if set(inst.bindings) != slots:
-                problems.append(f"template {t.name}: instance {inst.name} binds {sorted(inst.bindings)} "
-                                f"instead of the slots {sorted(slots)}")
-            problems.extend(f"template {t.name}: instance {inst.name} binds slot {slot} to unknown weight {w}"
-                            for slot, w in inst.bindings.items() if w not in weights)
+        _function(f, weights, states, functions, module.stage, problems)
+    _templates(module, functions, weights, problems)
     return problems
 
 

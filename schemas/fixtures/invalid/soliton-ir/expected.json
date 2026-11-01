@@ -7,6 +7,10 @@
     "path": "/functions/0/ops/0/kind",
     "keyword": "pattern"
   },
+  "port-state-not-a-ref.json": {
+    "path": "/functions/0/args/1/state",
+    "keyword": "pattern"
+  },
   "unknown-dtype.json": {
     "path": "/functions/0/values/0/dtype",
     "keyword": "enum"

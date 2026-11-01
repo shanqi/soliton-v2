@@ -1,12 +1,32 @@
 """Reference implementations of IR ops in NumPy: the registry, the numerics the tiers share, and the traced tier
 (`mlx.*`, one per captured primitive). Each implementation takes the operand arrays and the op's attrs and returns the
 results as a list. Attribute names are the IR's (the importer maps MLX's arguments onto them); an MLX affine weight
-arrives as (codes, scales, biases). semantic.py holds `soliton.*` and lowered.py `ne.*` and `host.*`."""
+arrives as (codes, scales, biases). semantic.py holds `soliton.*` and lowered.py `ne.*` and `host.*`; casts follow the
+interpreter's dtype policy (cast(), and the package docstring)."""
 import numpy as np
 
 OPS = {}
 NUMPY_DTYPES = {"fp32": np.float32, "fp16": np.float16, "int8": np.int8, "int16": np.int16, "int32": np.int32,
                 "uint8": np.uint8, "uint32": np.uint32, "bool": np.bool_}
+
+
+def round_bf16(x):
+    """float32 to the nearest bfloat16 (ties to even), as float32."""
+    bits = np.asarray(x, np.float32).view(np.uint32)
+    return ((bits + np.uint32(0x7FFF) + ((bits >> 16) & np.uint32(1))) & np.uint32(0xFFFF0000)).view(np.float32)
+
+
+def cast(x, dtype):
+    """The interpreter's casts: to a float dtype, float32 rounded to that precision; to an integer or bool dtype,
+    that dtype. None keeps x as it is."""
+    x = np.asarray(x)
+    if dtype is None:
+        return x
+    if dtype == "fp16":
+        return x.astype(np.float16).astype(np.float32)
+    if dtype == "bf16":
+        return round_bf16(x.astype(np.float32))
+    return x.astype(NUMPY_DTYPES.get(dtype, np.float32))
 
 
 def reference(*kinds):
@@ -140,12 +160,12 @@ def broadcast(args, attrs):
 
 @reference("mlx.Full")
 def full(args, attrs):
-    return [np.broadcast_to(args[0], attrs["shape"]).astype(NUMPY_DTYPES.get(attrs.get("dtype"), np.float32))]
+    return [cast(np.broadcast_to(args[0], attrs["shape"]).copy(), attrs.get("dtype"))]
 
 
 @reference("mlx.Arange")
 def arange(args, attrs):
-    return [np.arange(attrs["start"], attrs["stop"], attrs.get("step", 1), NUMPY_DTYPES[attrs["dtype"]])]
+    return [cast(np.arange(attrs["start"], attrs["stop"], attrs.get("step", 1)), attrs["dtype"])]
 
 
 @reference("mlx.Flatten")
@@ -215,7 +235,7 @@ def gather_axis(args, attrs):
 
 @reference("mlx.AsType")
 def as_type(args, attrs):
-    return [args[0].astype(NUMPY_DTYPES.get(attrs["dtype"], np.float32))]
+    return [cast(args[0], attrs["dtype"])]
 
 
 @reference("mlx.Matmul")

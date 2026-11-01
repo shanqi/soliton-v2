@@ -154,3 +154,115 @@ def test_template_bindings_match_the_slots():
     assert any("instance layer1 binds ['v'] instead of the slots ['w']" in p for p in found)
     assert any("instance layer2 binds slot w to unknown weight w7" in p for p in found)
     assert not any("layer0" in p for p in found)
+
+
+def lowered(values, ops, args, results, weights=(), states=(), ports=None):
+    """A lowered function with every op on the Neural Engine."""
+    f = ir.Function("main", "decode", [ir.Port(a) for a in args], [ir.Port(r) for r in results], [], values, ops,
+                    regions=[ir.Region("ne", [op.id for op in ops])])
+    if ports:
+        f.args, f.results, f.states = ports(f)
+    return ir.Module("lowered", METADATA, [f], list(weights), list(states))
+
+
+V = ir.Value
+X = V("x", (1, 8, 1, 4), "fp16", "bc1s")
+Y = V("y", (1, 16, 1, 4), "fp16", "bc1s")
+W_INT4 = ir.WeightRef("w0", "lm_head.weight", (16, 1), {"kind": "affine", "bits": 4, "group_size": 32}, "int4-pc", HASH)
+
+
+def test_a_compressed_constant_feeds_its_conv_directly():
+    direct = lowered([X, V("wq", (16, 8, 1, 1), "uint4", const={"weight": "w0"}), Y],
+                     [ir.Op("op0", "ne.conv1x1", ["x", "wq"], ["y"])], ["x"], ["y"], [W_INT4])
+    assert ir.verify(direct) == []
+    dequantized = lowered([X, V("wq", (16, 8, 1, 1), "uint4", const={"weight": "w0"}),
+                           V("s", (16, 1, 1, 1), "fp16", const={"inline": [[[[0.5]]]] * 16}),
+                           V("wd", (16, 8, 1, 1), "fp16"), Y],
+                          [ir.Op("op0", "ne.mul", ["wq", "s"], ["wd"]), ir.Op("op1", "ne.conv1x1", ["x", "wd"], ["y"])],
+                          ["x"], ["y"], [W_INT4])
+    assert any("reads compressed constant wq (uint4): it must feed a conv's weight directly" in p
+               for p in ir.verify(dequantized))
+
+
+@pytest.mark.parametrize("values, op, expected", [
+    ([V("a", (1, 8, 1, 4), "int16"), V("b", (1, 8, 1, 4), "int16"), V("c", (1, 8, 1, 4), "int16")],
+     ir.Op("op0", "ne.add", ["a", "b"], ["c"]), "value a of op op0 is int16 on the Neural Engine"),
+    ([V("a", (1, 2, 3, 4, 8), "fp16"), V("b", (1, 2, 1, 8, 5), "fp16"), V("c", (1, 2, 3, 4, 5), "fp16")],
+     ir.Op("op0", "ne.einsum", ["a", "b"], ["c"], {"equation": "abcde,abxef->abcdf"}), "matmuls are rank 4"),
+    ([V("a", (1, 2, 3, 4, 8), "fp16"), V("b", (1, 2, 1, 8, 5), "fp16"), V("c", (1, 2, 3, 4, 5), "fp16")],
+     ir.Op("op0", "mlx.Matmul", ["a", "b"], ["c"]), "is in an ne region, where only ne.* ops run"),
+    ([X, V("k", (1,), "fp16", const={"inline": [1e5]}), V("c", (1, 8, 1, 4), "fp16")],
+     ir.Op("op0", "ne.add", ["x", "k"], ["c"]), "beyond fp16's range"),
+    ([X, V("k", (1,), "fp32", const={"inline": [-1e9]}), V("c", (1, 8, 1, 4), "fp16")],
+     ir.Op("op0", "ne.add", ["x", "k"], ["c"]), "beyond fp16's range"),
+    ([X, V("k", (1,), "bool", const={"inline": [True]}), V("c", (1, 8, 1, 4), "fp16")],
+     ir.Op("op0", "ne.mul", ["x", "k"], ["c"]), "constant k is bool on the Neural Engine"),
+])
+def test_neural_engine_values_and_constants(values, op, expected):
+    module = lowered(values, [op], [v.id for v in values if v.const is None and v.id not in op.results], op.results)
+    assert any(expected in p for p in ir.verify(module)), ir.verify(module)
+
+
+def test_states_follow_the_rules_of_their_kind():
+    module = ir.Module("traced", METADATA, [], [], [ir.StateDecl("kv_k[0]", "kv", (1, 2, "T", 4), "fp16", "fixed",
+                                                                 "overwrite"),
+                                               ir.StateDecl("conv[0]", "conv", (1, 3, 8), "fp16", "bucketed",
+                                                            "positional")])
+    found = ir.verify(module)
+    assert any("state kv_k[0]: a kv state is bucketed with positional updates" in p for p in found)
+    assert any("state conv[0]: a conv state is fixed with overwrite updates" in p for p in found)
+
+
+def stateful(read_by_output=True, new_consumed=True):
+    """A lowered recurrent step: s' = s * a + x, y = s' * b (or y = s * b when s' only leaves through the state)."""
+    s, s2 = V("s", (1, 8, 1, 4), "fp16", "bc1s"), V("s2", (1, 8, 1, 4), "fp16", "bc1s")
+    t = V("t", (1, 8, 1, 4), "fp16", "bc1s")
+    k = V("k", (1,), "fp16", const={"inline": [0.5]})
+    ops = [ir.Op("op0", "ne.mul", ["s", "k"], ["t"]), ir.Op("op1", "ne.add", ["t", "x"], ["s2"])]
+    if not read_by_output:      # a second read of the old state that the next value does not depend on
+        ops.append(ir.Op("op2", "ne.mul", ["s", "k"], ["y"]))
+    elif new_consumed:
+        ops.append(ir.Op("op2", "ne.mul", ["s2", "k"], ["y"]))
+    else:
+        ops.append(ir.Op("op2", "ne.mul", ["t", "k"], ["y"]))
+    values = [X, s, s2, t, k, V("y", (1, 8, 1, 4), "fp16", "bc1s")]
+
+    def ports(f):
+        return ([ir.Port("x"), ir.Port("s", "recurrent", "recurrent[0]")],
+                [ir.Port("y"), ir.Port("s2", "recurrent_out", "recurrent[0]")], ["recurrent[0]"])
+    state = ir.StateDecl("recurrent[0]", "recurrent", (1, 8, 1, 4), "fp16", "fixed", "overwrite")
+    return lowered(values, ops, ["x", "s"], ["y", "s2"], states=[state], ports=ports)
+
+
+def test_a_state_s_next_value_is_consumed_and_depends_on_every_read():
+    assert ir.verify(stateful()) == []
+    assert any("next value of state recurrent[0] (s2) has no consumer besides the state write" in p
+               for p in ir.verify(stateful(new_consumed=False)))
+    assert any("op op2 reads state recurrent[0] but the next value does not depend on it" in p
+               for p in ir.verify(stateful(read_by_output=False)))
+
+
+def test_template_slots_stand_for_the_constants_of_their_function():
+    module = blocks.linear_block()
+    t = module.templates[0]
+    t.weight_slots = ["norm"]
+    t.instances = [ir.Instance("layer0", {"norm": "w0"}), ir.Instance("layer1", {"norm": "w3"})]
+    found = ir.verify(module)
+    assert any("constant v4 of block_linear is bound to weight w1, which no slot of the first instance layer0 binds"
+               in p for p in found)
+    assert any("instance layer1 binds slot norm to w3 [4]" in p and "the slot holds [64]" in p for p in found)
+    module.weights.append(ir.WeightRef("w9", "model.layers.0.extra", (4,), {"kind": "bf16"}, None, HASH))
+    t.weight_slots, t.instances = ["norm", "spare"], [ir.Instance("layer0", {"norm": "w0", "spare": "w9"})]
+    assert any("slots ['spare'] stand for no weight constant" in p for p in ir.verify(module))
+
+
+def test_a_rule_that_cannot_read_an_op_is_a_problem_not_a_crash():
+    module = sound()
+    module.functions[0].ops[0] = ir.Op("op0", "ne.transpose", ["x"], ["y"], {"perm": ["a", "b"]})
+    assert any("op op0 (ne.transpose): its operands do not fit the op (TypeError" in p for p in ir.verify(module))
+
+
+def test_inline_data_matches_its_declared_shape():
+    module = sound()
+    module.functions[0].values[2].const = {"inline": [0.5, 0.25]}
+    assert any("constant c holds data of shape [2], declared [1]" in p for p in ir.verify(module))

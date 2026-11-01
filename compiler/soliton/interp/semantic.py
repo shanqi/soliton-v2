@@ -7,6 +7,7 @@ import numpy as np
 from .reference import (
     as_type,
     attend,
+    cast,
     dequantize_affine,
     reference,
     rms_norm,
@@ -46,8 +47,9 @@ def embedding(args, attrs):
     table, ids = args
     ids = np.asarray(ids, np.intp)
     if isinstance(table, tuple):
-        return [dequantize_affine(*(t[ids] for t in table), attrs["bits"], attrs["group_size"])]
-    return [np.asarray(table, np.float32)[ids]]
+        rows = dequantize_affine(*(t[ids] for t in table), attrs["bits"], attrs["group_size"])
+        return [cast(rows, attrs.get("dtype"))]
+    return [cast(np.asarray(table, np.float32)[ids], attrs.get("dtype"))]
 
 
 @reference("soliton.l2_norm")

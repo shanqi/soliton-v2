@@ -6,12 +6,13 @@ import numpy as np
 
 from soliton.ir.typerules import MASKED
 
-from .reference import NUMPY_DTYPES, reference, rope_angles, sigmoid, silu, softmax
+from .reference import cast, reference, rope_angles, sigmoid, silu, softmax
 from .semantic import embedding
 
 
-def _dtype(attrs, default="fp16"):
-    return NUMPY_DTYPES[attrs.get("dtype", default)]
+def _out(x, attrs, default="fp16"):
+    """A host op's output in its dtype attr (fp16 by default), under the interpreter's dtype policy."""
+    return cast(x, attrs.get("dtype", default))
 
 
 def _int(x):
@@ -97,8 +98,8 @@ def blend_state(args, attrs):
 @reference("host.embedding_lookup")
 def embedding_lookup(args, attrs):
     """The rows of ids (S,) as a BC1S input (1, D, 1, S)."""
-    rows = embedding(args, attrs)[0]
-    return [rows.T[None, :, None, :].astype(_dtype(attrs))]
+    rows = embedding(args, {**attrs, "dtype": None})[0]
+    return [_out(rows.T[None, :, None, :], attrs)]
 
 
 @reference("host.rope_tables")
@@ -106,7 +107,7 @@ def rope_tables(args, attrs):
     """cos and sin (1, 1, dims, S) at positions (S,), each half repeated for the rotate-half form, from float64."""
     theta = rope_angles(np.asarray(args[0]), attrs["dims"], attrs["base"], attrs.get("scale", 1.0))
     theta = np.concatenate([theta, theta], axis=-1).T[None, None]
-    return [np.cos(theta).astype(_dtype(attrs)), np.sin(theta).astype(_dtype(attrs))]
+    return [_out(np.cos(theta), attrs), _out(np.sin(theta), attrs)]
 
 
 @reference("host.make_mask")
@@ -123,7 +124,7 @@ def make_mask(args, attrs):
     else:
         j = np.arange(t)[:, None]
         keep = (j < offset + i + 1) & (j < offset + length)
-    return [np.where(keep, 0.0, MASKED)[None, :, None, :].astype(_dtype(attrs))]
+    return [_out(np.where(keep, 0.0, MASKED)[None, :, None, :], attrs)]
 
 
 @reference("host.kv_onehot")
@@ -131,16 +132,16 @@ def kv_onehot(args, attrs):
     """Row s of the chunk writes cache column offset + s; padded rows (from the length on) write nothing."""
     offset, t, s = _int(args[0]), attrs["capacity"], attrs["chunk"]
     n = _int(args[1]) if len(args) > 1 else s
-    out = np.zeros((s, t), _dtype(attrs))
+    out = np.zeros((s, t), np.float32)
     out[np.arange(n), offset + np.arange(n)] = 1
-    return [out[None, None]]
+    return [_out(out[None, None], attrs)]
 
 
 @reference("host.row_mask")
 def row_mask(args, attrs):
     """1 for the real rows of a chunk (below the length), 0 for its right padding: (1, 1, 1, S)."""
     keep = np.arange(attrs["chunk"]) < _int(args[0])
-    return [keep.astype(_dtype(attrs)).reshape(1, 1, 1, -1)]
+    return [_out(keep.reshape(1, 1, 1, -1), attrs)]
 
 
 @reference("host.conv_select")
@@ -149,9 +150,9 @@ def conv_select(args, attrs):
     K - 1 rows ending at the real length, as mlx-lm's lengths-based conv-state write."""
     w, s = attrs["window"], attrs["chunk"]
     end = min(max(_int(args[0]), 0), s)
-    out = np.zeros((w + s, w), _dtype(attrs))
+    out = np.zeros((w + s, w), np.float32)
     out[end + np.arange(w), np.arange(w)] = 1
-    return [out[None, None]]
+    return [_out(out[None, None], attrs)]
 
 
 @reference("host.kv_store")
@@ -168,7 +169,7 @@ def kv_store(args, attrs):
 @reference("host.logits_merge")
 def logits_merge(args, attrs):
     """Shards' logits (1, V_j, 1, S) to (S, V)."""
-    return [np.concatenate([np.asarray(a)[0, :, 0, :].T for a in args], axis=-1).astype(_dtype(attrs, "fp32"))]
+    return [_out(np.concatenate([np.asarray(a)[0, :, 0, :].T for a in args], axis=-1), attrs, "fp32")]
 
 
 @reference("host.sample")
