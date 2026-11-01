@@ -1,4 +1,4 @@
-"""The machine fingerprint carried by hello records and device profiles.
+"""The machine fingerprint carried by hello records and device profiles, and processes' peak memory.
 
 Most fields come from standard macOS commands. Thermal state, Low Power Mode and the Neural Engine core
 count come from the bench driver (`soliton-bench-driver env`), which reads them from Foundation and Core ML.
@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import subprocess
+import tempfile
 
 
 class HardwareError(RuntimeError):
@@ -34,6 +35,17 @@ def driver_path():
         if (builds / config / "soliton-bench-driver").exists():
             return builds / config / "soliton-bench-driver"
     raise HardwareError("the bench driver is not built; run `make build`")
+
+
+def peak_footprint(pid):
+    """The peak `phys_footprint` of a process in bytes, from `footprint`; it counts the GPU buffers it owns."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "footprint.json"
+        command("footprint", "-p", str(pid), "-f", "bytes", "-j", str(path))
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))["processes"][0]["auxiliary"]["phys_footprint_peak"]
+        except (OSError, ValueError, KeyError, IndexError) as exc:
+            raise HardwareError(f"`footprint` gave no peak footprint for process {pid}: {exc}") from None
 
 
 def driver_environment():

@@ -7,12 +7,13 @@ on the harness's clock, and prints its measurements as one JSON line after RESUL
 """
 import argparse
 import json
+import os
 import pathlib
 import resource
 import sys
 import time
 
-from .. import checkpoints
+from .. import checkpoints, hardware
 
 ENGINE = "mlx/gpu"
 RESULT_PREFIX = "soliton-engine-result "
@@ -39,7 +40,12 @@ def run(path, prompt_tokens, generate, trials, warmup, seed):
                 times.append(time.perf_counter_ns() - begin)
             results.append({"warmup": trial < warmup, "token_times_ns": times})
             mx.clear_cache()
+    try:
+        footprint = hardware.peak_footprint(os.getpid())
+    except hardware.HardwareError:
+        footprint = None  # the samples are kept without it
     return {"engine": ENGINE, "load_ns": load_ns, "trials": results, "seed": seed,
+            "phys_footprint_peak_bytes": footprint,
             "mlx_peak_bytes": int(mx.get_peak_memory()),
             "max_rss_bytes": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss),
             "versions": {"mlx": mx.__version__}}

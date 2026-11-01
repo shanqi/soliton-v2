@@ -3,8 +3,8 @@
 The run plan is written before anything is measured. Every trial, warm-ups included, becomes a `sample`
 record; each operating point gets one `result` record per metric, aggregating the runs' statistics (a run's
 statistic is the mean over its measured trials). The raw output of each engine process is kept in the run's
-engine/ folder. For `mlx/gpu` the peak footprint is MLX's peak allocation: the process's resident set does not
-include the GPU buffers that hold the weights. Soliton bundles and matrices join with the native driver (M1).
+engine/ folder. The peak footprint is the engine process's peak phys_footprint, which counts the GPU buffers
+that hold the weights (its resident set does not). Soliton bundles and matrices join with the native driver (M1).
 """
 import hashlib
 import importlib.metadata
@@ -93,8 +93,9 @@ def benchmark(engine, checkpoint, workload_name, *, runs=None, revision=None, se
             for trial, measured in enumerate(result["trials"]):
                 sample = {"kind": "sample", "plan_index": entry["index"], "engine": engine, "workload": workload.name,
                           "operating_point": op, "trial": trial, "warmup": measured["warmup"], "run_kind": "scored",
-                          "token_times_ns": measured["token_times_ns"], "function_timings": [], "thermal": thermal,
-                          "peak_footprint_bytes": result["mlx_peak_bytes"]}
+                          "token_times_ns": measured["token_times_ns"], "function_timings": [], "thermal": thermal}
+                if result.get("phys_footprint_peak_bytes") is not None:
+                    sample["peak_footprint_bytes"] = result["phys_footprint_peak_bytes"]
                 run.write({**sample, "load_ns": result["load_ns"]} if trial == 0 else sample)
             trials = [workloads.trial_metrics(t["token_times_ns"], point[0])
                       for t in result["trials"] if not t["warmup"]]
@@ -132,7 +133,7 @@ def run_command(args):
     try:
         run, per_run = benchmark(args.engine, args.checkpoint, args.workload, runs=args.runs, revision=args.revision,
                                  seed=args.seed, root=args.store)
-    except (hardware.HardwareError, store.StoreError) as exc:
+    except (hardware.HardwareError, store.StoreError, OSError) as exc:  # OSError: checkpoint downloads
         print(f"error: {exc}")
         return 1
     for point, run_statistics in per_run.items():

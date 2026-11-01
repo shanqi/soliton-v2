@@ -1,10 +1,11 @@
 """soliton_harness.bench: the plan, records and statistics of `soliton bench`, with a fake engine."""
 import json
+import os
 import sys
 
 import pytest
 
-from soliton_harness import bench, store, workloads
+from soliton_harness import bench, hardware, store, workloads
 
 FINGERPRINT = {"chip": "Apple M5", "machine_model": "Mac17,4", "cpu_cores": {"performance": 4, "efficiency": 6},
                "memory_bytes": 25769803776, "ne_cores": 16, "gpu_cores": 10, "os_version": "27.0.1",
@@ -27,7 +28,8 @@ def fake_engine(argv):
     trials = [{"warmup": i < int(arg["--warmup"]), "token_times_ns": [100 * MS + t * gap * MS for t in range(count)]}
               for i in range(int(arg["--warmup"]) + int(arg["--trials"]))]
     return {"engine": "mlx/gpu", "load_ns": 5 * MS, "trials": trials, "seed": int(arg["--seed"]),
-            "mlx_peak_bytes": 1 << 30, "max_rss_bytes": 1 << 28, "versions": {"mlx": "0.32.4"}}
+            "phys_footprint_peak_bytes": 3 << 30, "mlx_peak_bytes": 1 << 30, "max_rss_bytes": 1 << 28,
+            "versions": {"mlx": "0.32.4"}}
 
 
 def run_bench(tmp_path, runner=fake_engine, runs=None):
@@ -44,7 +46,7 @@ def test_every_trial_is_a_sample_and_each_metric_a_result(tmp_path):
     assert len(samples) == workload.runs * (workload.warmup + workload.trials)
     assert sum(r["warmup"] for r in samples) == workload.runs * workload.warmup
     assert all(("load_ns" in r) == (r["trial"] == 0) for r in samples)
-    assert {r["peak_footprint_bytes"] for r in samples} == {1 << 30}
+    assert {r["peak_footprint_bytes"] for r in samples} == {3 << 30}
     results = {r["metric"]: r for r in recs if r["kind"] == "result"}
     assert set(results) == {m for m, _, _ in workloads.METRICS}
     assert results["decode_tok_s"]["n_runs"] == workload.runs
@@ -76,3 +78,13 @@ def test_run_engine_reads_the_result_line():
     assert bench.run_engine([sys.executable, "-c", code]) == {"trials": []}
     with pytest.raises(bench.EngineError, match="status 3"):
         bench.run_engine([sys.executable, "-c", "import sys; print('boom', file=sys.stderr); sys.exit(3)"])
+
+
+def test_samples_are_kept_without_a_footprint(tmp_path):
+    run, _ = run_bench(tmp_path, lambda argv: {**fake_engine(argv), "phys_footprint_peak_bytes": None}, runs=1)
+    samples = [r for r in store.Store(tmp_path / "results").read_run(run.run_id) if r["kind"] == "sample"]
+    assert len(samples) == 4 and not any("peak_footprint_bytes" in r for r in samples)
+
+
+def test_peak_footprint_counts_this_process():
+    assert hardware.peak_footprint(os.getpid()) > 1 << 20
