@@ -1,0 +1,116 @@
+"""The weight store (04-tracing.md, 08-weights.md): a checkpoint's tensors by parameter path, memory-mapped from its
+safetensors files, with the quantization settings of its `config.json` (mlx-lm's "quantization": defaults plus
+per-module overrides). An MLX affine weight is one entry, its packed codes `<module>.weight` with `<module>.scales`
+and `<module>.biases`; a WeightRef names the entry with its source format and a content hash of its bytes."""
+import hashlib
+import json
+import pathlib
+import struct
+
+import numpy as np
+
+from .module import WeightRef
+
+DTYPES = {"F64": np.float64, "F32": np.float32, "F16": np.float16, "BF16": np.uint16, "I64": np.int64,
+          "I32": np.int32, "I16": np.int16, "I8": np.int8, "U32": np.uint32, "U16": np.uint16, "U8": np.uint8,
+          "BOOL": np.bool_}
+FORMATS = {"F32": "fp32", "F16": "fp16", "BF16": "bf16"}
+AFFINE = (".scales", ".biases")
+CHUNK = 1 << 24
+
+
+class WeightError(KeyError):
+    """A parameter the checkpoint does not hold, or holds in a form the store does not read."""
+
+
+def _tensors(path):
+    """The safetensors header of one file: {name: (dtype, shape, start, end)} with absolute byte offsets."""
+    with open(path, "rb") as f:
+        (n,) = struct.unpack("<Q", f.read(8))
+        header = json.loads(f.read(n))
+    return {name: (t["dtype"], tuple(t["shape"]), 8 + n + t["data_offsets"][0], 8 + n + t["data_offsets"][1])
+            for name, t in header.items() if name != "__metadata__"}
+
+
+def bf16_to_fp32(raw):
+    """bfloat16 bit patterns (uint16) as float32: the high half of each float32."""
+    return (np.asarray(raw, np.uint32) << 16).view(np.float32)
+
+
+class WeightStore:
+    def __init__(self, directory):
+        self.directory = pathlib.Path(directory)
+        config = json.loads((self.directory / "config.json").read_text())
+        self.quantization = config.get("quantization") or config.get("quantization_config") or {}
+        self.tensors = {}
+        for path in sorted(self.directory.glob("*.safetensors")):
+            self.tensors.update({name: (path, *t) for name, t in _tensors(path).items()})
+
+    def paths(self):
+        """Every parameter path: tensor names, with an affine weight's scales and biases folded into its entry."""
+        return sorted(n for n in self.tensors if not (n.endswith(AFFINE) and self._affine_base(n) in self.tensors))
+
+    @staticmethod
+    def _affine_base(name):
+        return name.rsplit(".", 1)[0] + ".weight"
+
+    def _parts(self, path):
+        if path not in self.tensors:
+            raise WeightError(f"the checkpoint has no parameter {path}")
+        module = path.removesuffix(".weight")
+        if path.endswith(".weight") and f"{module}.scales" in self.tensors:
+            return [path, f"{module}.scales"] + ([f"{module}.biases"] if f"{module}.biases" in self.tensors else [])
+        return [path]
+
+    def source_format(self, path):
+        """{"kind": "fp32" | "fp16" | "bf16"}, or {"kind": "affine", "bits", "group_size"} from config.json (a
+        module's own entry overrides the defaults)."""
+        parts = self._parts(path)
+        if len(parts) > 1:
+            q = self.quantization.get(path.removesuffix(".weight"))
+            q = q if isinstance(q, dict) else self.quantization
+            if q.get("mode", "affine") != "affine" or len(parts) != 3:
+                raise WeightError(f"{path}: quantization mode {q.get('mode')!r} is not MLX affine")
+            return {"kind": "affine", "bits": q["bits"], "group_size": q["group_size"]}
+        dtype = self.tensors[path][1]
+        if dtype not in FORMATS:
+            raise WeightError(f"{path}: dtype {dtype} is not a weight format")
+        return {"kind": FORMATS[dtype]}
+
+    def raw(self, name):
+        """A tensor as stored, memory-mapped (bfloat16 as its uint16 bit patterns)."""
+        file, dtype, shape, start, end = self.tensors[name]
+        if start == end:
+            return np.zeros(shape, DTYPES[dtype])
+        return np.memmap(file, DTYPES[dtype], "r", offset=start, shape=shape)
+
+    def content_hash(self, path):
+        """sha256 over the entry's stored bytes: the tensor, or the codes, scales and biases in that order."""
+        h = hashlib.sha256()
+        for name in self._parts(path):
+            file, _, _, start, end = self.tensors[name]
+            with open(file, "rb") as f:
+                f.seek(start)
+                for at in range(start, end, CHUNK):
+                    h.update(f.read(min(CHUNK, end - at)))
+        return "sha256:" + h.hexdigest()
+
+    def ref(self, path, id):
+        """The WeightRef of a parameter; its shape is the stored one (packed codes for an affine weight)."""
+        return WeightRef(id, path, self.tensors[self._parts(path)[0]][2], self.source_format(path), None,
+                         self.content_hash(path))
+
+    def _float(self, name):
+        raw = self.raw(name)
+        return bf16_to_fp32(raw) if self.tensors[name][1] == "BF16" else np.asarray(raw, np.float32)
+
+    def load(self, path):
+        """A parameter as the interpreter takes it: float32, or (codes, scales, biases) for an affine weight."""
+        parts = self._parts(path)
+        if len(parts) > 1:
+            return (np.asarray(self.raw(parts[0])), *(self._float(name) for name in parts[1:]))
+        return self._float(path)
+
+    def bind(self, module):
+        """The data of every weight a module references, keyed by weight id, for the interpreter."""
+        return {w.id: self.load(w.path) for w in module.weights}

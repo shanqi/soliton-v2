@@ -1,5 +1,7 @@
-"""Reference implementations of IR ops in NumPy. Each takes the operand arrays and the op's attrs and returns the
-results as a list. Attribute names are the IR's (the importer maps MLX's arguments onto them)."""
+"""Reference implementations of IR ops in NumPy: the registry, the numerics the tiers share, and the traced tier
+(`mlx.*`, one per captured primitive). Each implementation takes the operand arrays and the op's attrs and returns the
+results as a list. Attribute names are the IR's (the importer maps MLX's arguments onto them); an MLX affine weight
+arrives as (codes, scales, biases). semantic.py holds `soliton.*` and lowered.py `ne.*` and `host.*`."""
 import numpy as np
 
 OPS = {}
@@ -15,6 +17,7 @@ def reference(*kinds):
     return register
 
 
+# ---------------------------------------------------------------------------------------------- shared numerics
 def dequantize_affine(wq, scales, biases, bits, group_size):
     """MLX's affine format to float32 (O, I): codes packed LSB-first in uint32 words, w = code * scale + bias per
     group of `group_size` inputs."""
@@ -26,6 +29,66 @@ def dequantize_affine(wq, scales, biases, bits, group_size):
             + np.repeat(np.asarray(biases, np.float32), group_size, -1))
 
 
+def weight_matrix(w, attrs):
+    """A projection's weight as float32 (O, I): dense, or MLX affine as (codes, scales, biases)."""
+    if isinstance(w, tuple):
+        return dequantize_affine(*w, attrs["bits"], attrs["group_size"])
+    return np.asarray(w, np.float32)
+
+
+def sigmoid(x):
+    return 1 / (1 + np.exp(-x))
+
+
+def silu(x):
+    return x * sigmoid(x)
+
+
+def softplus(x):
+    return np.logaddexp(x, 0)
+
+
+def softmax(x, axis):
+    e = np.exp(x - x.max(axis=axis, keepdims=True))
+    return e / e.sum(axis=axis, keepdims=True)
+
+
+def rope_angles(positions, dims, base, scale=1.0):
+    """position · scale · base^(-2i / dims) for i < dims / 2, in float64: (len(positions), dims / 2)."""
+    return (np.asarray(positions, np.float64)[:, None] * scale) * base ** (-np.arange(0, dims, 2) / dims)
+
+
+def rotate(x, positions, dims, base, scale=1.0, traditional=False, forward=True):
+    """MLX's RoPE: the first `dims` features of x's last axis rotate by their position's angles; x's second-to-last
+    axis runs over `positions`. Rotate-half pairs (i, i + dims / 2), or adjacent pairs if `traditional`."""
+    theta = rope_angles(positions, dims, base, scale)
+    cos, sin = np.cos(theta).astype(np.float32), np.sin(theta).astype(np.float32) * (1 if forward else -1)
+    rot, rest = x[..., :dims], x[..., dims:]
+    if traditional:
+        x1, x2 = rot[..., 0::2], rot[..., 1::2]
+        out = np.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).reshape(rot.shape)
+    else:
+        x1, x2 = rot[..., :dims // 2], rot[..., dims // 2:]
+        out = np.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1)
+    return np.concatenate([out, rest], -1)
+
+
+def attend(q, k, v, scale, mask=None, causal=False):
+    """softmax(q kᵀ · scale + mask) v for q (B, H, L, D) and k, v (B, Hk, S, ·); query head h reads KV head
+    h // (H / Hk). A boolean mask keeps True; a float mask is added; `causal` aligns the queries with the last keys."""
+    rep = q.shape[1] // k.shape[1]
+    k, v = np.repeat(k, rep, axis=1), np.repeat(v, rep, axis=1)
+    scores = np.matmul(q, np.swapaxes(k, -1, -2)) * scale
+    length, keys = q.shape[-2], k.shape[-2]
+    if causal:
+        mask = np.arange(keys - length, keys)[:, None] >= np.arange(keys)[None]
+    if mask is not None:
+        mask = np.asarray(mask)
+        scores = np.where(mask, scores, np.finfo(np.float32).min) if mask.dtype == np.bool_ else scores + mask
+    return np.matmul(softmax(scores, -1), v)
+
+
+# ---------------------------------------------------------------------------------------------- mlx.* (traced)
 def _unary(fn):
     return lambda args, attrs: [fn(args[0])]
 
@@ -35,12 +98,19 @@ def _binary(fn):
 
 
 for kind, fn in {"Add": np.add, "Subtract": np.subtract, "Multiply": np.multiply, "Divide": np.divide,
-                 "Maximum": np.maximum, "Minimum": np.minimum, "LogAddExp": np.logaddexp}.items():
+                 "Maximum": np.maximum, "Minimum": np.minimum, "LogAddExp": np.logaddexp, "Power": np.power,
+                 "Equal": np.equal, "NotEqual": np.not_equal, "Greater": np.greater, "GreaterEqual": np.greater_equal,
+                 "Less": np.less, "LessEqual": np.less_equal}.items():
     reference(f"mlx.{kind}")(_binary(fn))
-reference("soliton.residual_add")(_binary(np.add))
-for kind, fn in {"Negative": np.negative, "Exp": np.exp, "Abs": np.abs, "Square": np.square, "Sqrt": np.sqrt,
-                 "Rsqrt": lambda x: 1 / np.sqrt(x), "Sigmoid": lambda x: 1 / (1 + np.exp(-x))}.items():
+for kind, fn in {"Negative": np.negative, "Abs": np.abs, "Square": np.square, "Exp": np.exp, "Log": np.log,
+                 "Sqrt": np.sqrt, "Rsqrt": lambda x: 1 / np.sqrt(x), "Sigmoid": sigmoid, "Sin": np.sin, "Cos": np.cos,
+                 "Tanh": np.tanh}.items():
     reference(f"mlx.{kind}")(_unary(fn))
+
+
+@reference("mlx.Select")
+def select(args, attrs):
+    return [np.where(np.asarray(args[0], bool), args[1], args[2])]
 
 
 @reference("mlx.Reshape")
@@ -68,15 +138,42 @@ def broadcast(args, attrs):
     return [np.broadcast_to(args[0], attrs["shape"])]
 
 
+@reference("mlx.Full")
+def full(args, attrs):
+    return [np.broadcast_to(args[0], attrs["shape"]).astype(NUMPY_DTYPES.get(attrs.get("dtype"), np.float32))]
+
+
+@reference("mlx.Arange")
+def arange(args, attrs):
+    return [np.arange(attrs["start"], attrs["stop"], attrs.get("step", 1), NUMPY_DTYPES[attrs["dtype"]])]
+
+
+@reference("mlx.Flatten")
+def flatten(args, attrs):
+    x = args[0]
+    a, b = attrs["start_axis"] % x.ndim, attrs["end_axis"] % x.ndim
+    return [x.reshape(*x.shape[:a], -1, *x.shape[b + 1:])]
+
+
+@reference("mlx.Unflatten")
+def unflatten(args, attrs):
+    x = args[0]
+    a = attrs["axis"] % x.ndim
+    return [x.reshape(*x.shape[:a], *attrs["shape"], *x.shape[a + 1:])]
+
+
 @reference("mlx.Concatenate")
 def concatenate(args, attrs):
     return [np.concatenate(args, axis=attrs["axis"])]
 
 
+def _slices(start, stop, strides):
+    return tuple(slice(a, b, s) for a, b, s in zip(start, stop, strides, strict=True))
+
+
 @reference("mlx.Slice")
 def slice_(args, attrs):
-    return [args[0][tuple(slice(a, b, s) for a, b, s in zip(attrs["start"], attrs["stop"], attrs["strides"],
-                                                             strict=True))]]
+    return [args[0][_slices(attrs["start"], attrs["stop"], attrs["strides"])]]
 
 
 @reference("mlx.Split")
@@ -84,7 +181,39 @@ def split(args, attrs):
     return list(np.split(args[0], attrs["indices"], axis=attrs["axis"]))
 
 
-@reference("mlx.AsType", "soliton.cast")
+@reference("mlx.SliceUpdate")
+def slice_update(args, attrs):
+    out = np.array(args[0])
+    out[_slices(attrs["start"], attrs["stop"], attrs["strides"])] = args[1]
+    return [out]
+
+
+def _starts(start, axes):
+    return dict(zip(axes, np.asarray(start).reshape(-1).tolist(), strict=True))
+
+
+@reference("mlx.DynamicSlice")
+def dynamic_slice(args, attrs):
+    src = args[0]
+    starts = _starts(args[1], [a % src.ndim for a in attrs["axes"]])
+    return [src[tuple(slice(starts.get(i, 0), starts.get(i, 0) + n) for i, n in enumerate(attrs["slice_size"]))]]
+
+
+@reference("mlx.DynamicSliceUpdate")
+def dynamic_slice_update(args, attrs):
+    src, upd = args[0], args[1]
+    starts = _starts(args[2], [a % src.ndim for a in attrs["axes"]])
+    out = np.array(src)
+    out[tuple(slice(starts.get(i, 0), starts.get(i, 0) + n) for i, n in enumerate(upd.shape))] = upd
+    return [out]
+
+
+@reference("mlx.GatherAxis")
+def gather_axis(args, attrs):
+    return [np.take_along_axis(args[0], np.asarray(args[1], np.intp), attrs["axis"])]
+
+
+@reference("mlx.AsType")
 def as_type(args, attrs):
     return [args[0].astype(NUMPY_DTYPES.get(attrs["dtype"], np.float32))]
 
@@ -94,12 +223,15 @@ def matmul(args, attrs):
     return [np.matmul(args[0], args[1])]
 
 
+@reference("mlx.QuantizedMatmul")
+def quantized_matmul(args, attrs):
+    w = weight_matrix(args[1], attrs)
+    return [np.matmul(args[0], w.T if attrs.get("transpose", True) else w)]
+
+
 @reference("mlx.Softmax")
-def softmax(args, attrs):
-    x = args[0]
-    axes = tuple(attrs.get("axes", [-1]))
-    e = np.exp(x - x.max(axis=axes, keepdims=True))
-    return [e / e.sum(axis=axes, keepdims=True)]
+def softmax_(args, attrs):
+    return [softmax(args[0], tuple(attrs.get("axes", [-1])))]
 
 
 @reference("mlx.Reduce")
@@ -108,45 +240,39 @@ def reduce(args, attrs):
     return [fn(args[0], axis=tuple(attrs["axes"]), keepdims=attrs.get("keepdims", True))]
 
 
-@reference("mlx.RMSNorm", "soliton.rms_norm")
+@reference("mlx.RMSNorm")
 def rms_norm(args, attrs):
     x, w = args[0], (args[1] if len(args) > 1 else 1.0)
     return [x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + attrs["eps"]) * w]
 
 
-@reference("soliton.l2_norm")
-def l2_norm(args, attrs):
-    x = args[0]
-    return [x / np.sqrt(np.sum(x * x, axis=-1, keepdims=True) + attrs["eps"]) * attrs.get("scale", 1.0)]
+@reference("mlx.RoPE")
+def rope(args, attrs):
+    x, offset = args
+    positions = int(np.asarray(offset).reshape(-1)[0]) + np.arange(x.shape[-2])
+    return [rotate(x, positions, attrs["dims"], attrs["base"], attrs.get("scale", 1.0), attrs.get("traditional", False),
+                   attrs.get("forward", True))]
 
 
-@reference("soliton.gated_rms_norm")
-def gated_rms_norm(args, attrs):
-    x, z, w = args
-    return [rms_norm([x, w], attrs)[0] * (z / (1 + np.exp(-z)))]
+@reference("mlx.ScaledDotProductAttention")
+def scaled_dot_product_attention(args, attrs):
+    q, k, v = args[:3]
+    return [attend(q, k, v, attrs["scale"], args[3] if len(args) > 3 else None, attrs.get("do_causal", False))]
 
 
-def _weight(w, attrs):
-    """A projection's weight as float32 (O, I): dense, or MLX affine as (codes, scales, biases)."""
-    if isinstance(w, tuple):
-        return dequantize_affine(*w, attrs["bits"], attrs["group_size"])
-    return np.asarray(w, np.float32)
-
-
-@reference("mlx.QuantizedMatmul")
-def quantized_matmul(args, attrs):
-    w = _weight(args[1], attrs)
-    return [np.matmul(args[0], w.T if attrs.get("transpose", True) else w)]
-
-
-@reference("soliton.linear")
-def linear(args, attrs):
-    y = np.matmul(args[0], _weight(args[1], attrs).T)
-    return [y + args[2] if len(args) > 2 else y]
-
-
-@reference("soliton.glu_mlp")
-def glu_mlp(args, attrs):
-    x, gate, up, down = args
-    g = np.matmul(x, _weight(gate, attrs).T)
-    return [np.matmul(g / (1 + np.exp(-g)) * np.matmul(x, _weight(up, attrs).T), _weight(down, attrs).T)]
+@reference("mlx.Convolution")
+def convolution(args, attrs):
+    """MLX's (unflipped) convolution of 1-D inputs (N, L, C_in) with weights (C_out, K, C_in / groups), channels
+    last."""
+    x, w = args
+    if x.ndim != 3 or list(attrs.get("input_dilation", [1])) != [1]:
+        raise NotImplementedError("the reference convolution is 1-D without input dilation")
+    (stride,), (dil,), groups = attrs["strides"], attrs["kernel_dilation"], attrs.get("groups", 1)
+    x = np.pad(x, ((0, 0), (attrs["padding_lo"][0], attrs["padding_hi"][0]), (0, 0)))
+    w = np.asarray(w, np.float32)[:, ::-1] if attrs.get("flip") else np.asarray(w, np.float32)
+    (n, length, _), (out, taps, per_group) = x.shape, w.shape
+    rows = (length - dil * (taps - 1) - 1) // stride + 1
+    windows = x[:, np.arange(rows)[:, None] * stride + np.arange(taps)[None] * dil]          # (N, rows, K, C_in)
+    windows = windows.reshape(n, rows, taps, groups, per_group)
+    y = np.einsum("nlkgc,gokc->nlgo", windows, w.reshape(groups, out // groups, taps, per_group))
+    return [y.reshape(n, rows, out)]

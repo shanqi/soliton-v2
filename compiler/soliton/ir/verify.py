@@ -1,8 +1,11 @@
 """Invariants of a module (05-ir-and-passes.md, "Verifier invariants"): verify() returns the problems as messages,
-check() raises on any. The Neural Engine rules apply to ops in `ne` regions, once partitioning has assigned them."""
+check() raises on any. Every op's results must agree with its type rule (typerules.py), and a composite's signature
+with its reference function's. The Neural Engine rules apply to ops in `ne` regions, once partitioning has assigned
+them."""
 import numpy as np
 
 from .module import DEVICES, DTYPES, ENTRIES, NAMESPACES, STAGES, STATE_KINDS
+from .typerules import TypeRuleError, infer, matches
 
 NE_DTYPES = frozenset({"fp16", "int8", "int16"})
 NE_MAX_RANK = 5
@@ -79,6 +82,36 @@ def _regions(f, values, problems):
                                     f"(at most {NE_MAX_RANK})")
 
 
+def _types(op, values, functions, where, problems):
+    """The op's declared results against its type rule, and a composite's operands and results against its reference
+    function's arguments and results. Ops with undeclared values are reported elsewhere."""
+    if any(v not in values for v in (*op.operands, *op.results)):
+        return
+    what = f"{where}: op {op.id} ({op.kind})"
+    try:
+        inferred = infer(op.kind, [values[v] for v in op.operands], op.attrs)
+    except TypeRuleError as e:
+        problems.append(f"{what}: {e}")
+        return
+    except KeyError as e:
+        problems.append(f"{what} lacks attr {e}")
+        return
+    if len(inferred) != len(op.results):
+        problems.append(f"{what} gives {len(inferred)} results, declares {len(op.results)}")
+    for vid, (shape, dtype) in zip(op.results, inferred, strict=False):
+        v = values[vid]
+        if not matches(v.shape, shape) or v.dtype != dtype:
+            problems.append(f"{what} gives {vid} as {dtype} {list(shape)}, declared {v.dtype} {list(v.shape)}")
+    ref = functions.get((op.composite or {}).get("reference"))
+    if ref is not None:
+        rv = ref.value_map()
+        for side, ours, theirs in (("operands", op.operands, ref.args), ("results", op.results, ref.results)):
+            mine = [(tuple(values[v].shape), values[v].dtype) for v in ours]
+            refs = [(tuple(rv[p.value].shape), rv[p.value].dtype) if p.value in rv else None for p in theirs]
+            if mine != refs:
+                problems.append(f"{what}: its {side} {mine} differ from reference function {ref.name}'s {refs}")
+
+
 def _function(f, module_weights, module_states, functions, problems):
     where = f"function {f.name}"
     if f.entry not in ENTRIES:
@@ -120,10 +153,18 @@ def _function(f, module_weights, module_states, functions, problems):
             if ref is None or ref.entry != "reference":
                 problems.append(f"{where}: composite op {op.id} names no reference function "
                                 f"({op.composite.get('reference')!r})")
+        _types(op, values, functions, where, problems)
     for p in f.results:
         if p.value not in defined:
             problems.append(f"{where}: result {p.value} is never defined")
     problems.extend(f"{where}: uses undeclared state {s}" for s in f.states if s not in module_states)
+    for p in (port for port in (*f.args, *f.results) if port.state is not None):
+        decl = module_states.get(p.state)
+        if p.state not in f.states:
+            problems.append(f"{where}: port {p.value} carries state {p.state}, which the function does not list")
+        elif decl is not None and p.value in values and tuple(values[p.value].shape) != tuple(decl.shape):
+            problems.append(f"{where}: port {p.value} has shape {list(values[p.value].shape)}, state {p.state} "
+                            f"{list(decl.shape)}")
     if f.regions is not None:
         _regions(f, values, problems)
 
@@ -141,7 +182,7 @@ def verify(module):
             problems.append(f"state {s.name}: kind {s.kind!r}, dtype {s.dtype!r} and shape {list(s.shape)} must be "
                             "a known kind and dtype and a static shape")
     weights = {w.id for w in module.weights}
-    states = {s.name for s in module.states}
+    states = {s.name: s for s in module.states}
     functions = {f.name: f for f in module.functions}
     for f in module.functions:
         _function(f, weights, states, functions, problems)

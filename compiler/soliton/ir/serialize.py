@@ -37,9 +37,13 @@ def op_to_dict(op):
                       "attrs": op.attrs, "provenance": op.provenance}, composite=op.composite)
 
 
+def _port(p):
+    return _optional({"value": p.value}, role=p.role, state=p.state)
+
+
 def function_to_dict(f):
-    d = {"name": f.name, "entry": f.entry, "args": [_optional({"value": p.value}, role=p.role) for p in f.args],
-         "results": [_optional({"value": p.value}, role=p.role) for p in f.results], "states": list(f.states),
+    d = {"name": f.name, "entry": f.entry, "args": [_port(p) for p in f.args], "results": [_port(p) for p in f.results],
+         "states": list(f.states),
          "values": [value_to_dict(v) for v in f.values], "ops": [op_to_dict(op) for op in f.ops]}
     if f.regions is not None:
         d["regions"] = [_optional({"device": r.device, "ops": list(r.ops)}, declaration=r.declaration)
@@ -61,8 +65,10 @@ def to_dict(module):
 
 
 def _function(d):
-    return Function(name=d["name"], entry=d["entry"], args=[Port(p["value"], p.get("role")) for p in d["args"]],
-                    results=[Port(p["value"], p.get("role")) for p in d["results"]], states=list(d["states"]),
+    return Function(name=d["name"], entry=d["entry"],
+                    args=[Port(p["value"], p.get("role"), p.get("state")) for p in d["args"]],
+                    results=[Port(p["value"], p.get("role"), p.get("state")) for p in d["results"]],
+                    states=list(d["states"]),
                     values=[Value(v["id"], tuple(v["shape"]), v["dtype"], v["layout"], v.get("role"), v.get("const"))
                             for v in d["values"]],
                     ops=[Op(o["id"], o["kind"], list(o["operands"]), list(o["results"]), o["attrs"], o["provenance"],

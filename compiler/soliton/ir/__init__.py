@@ -1,5 +1,6 @@
 """Soliton's IR (ADR-003, 05-ir-and-passes.md): typed SSA values and namespaced ops in functions, with weights by
-reference, persistent states, block templates and device regions; the `soliton-ir` v1 format; the verifier."""
+reference, persistent states, block templates and device regions; the `soliton-ir` v1 format; type rules; the
+verifier; the weight store."""
 from .module import (
     DTYPES,
     ENTRIES,
@@ -18,8 +19,11 @@ from .module import (
     WeightRef,
 )
 from .serialize import FormatError, dumps, from_dict, loads, to_dict
+from .typerules import RULES, TypeRuleError, infer
 from .verify import VerifyError, check, verify
+from .weights import WeightError, WeightStore
 
-__all__ = ["DTYPES", "ENTRIES", "FORMAT", "FORMAT_VERSION", "STAGES", "FormatError", "Function", "Instance", "Module",
-           "Op", "Port", "Region", "StateDecl", "Template", "Value", "VerifyError", "WeightRef", "check", "dumps",
-           "from_dict", "loads", "to_dict", "verify"]
+__all__ = ["DTYPES", "ENTRIES", "FORMAT", "FORMAT_VERSION", "RULES", "STAGES", "FormatError", "Function", "Instance",
+           "Module", "Op", "Port", "Region", "StateDecl", "Template", "TypeRuleError", "Value", "VerifyError",
+           "WeightError", "WeightRef", "WeightStore", "check", "dumps", "from_dict", "infer", "loads", "to_dict",
+           "verify"]

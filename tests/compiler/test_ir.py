@@ -3,6 +3,7 @@ import copy
 import json
 import pathlib
 
+import blocks
 import jsonschema
 import pytest
 
@@ -99,7 +100,8 @@ def test_a_cpu_region_needs_its_declaration():
 
 def test_a_cpu_region_with_its_declaration_is_sound():
     def change(m, f):
-        f.regions = [ir.Region("ne", ["op0"]), ir.Region("cpu", ["op1"], "add stays on the host in this test")]
+        f.ops[1] = ir.Op("op1", "mlx.AsType", ["y"], ["z"], {"dtype": "fp32"})
+        f.regions = [ir.Region("ne", ["op0"]), ir.Region("cpu", ["op1"], "the cast stays on the host in this test")]
         f.values[4].dtype = "fp32"
     assert problems(change) == []
 
@@ -108,7 +110,39 @@ def test_large_constants_may_hold_small_values():
     def change(m, f):
         f.values[2].shape = (128,)
         f.values[2].const = {"inline": [1e-6] * 128}
+        f.values[4].shape = (1, 8, 1, 128)
     assert problems(change) == []
+
+
+@pytest.mark.parametrize("change, expected", [
+    (lambda m, f: setattr(f.values[3], "shape", (1, 8, 1, 2)), "op op0 (ne.mul) gives y as fp16 [1, 8, 1, 1], "
+                                                                "declared fp16 [1, 8, 1, 2]"),
+    (lambda m, f: setattr(f.values[1], "shape", (1, 7, 1, 1)), "op op0 (ne.mul): shapes"),
+    (lambda m, f: setattr(f.ops[0], "kind", "ne.frobnicate"), "ne.frobnicate has no type rule"),
+    (lambda m, f: setattr(f.ops[0], "kind", "ne.reshape"), "takes 1 operands, not 2"),
+    (lambda m, f: f.ops.__setitem__(0, ir.Op("op0", "ne.softmax", ["x"], ["y"])), "lacks attr 'axis'"),
+])
+def test_type_rule_problems(change, expected):
+    assert any(expected in p for p in problems(change)), problems(change)
+
+
+def test_a_composite_must_match_its_reference_function():
+    module = blocks.linear_block()
+    module.function("gated_delta_reference").args[5], module.function("gated_delta_reference").args[6] = (
+        module.function("gated_delta_reference").args[6], module.function("gated_delta_reference").args[5])
+    assert ir.verify(module) == []                      # A_log and dt_bias have the same type: not detectable
+    module.function("gated_delta_reference").values[5].dtype = "fp32"
+    assert any("differ from reference function gated_delta_reference" in p for p in ir.verify(module))
+
+
+def test_ports_carry_declared_states_of_their_shape():
+    module = blocks.linear_block()
+    block = module.function("block_linear")
+    block.args[1].state = "conv[9]"
+    block.results[1].state = "recurrent[0]"
+    found = ir.verify(module)
+    assert any("carries state conv[9], which the function does not list" in p for p in found)
+    assert any("has shape [1, 3, 96], state recurrent[0] [1, 4, 16, 16]" in p for p in found)
 
 
 def test_template_bindings_match_the_slots():

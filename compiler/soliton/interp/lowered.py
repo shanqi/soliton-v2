@@ -1,0 +1,179 @@
+"""Reference implementations of the lowest tier: Neural Engine ops (`ne.*`, BC1S values (B, C, 1, S), each emitted
+as MIL) and the host ops of the step program (`host.*`, the runtime's host-op vocabulary, 09-partitioning.md). A
+compressed constant arrives decoded, as the dense array it stands for. Layouts follow the M0 graphs: masks
+(1, keys, 1, S) at -40000, RoPE tables (1, 1, dims, S), one-hot KV writes (1, 1, S, T) (EXP-0017)."""
+import numpy as np
+
+from soliton.ir.typerules import MASKED
+
+from .reference import NUMPY_DTYPES, reference, rope_angles, sigmoid, silu, softmax
+from .semantic import embedding
+
+
+def _dtype(attrs, default="fp16"):
+    return NUMPY_DTYPES[attrs.get("dtype", default)]
+
+
+def _int(x):
+    return int(np.asarray(x).reshape(-1)[0])
+
+
+# ---------------------------------------------------------------------------------------------- ne.*
+for kind, fn in {"add": np.add, "sub": np.subtract, "mul": np.multiply, "real_div": np.divide, "maximum": np.maximum,
+                 "minimum": np.minimum}.items():
+    reference(f"ne.{kind}")(lambda args, attrs, fn=fn: [fn(args[0], args[1])])
+for kind, fn in {"exp": np.exp, "log": np.log, "sqrt": np.sqrt, "rsqrt": lambda x: 1 / np.sqrt(x), "sigmoid": sigmoid,
+                 "silu": silu, "tanh": np.tanh}.items():
+    reference(f"ne.{kind}")(lambda args, attrs, fn=fn: [fn(args[0])])
+reference("ne.overwrite_state")(lambda args, attrs: [args[0]])
+
+
+@reference("ne.conv1x1", "ne.grouped_conv1x1")
+def conv1x1(args, attrs):
+    """A 1x1 conv over BC1S x (B, Cin, 1, S) with kernel (Cout, Cin / groups, 1, 1): groups split the input channels
+    and the output channels alike, as MIL's conv does."""
+    x, w = args[0], np.asarray(args[1], np.float32)
+    g = attrs.get("groups", 1)
+    b, cin, h, s = x.shape
+    y = np.einsum("goi,bgihs->bgohs", w[:, :, 0, 0].reshape(g, w.shape[0] // g, cin // g),
+                  x.reshape(b, g, cin // g, h, s)).reshape(b, w.shape[0], h, s)
+    return [y + np.asarray(args[2]).reshape(1, -1, 1, 1) if len(args) > 2 else y]
+
+
+@reference("ne.einsum")
+def einsum(args, attrs):
+    return [np.einsum(attrs["equation"], *args)]
+
+
+@reference("ne.softmax")
+def ne_softmax(args, attrs):
+    return [softmax(args[0], attrs["axis"])]
+
+
+for kind, fn in {"reduce_sum": np.sum, "reduce_mean": np.mean, "reduce_max": np.max}.items():
+    reference(f"ne.{kind}")(lambda args, attrs, fn=fn: [fn(args[0], axis=tuple(attrs["axes"]),
+                                                            keepdims=attrs.get("keep_dims", True))])
+
+
+@reference("ne.reshape")
+def ne_reshape(args, attrs):
+    return [np.reshape(args[0], attrs["shape"])]
+
+
+@reference("ne.transpose")
+def ne_transpose(args, attrs):
+    return [np.transpose(args[0], attrs["perm"])]
+
+
+@reference("ne.concat")
+def ne_concat(args, attrs):
+    return [np.concatenate(args, axis=attrs["axis"])]
+
+
+@reference("ne.slice")
+def ne_slice(args, attrs):
+    strides = attrs.get("stride", [1] * args[0].ndim)
+    return [args[0][tuple(slice(a, b, s) for a, b, s in zip(attrs["begin"], attrs["end"], strides, strict=True))]]
+
+
+@reference("ne.matmul")
+def ne_matmul(args, attrs):
+    a = np.swapaxes(args[0], -1, -2) if attrs.get("transpose_x") else args[0]
+    b = np.swapaxes(args[1], -1, -2) if attrs.get("transpose_y") else args[1]
+    return [np.matmul(a, b)]
+
+
+@reference("ne.blend_state")
+def blend_state(args, attrs):
+    """The `state_blend` KV write: cache (B, C, 1, T) keeps the columns no row writes and takes new (B, C, 1, S)
+    where the one-hot matrix (1, 1, S, T) places it."""
+    cache, new, onehot = args
+    w = onehot[0, 0]
+    written = np.einsum("bcs,st->bct", new[:, :, 0], w)[:, :, None]
+    return [cache * (1 - w.sum(axis=0)) + written]
+
+
+# ---------------------------------------------------------------------------------------------- host.*
+@reference("host.embedding_lookup")
+def embedding_lookup(args, attrs):
+    """The rows of ids (S,) as a BC1S input (1, D, 1, S)."""
+    rows = embedding(args, attrs)[0]
+    return [rows.T[None, :, None, :].astype(_dtype(attrs))]
+
+
+@reference("host.rope_tables")
+def rope_tables(args, attrs):
+    """cos and sin (1, 1, dims, S) at positions (S,), each half repeated for the rotate-half form, from float64."""
+    theta = rope_angles(np.asarray(args[0]), attrs["dims"], attrs["base"], attrs.get("scale", 1.0))
+    theta = np.concatenate([theta, theta], axis=-1).T[None, None]
+    return [np.cos(theta).astype(_dtype(attrs)), np.sin(theta).astype(_dtype(attrs))]
+
+
+@reference("host.make_mask")
+def make_mask(args, attrs):
+    """Query i (position offset + i) may read cache columns before the offset and new rows up to i that are real
+    (below the length): `readonly_io` keys are [T cache columns ; S new rows], `state_blend` keys the T columns
+    after the write."""
+    offset, t, s = _int(args[0]), attrs["capacity"], attrs["chunk"]
+    length = _int(args[1]) if len(args) > 1 else s
+    i = np.arange(s)[None]
+    if attrs["pattern"] == "readonly_io":
+        j = np.arange(t + s)[:, None]
+        keep = np.where(j < t, j < offset, (j - t <= i) & (j - t < length))
+    else:
+        j = np.arange(t)[:, None]
+        keep = (j < offset + i + 1) & (j < offset + length)
+    return [np.where(keep, 0.0, MASKED)[None, :, None, :].astype(_dtype(attrs))]
+
+
+@reference("host.kv_onehot")
+def kv_onehot(args, attrs):
+    """Row s of the chunk writes cache column offset + s; padded rows (from the length on) write nothing."""
+    offset, t, s = _int(args[0]), attrs["capacity"], attrs["chunk"]
+    n = _int(args[1]) if len(args) > 1 else s
+    out = np.zeros((s, t), _dtype(attrs))
+    out[np.arange(n), offset + np.arange(n)] = 1
+    return [out[None, None]]
+
+
+@reference("host.row_mask")
+def row_mask(args, attrs):
+    """1 for the real rows of a chunk (below the length), 0 for its right padding: (1, 1, 1, S)."""
+    keep = np.arange(attrs["chunk"]) < _int(args[0])
+    return [keep.astype(_dtype(attrs)).reshape(1, 1, 1, -1)]
+
+
+@reference("host.conv_select")
+def conv_select(args, attrs):
+    """The one-hot (1, 1, K - 1 + S, K - 1) that picks the next conv window from [old window ; chunk rows]: the
+    K - 1 rows ending at the real length, as mlx-lm's lengths-based conv-state write."""
+    w, s = attrs["window"], attrs["chunk"]
+    end = min(max(_int(args[0]), 0), s)
+    out = np.zeros((w + s, w), _dtype(attrs))
+    out[end + np.arange(w), np.arange(w)] = 1
+    return [out[None, None]]
+
+
+@reference("host.kv_store")
+def kv_store(args, attrs):
+    """The `readonly_io` host write: new columns (1, C, 1, S) into the cache (1, C, 1, T) from the offset, skipping
+    padded columns past the length."""
+    cache, new, offset = args[0], args[1], _int(args[2])
+    n = _int(args[3]) if len(args) > 3 else new.shape[3]
+    out = np.array(cache)
+    out[..., offset:offset + n] = new[..., :n]
+    return [out]
+
+
+@reference("host.logits_merge")
+def logits_merge(args, attrs):
+    """Shards' logits (1, V_j, 1, S) to (S, V)."""
+    return [np.concatenate([np.asarray(a)[0, :, 0, :].T for a in args], axis=-1).astype(_dtype(attrs, "fp32"))]
+
+
+@reference("host.sample")
+def sample(args, attrs):
+    """Greedy sampling; the runtime's other samplers draw random numbers and have no reference here."""
+    if attrs.get("method", "greedy") != "greedy":
+        raise NotImplementedError(f"host.sample has a reference for greedy sampling only, not {attrs['method']}")
+    return [np.argmax(args[0], axis=-1).astype(np.int32)]

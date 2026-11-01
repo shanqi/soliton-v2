@@ -1,8 +1,10 @@
 """The reference interpreter (05-ir-and-passes.md): executes a function of the IR on the host in float32 with NumPy
-reference implementations (reference.py), so that every pass can be checked for equivalence. Composite ops run
-through their reference function or through their own reference implementation."""
+reference implementations (reference.py for `mlx.*`, semantic.py for `soliton.*`, lowered.py for `ne.*` and `host.*`),
+so that every pass can be checked for equivalence. Composite ops run through their reference function or through their
+own reference implementation."""
 import numpy as np
 
+from . import lowered, semantic  # noqa: F401  (they register their ops)
 from .reference import OPS, dequantize_affine
 
 __all__ = ["OPS", "InterpError", "dequantize_affine", "run"]

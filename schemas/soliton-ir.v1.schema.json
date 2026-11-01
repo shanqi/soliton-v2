@@ -131,7 +131,8 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["value"],
-      "properties": {"value": {"$ref": "#/$defs/ref"}, "role": {"$ref": "#/$defs/name"}}
+      "properties": {"value": {"$ref": "#/$defs/ref"}, "role": {"$ref": "#/$defs/name"},
+                     "state": {"$ref": "#/$defs/ref"}}
     },
     "value": {
       "type": "object",

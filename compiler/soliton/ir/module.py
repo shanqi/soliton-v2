@@ -48,8 +48,11 @@ class Op:
 
 @dataclass
 class Port:
+    """A function argument or result. A port that carries a state names it: an argument holds the state's current
+    value and a result its next value."""
     value: str
     role: str | None = None
+    state: str | None = None
 
 
 @dataclass

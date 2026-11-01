@@ -5,10 +5,7 @@
   "metadata": {
     "family": "qwen3_5",
     "model_package": "qwen3_5",
-    "source": {
-      "repo": "tests/fixtures/qwen3_5-tiny-4bit",
-      "revision": null
-    },
+    "source": {"repo": "tests/fixtures/qwen3_5-tiny-4bit", "revision": null},
     "mlx": "0.32.4",
     "mlx_lm": "0.32.2",
     "device_profile": null
@@ -17,40 +14,49 @@
     {
       "id": "w0",
       "path": "model.layers.0.input_layernorm.weight",
-      "shape": [
-        256
-      ],
-      "source_format": {
-        "kind": "bf16"
-      },
+      "shape": [64],
+      "source_format": {"kind": "bf16"},
       "target_encoding": null,
-      "content_hash": "sha256:762036e1ef0cea7232acd90a28bde9177f7a48a74143f27ad78cadd89bffc467"
+      "content_hash": "sha256:82d8e74f397e5262dc66ad898551a031234f3f950348f40e6fe9f22766d890af"
     },
     {
       "id": "w1",
-      "path": "model.layers.0.linear_attn.in_proj_qkvz.weight",
-      "shape": [
-        1024,
-        32
-      ],
-      "source_format": {
-        "kind": "affine",
-        "bits": 4,
-        "group_size": 64
-      },
+      "path": "model.layers.0.linear_attn.in_proj.weight",
+      "shape": [104, 8],
+      "source_format": {"kind": "affine", "bits": 4, "group_size": 64},
       "target_encoding": null,
-      "content_hash": "sha256:60c5590f72eef292f9545afc28bf63ca91d2016a0a288f90f9a32f89d3fffcaf"
+      "content_hash": "sha256:00620e79601e53c99e3af6223339cc3294218f7ee580b68e721b2d8d0171f2fa"
+    },
+    {
+      "id": "w2",
+      "path": "model.layers.0.linear_attn.conv1d.weight",
+      "shape": [96, 4, 1],
+      "source_format": {"kind": "bf16"},
+      "target_encoding": null,
+      "content_hash": "sha256:84f3f44b4a30623701abcfaa588e0d717f7e0ecea4f61d7a645b6671b2f00fd3"
+    },
+    {
+      "id": "w3",
+      "path": "model.layers.0.linear_attn.A_log",
+      "shape": [4],
+      "source_format": {"kind": "bf16"},
+      "target_encoding": null,
+      "content_hash": "sha256:eadf4b2f99e6d9370906b9bb7271f049ac59391a37196bfa274e336609e3ce20"
+    },
+    {
+      "id": "w4",
+      "path": "model.layers.0.linear_attn.dt_bias",
+      "shape": [4],
+      "source_format": {"kind": "bf16"},
+      "target_encoding": null,
+      "content_hash": "sha256:ca226c8c81dbea71e1d15485c8c93d07dcec1fbf83fad35d70534b25538092d3"
     }
   ],
   "states": [
     {
       "name": "conv[0]",
       "kind": "conv",
-      "shape": [
-        1,
-        3,
-        640
-      ],
+      "shape": [1, 3, 96],
       "dtype": "fp16",
       "capacity": "fixed",
       "update": "overwrite"
@@ -58,12 +64,7 @@
     {
       "name": "recurrent[0]",
       "kind": "recurrent",
-      "shape": [
-        1,
-        6,
-        32,
-        32
-      ],
+      "shape": [1, 4, 16, 16],
       "dtype": "fp16",
       "capacity": "fixed",
       "update": "overwrite"
@@ -74,19 +75,8 @@
       "name": "linear_block",
       "structural_hash": "sha256:a490112d40be6f979ecbd029cf79cde009165f603555f37ad8bcf0dd118cc110",
       "function": "block_linear",
-      "weight_slots": [
-        "norm",
-        "in_proj"
-      ],
-      "instances": [
-        {
-          "name": "layer0",
-          "bindings": {
-            "norm": "w0",
-            "in_proj": "w1"
-          }
-        }
-      ]
+      "weight_slots": ["norm", "in_proj", "conv", "A_log", "dt_bias"],
+      "instances": [{"name": "layer0", "bindings": {"norm": "w0", "in_proj": "w1", "conv": "w2", "A_log": "w3", "dt_bias": "w4"}}]
     }
   ],
   "functions": [
@@ -94,183 +84,175 @@
       "name": "block_linear",
       "entry": "block",
       "args": [
-        {
-          "value": "v0",
-          "role": "hidden"
-        }
+        {"value": "v0", "role": "hidden"},
+        {"value": "v1", "role": "conv", "state": "conv[0]"},
+        {"value": "v2", "role": "recurrent", "state": "recurrent[0]"}
       ],
       "results": [
-        {
-          "value": "v4",
-          "role": "hidden"
-        }
+        {"value": "v27", "role": "hidden"},
+        {"value": "v14", "role": "conv_out", "state": "conv[0]"},
+        {"value": "v25", "role": "recurrent_out", "state": "recurrent[0]"}
       ],
-      "states": [
-        "conv[0]",
-        "recurrent[0]"
-      ],
+      "states": ["conv[0]", "recurrent[0]"],
       "values": [
-        {
-          "id": "v0",
-          "shape": [
-            1,
-            1,
-            256
-          ],
-          "dtype": "fp32",
-          "layout": "std",
-          "role": "hidden"
-        },
-        {
-          "id": "c0",
-          "shape": [
-            256
-          ],
-          "dtype": "bf16",
-          "layout": "std",
-          "const": {
-            "weight": "w0"
-          }
-        },
-        {
-          "id": "v1",
-          "shape": [
-            1,
-            1,
-            256
-          ],
-          "dtype": "fp32",
-          "layout": "std"
-        },
-        {
-          "id": "c1",
-          "shape": [
-            1024,
-            32
-          ],
-          "dtype": "uint32",
-          "layout": "std",
-          "const": {
-            "weight": "w1"
-          }
-        },
-        {
-          "id": "v2",
-          "shape": [
-            1,
-            1,
-            1024
-          ],
-          "dtype": "fp32",
-          "layout": "std"
-        },
-        {
-          "id": "v3",
-          "shape": [
-            1,
-            1,
-            256
-          ],
-          "dtype": "fp32",
-          "layout": "std"
-        },
-        {
-          "id": "v4",
-          "shape": [
-            1,
-            1,
-            256
-          ],
-          "dtype": "fp32",
-          "layout": "std",
-          "role": "hidden"
-        }
+        {"id": "v0", "shape": [1, 1, 64], "dtype": "fp32", "layout": "std", "role": "hidden"},
+        {"id": "v1", "shape": [1, 3, 96], "dtype": "fp32", "layout": "std"},
+        {"id": "v2", "shape": [1, 4, 16, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "v3", "shape": [64], "dtype": "bf16", "layout": "std", "const": {"weight": "w0"}},
+        {"id": "v4", "shape": [104, 8], "dtype": "uint32", "layout": "std", "const": {"weight": "w1"}},
+        {"id": "v5", "shape": [96, 4, 1], "dtype": "bf16", "layout": "std", "const": {"weight": "w2"}},
+        {"id": "v6", "shape": [4], "dtype": "bf16", "layout": "std", "const": {"weight": "w3"}},
+        {"id": "v7", "shape": [4], "dtype": "bf16", "layout": "std", "const": {"weight": "w4"}},
+        {"id": "v8", "shape": [1, 1, 64], "dtype": "fp32", "layout": "std"},
+        {"id": "v9", "shape": [1, 1, 104], "dtype": "fp32", "layout": "std"},
+        {"id": "v10", "shape": [1, 1, 96], "dtype": "fp32", "layout": "std"},
+        {"id": "v11", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "v12", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "v13", "shape": [1, 4, 96], "dtype": "fp32", "layout": "std"},
+        {"id": "v14", "shape": [1, 3, 96], "dtype": "fp32", "layout": "std"},
+        {"id": "v15", "shape": [1, 1, 96], "dtype": "fp32", "layout": "std"},
+        {"id": "v16", "shape": [1, 1, 96], "dtype": "fp32", "layout": "std"},
+        {"id": "v17", "shape": [1, 1, 96], "dtype": "fp32", "layout": "std"},
+        {"id": "v18", "shape": [1, 1, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "v19", "shape": [1, 1, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "v20", "shape": [1, 1, 64], "dtype": "fp32", "layout": "std"},
+        {"id": "v21", "shape": [1, 1, 1, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "v22", "shape": [1, 1, 1, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "v23", "shape": [1, 1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "v24", "shape": [1, 1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "v25", "shape": [1, 4, 16, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "v26", "shape": [1, 1, 64], "dtype": "fp32", "layout": "std"},
+        {"id": "v27", "shape": [1, 1, 64], "dtype": "fp32", "layout": "std", "role": "hidden"}
       ],
       "ops": [
         {
-          "id": "op0",
+          "id": "vop0",
           "kind": "mlx.RMSNorm",
-          "operands": [
-            "v0",
-            "c0"
-          ],
-          "results": [
-            "v1"
-          ],
-          "attrs": {
-            "eps": 1e-06
-          },
-          "provenance": {
-            "primitive": "RMSNorm",
-            "params": [
-              "model.layers.0.input_layernorm.weight"
-            ],
-            "passes": [],
-            "source": "layer 0 input_layernorm"
-          }
+          "operands": ["v0", "v3"],
+          "results": ["v8"],
+          "attrs": {"eps": 1e-06},
+          "provenance": {"primitive": "RMSNorm", "params": ["model.layers.0.input_layernorm.weight"], "passes": []}
         },
         {
-          "id": "op1",
+          "id": "vop1",
           "kind": "mlx.QuantizedMatmul",
-          "operands": [
-            "v1",
-            "c1"
-          ],
-          "results": [
-            "v2"
-          ],
-          "attrs": {
-            "bits": 4,
-            "group_size": 64,
-            "transpose": true
-          },
-          "provenance": {
-            "primitive": "QuantizedMatmul",
-            "params": [
-              "model.layers.0.linear_attn.in_proj_qkvz.weight"
-            ],
-            "passes": []
-          }
+          "operands": ["v8", "v4"],
+          "results": ["v9"],
+          "attrs": {"bits": 4, "group_size": 64, "transpose": true},
+          "provenance": {"primitive": "QuantizedMatmul", "params": ["model.layers.0.linear_attn.in_proj.weight"], "passes": []}
         },
         {
-          "id": "op2",
-          "kind": "soliton.gated_delta",
-          "operands": [
-            "v2"
-          ],
-          "results": [
-            "v3"
-          ],
-          "attrs": {
-            "value_heads": 6,
-            "key_heads": 2
-          },
-          "provenance": {
-            "params": [],
-            "passes": [],
-            "source": "layer 0 linear_attn gated_delta_update"
-          },
-          "composite": {
-            "reference": "gated_delta_reference",
-            "version": 1
-          }
+          "id": "vop2",
+          "kind": "mlx.Split",
+          "operands": ["v9"],
+          "results": ["v10", "v11", "v12"],
+          "attrs": {"indices": [96, 100], "axis": -1},
+          "provenance": {"primitive": "Split", "params": [], "passes": []}
         },
         {
-          "id": "op3",
-          "kind": "mlx.Add",
-          "operands": [
-            "v0",
-            "v3"
-          ],
-          "results": [
-            "v4"
-          ],
+          "id": "vop3",
+          "kind": "mlx.Concatenate",
+          "operands": ["v1", "v10"],
+          "results": ["v13"],
+          "attrs": {"axis": 1},
+          "provenance": {"primitive": "Concatenate", "params": [], "passes": []}
+        },
+        {
+          "id": "vop4",
+          "kind": "mlx.Slice",
+          "operands": ["v13"],
+          "results": ["v14"],
+          "attrs": {"start": [0, 1, 0], "stop": [1, 4, 96], "strides": [1, 1, 1]},
+          "provenance": {"primitive": "Slice", "params": [], "passes": []}
+        },
+        {
+          "id": "vop5",
+          "kind": "mlx.Convolution",
+          "operands": ["v13", "v5"],
+          "results": ["v15"],
+          "attrs": {
+            "strides": [1],
+            "padding_lo": [0],
+            "padding_hi": [0],
+            "kernel_dilation": [1],
+            "input_dilation": [1],
+            "groups": 96,
+            "flip": false
+          },
+          "provenance": {"primitive": "Convolution", "params": ["model.layers.0.linear_attn.conv1d.weight"], "passes": []}
+        },
+        {
+          "id": "vop6",
+          "kind": "mlx.Sigmoid",
+          "operands": ["v15"],
+          "results": ["v16"],
           "attrs": {},
-          "provenance": {
-            "primitive": "Add",
-            "params": [],
-            "passes": []
-          }
+          "provenance": {"primitive": "Sigmoid", "params": [], "passes": []}
+        },
+        {
+          "id": "vop7",
+          "kind": "mlx.Multiply",
+          "operands": ["v15", "v16"],
+          "results": ["v17"],
+          "attrs": {},
+          "provenance": {"primitive": "Multiply", "params": [], "passes": []}
+        },
+        {
+          "id": "vop8",
+          "kind": "mlx.Split",
+          "operands": ["v17"],
+          "results": ["v18", "v19", "v20"],
+          "attrs": {"indices": [16, 32], "axis": -1},
+          "provenance": {"primitive": "Split", "params": [], "passes": []}
+        },
+        {
+          "id": "vop9",
+          "kind": "mlx.Reshape",
+          "operands": ["v18"],
+          "results": ["v21"],
+          "attrs": {"shape": [1, 1, 1, 16]},
+          "provenance": {"primitive": "Reshape", "params": [], "passes": []}
+        },
+        {
+          "id": "vop10",
+          "kind": "mlx.Reshape",
+          "operands": ["v19"],
+          "results": ["v22"],
+          "attrs": {"shape": [1, 1, 1, 16]},
+          "provenance": {"primitive": "Reshape", "params": [], "passes": []}
+        },
+        {
+          "id": "vop11",
+          "kind": "mlx.Reshape",
+          "operands": ["v20"],
+          "results": ["v23"],
+          "attrs": {"shape": [1, 1, 4, 16]},
+          "provenance": {"primitive": "Reshape", "params": [], "passes": []}
+        },
+        {
+          "id": "vop12",
+          "kind": "soliton.gated_delta",
+          "operands": ["v21", "v22", "v23", "v12", "v11", "v6", "v7", "v2"],
+          "results": ["v24", "v25"],
+          "attrs": {"key_heads": 1, "value_heads": 4},
+          "provenance": {"params": ["model.layers.0.linear_attn.A_log", "model.layers.0.linear_attn.dt_bias"], "passes": []},
+          "composite": {"reference": "gated_delta_reference", "version": 1}
+        },
+        {
+          "id": "vop13",
+          "kind": "mlx.Reshape",
+          "operands": ["v24"],
+          "results": ["v26"],
+          "attrs": {"shape": [1, 1, 64]},
+          "provenance": {"primitive": "Reshape", "params": [], "passes": []}
+        },
+        {
+          "id": "vop14",
+          "kind": "mlx.Add",
+          "operands": ["v0", "v26"],
+          "results": ["v27"],
+          "attrs": {},
+          "provenance": {"primitive": "Add", "params": [], "passes": []}
         }
       ]
     },
@@ -278,70 +260,379 @@
       "name": "gated_delta_reference",
       "entry": "reference",
       "args": [
-        {
-          "value": "r0"
-        }
+        {"value": "r0"},
+        {"value": "r1"},
+        {"value": "r2"},
+        {"value": "r3"},
+        {"value": "r4"},
+        {"value": "r5"},
+        {"value": "r6"},
+        {"value": "r7"}
       ],
-      "results": [
-        {
-          "value": "r1"
-        }
-      ],
+      "results": [{"value": "r47"}, {"value": "r43"}],
       "states": [],
       "values": [
-        {
-          "id": "r0",
-          "shape": [
-            1,
-            1,
-            1024
-          ],
-          "dtype": "fp32",
-          "layout": "std"
-        },
-        {
-          "id": "r1",
-          "shape": [
-            1,
-            1,
-            256
-          ],
-          "dtype": "fp32",
-          "layout": "std"
-        }
+        {"id": "r0", "shape": [1, 1, 1, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r1", "shape": [1, 1, 1, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r2", "shape": [1, 1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r3", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r4", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r5", "shape": [4], "dtype": "bf16", "layout": "std"},
+        {"id": "r6", "shape": [4], "dtype": "bf16", "layout": "std"},
+        {"id": "r7", "shape": [1, 4, 16, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r8", "shape": [], "dtype": "fp32", "layout": "std", "const": {"inline": 0.0}},
+        {"id": "r9", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r10", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r11", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r12", "shape": [4], "dtype": "fp32", "layout": "std"},
+        {"id": "r13", "shape": [4], "dtype": "fp32", "layout": "std"},
+        {"id": "r14", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r15", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r16", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r17", "shape": [1, 1, 1, 1, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r18", "shape": [1, 1, 1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r19", "shape": [1, 1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r20", "shape": [1, 1, 1, 1, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r21", "shape": [1, 1, 1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r22", "shape": [1, 1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r23", "shape": [1, 1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r24", "shape": [1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r25", "shape": [1, 1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r26", "shape": [1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r27", "shape": [1, 1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r28", "shape": [1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r29", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r30", "shape": [1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r31", "shape": [1, 1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r32", "shape": [1, 4], "dtype": "fp32", "layout": "std"},
+        {"id": "r33", "shape": [1, 4, 1, 1], "dtype": "fp32", "layout": "std"},
+        {"id": "r34", "shape": [1, 4, 16, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r35", "shape": [1, 4, 1, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r36", "shape": [1, 4, 16, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r37", "shape": [1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r38", "shape": [1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r39", "shape": [1, 4, 1], "dtype": "fp32", "layout": "std"},
+        {"id": "r40", "shape": [1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r41", "shape": [1, 4, 16, 1], "dtype": "fp32", "layout": "std"},
+        {"id": "r42", "shape": [1, 4, 16, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r43", "shape": [1, 4, 16, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r44", "shape": [1, 4, 1, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r45", "shape": [1, 4, 16, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r46", "shape": [1, 4, 16], "dtype": "fp32", "layout": "std"},
+        {"id": "r47", "shape": [1, 1, 4, 16], "dtype": "fp32", "layout": "std"}
       ],
       "ops": [
         {
           "id": "rop0",
+          "kind": "mlx.Sigmoid",
+          "operands": ["r4"],
+          "results": ["r9"],
+          "attrs": {},
+          "provenance": {"primitive": "Sigmoid", "params": [], "passes": []}
+        },
+        {
+          "id": "rop1",
+          "kind": "mlx.Add",
+          "operands": ["r3", "r6"],
+          "results": ["r10"],
+          "attrs": {},
+          "provenance": {"primitive": "Add", "params": [], "passes": []}
+        },
+        {
+          "id": "rop2",
+          "kind": "mlx.LogAddExp",
+          "operands": ["r10", "r8"],
+          "results": ["r11"],
+          "attrs": {},
+          "provenance": {"primitive": "LogAddExp", "params": [], "passes": []}
+        },
+        {
+          "id": "rop3",
+          "kind": "mlx.AsType",
+          "operands": ["r5"],
+          "results": ["r12"],
+          "attrs": {"dtype": "fp32"},
+          "provenance": {"primitive": "AsType", "params": [], "passes": []}
+        },
+        {
+          "id": "rop4",
+          "kind": "mlx.Exp",
+          "operands": ["r12"],
+          "results": ["r13"],
+          "attrs": {},
+          "provenance": {"primitive": "Exp", "params": [], "passes": []}
+        },
+        {
+          "id": "rop5",
+          "kind": "mlx.Multiply",
+          "operands": ["r13", "r11"],
+          "results": ["r14"],
+          "attrs": {},
+          "provenance": {"primitive": "Multiply", "params": [], "passes": []}
+        },
+        {
+          "id": "rop6",
+          "kind": "mlx.Negative",
+          "operands": ["r14"],
+          "results": ["r15"],
+          "attrs": {},
+          "provenance": {"primitive": "Negative", "params": [], "passes": []}
+        },
+        {
+          "id": "rop7",
+          "kind": "mlx.Exp",
+          "operands": ["r15"],
+          "results": ["r16"],
+          "attrs": {},
+          "provenance": {"primitive": "Exp", "params": [], "passes": []}
+        },
+        {
+          "id": "rop8",
+          "kind": "mlx.ExpandDims",
+          "operands": ["r0"],
+          "results": ["r17"],
+          "attrs": {"axes": [3]},
+          "provenance": {"primitive": "ExpandDims", "params": [], "passes": []}
+        },
+        {
+          "id": "rop9",
+          "kind": "mlx.Broadcast",
+          "operands": ["r17"],
+          "results": ["r18"],
+          "attrs": {"shape": [1, 1, 1, 4, 16]},
+          "provenance": {"primitive": "Broadcast", "params": [], "passes": []}
+        },
+        {
+          "id": "rop10",
+          "kind": "mlx.Reshape",
+          "operands": ["r18"],
+          "results": ["r19"],
+          "attrs": {"shape": [1, 1, 4, 16]},
+          "provenance": {"primitive": "Reshape", "params": [], "passes": []}
+        },
+        {
+          "id": "rop11",
+          "kind": "mlx.ExpandDims",
+          "operands": ["r1"],
+          "results": ["r20"],
+          "attrs": {"axes": [3]},
+          "provenance": {"primitive": "ExpandDims", "params": [], "passes": []}
+        },
+        {
+          "id": "rop12",
+          "kind": "mlx.Broadcast",
+          "operands": ["r20"],
+          "results": ["r21"],
+          "attrs": {"shape": [1, 1, 1, 4, 16]},
+          "provenance": {"primitive": "Broadcast", "params": [], "passes": []}
+        },
+        {
+          "id": "rop13",
+          "kind": "mlx.Reshape",
+          "operands": ["r21"],
+          "results": ["r22"],
+          "attrs": {"shape": [1, 1, 4, 16]},
+          "provenance": {"primitive": "Reshape", "params": [], "passes": []}
+        },
+        {
+          "id": "rop14",
           "kind": "mlx.Slice",
-          "operands": [
-            "r0"
-          ],
-          "results": [
-            "r1"
-          ],
-          "attrs": {
-            "start": [
-              0,
-              0,
-              0
-            ],
-            "stop": [
-              1,
-              1,
-              256
-            ],
-            "strides": [
-              1,
-              1,
-              1
-            ]
-          },
-          "provenance": {
-            "primitive": "Slice",
-            "params": [],
-            "passes": []
-          }
+          "operands": ["r19"],
+          "results": ["r23"],
+          "attrs": {"start": [0, 0, 0, 0], "stop": [1, 1, 4, 16], "strides": [1, 1, 1, 1]},
+          "provenance": {"primitive": "Slice", "params": [], "passes": []}
+        },
+        {
+          "id": "rop15",
+          "kind": "mlx.Squeeze",
+          "operands": ["r23"],
+          "results": ["r24"],
+          "attrs": {"axes": [1]},
+          "provenance": {"primitive": "Squeeze", "params": [], "passes": []}
+        },
+        {
+          "id": "rop16",
+          "kind": "mlx.Slice",
+          "operands": ["r22"],
+          "results": ["r25"],
+          "attrs": {"start": [0, 0, 0, 0], "stop": [1, 1, 4, 16], "strides": [1, 1, 1, 1]},
+          "provenance": {"primitive": "Slice", "params": [], "passes": []}
+        },
+        {
+          "id": "rop17",
+          "kind": "mlx.Squeeze",
+          "operands": ["r25"],
+          "results": ["r26"],
+          "attrs": {"axes": [1]},
+          "provenance": {"primitive": "Squeeze", "params": [], "passes": []}
+        },
+        {
+          "id": "rop18",
+          "kind": "mlx.Slice",
+          "operands": ["r2"],
+          "results": ["r27"],
+          "attrs": {"start": [0, 0, 0, 0], "stop": [1, 1, 4, 16], "strides": [1, 1, 1, 1]},
+          "provenance": {"primitive": "Slice", "params": [], "passes": []}
+        },
+        {
+          "id": "rop19",
+          "kind": "mlx.Squeeze",
+          "operands": ["r27"],
+          "results": ["r28"],
+          "attrs": {"axes": [1]},
+          "provenance": {"primitive": "Squeeze", "params": [], "passes": []}
+        },
+        {
+          "id": "rop20",
+          "kind": "mlx.Slice",
+          "operands": ["r16"],
+          "results": ["r29"],
+          "attrs": {"start": [0, 0, 0], "stop": [1, 1, 4], "strides": [1, 1, 1]},
+          "provenance": {"primitive": "Slice", "params": [], "passes": []}
+        },
+        {
+          "id": "rop21",
+          "kind": "mlx.Squeeze",
+          "operands": ["r29"],
+          "results": ["r30"],
+          "attrs": {"axes": [1]},
+          "provenance": {"primitive": "Squeeze", "params": [], "passes": []}
+        },
+        {
+          "id": "rop22",
+          "kind": "mlx.Slice",
+          "operands": ["r9"],
+          "results": ["r31"],
+          "attrs": {"start": [0, 0, 0], "stop": [1, 1, 4], "strides": [1, 1, 1]},
+          "provenance": {"primitive": "Slice", "params": [], "passes": []}
+        },
+        {
+          "id": "rop23",
+          "kind": "mlx.Squeeze",
+          "operands": ["r31"],
+          "results": ["r32"],
+          "attrs": {"axes": [1]},
+          "provenance": {"primitive": "Squeeze", "params": [], "passes": []}
+        },
+        {
+          "id": "rop24",
+          "kind": "mlx.ExpandDims",
+          "operands": ["r30"],
+          "results": ["r33"],
+          "attrs": {"axes": [2, 3]},
+          "provenance": {"primitive": "ExpandDims", "params": [], "passes": []}
+        },
+        {
+          "id": "rop25",
+          "kind": "mlx.Multiply",
+          "operands": ["r7", "r33"],
+          "results": ["r34"],
+          "attrs": {},
+          "provenance": {"primitive": "Multiply", "params": [], "passes": []}
+        },
+        {
+          "id": "rop26",
+          "kind": "mlx.ExpandDims",
+          "operands": ["r26"],
+          "results": ["r35"],
+          "attrs": {"axes": [2]},
+          "provenance": {"primitive": "ExpandDims", "params": [], "passes": []}
+        },
+        {
+          "id": "rop27",
+          "kind": "mlx.Multiply",
+          "operands": ["r34", "r35"],
+          "results": ["r36"],
+          "attrs": {},
+          "provenance": {"primitive": "Multiply", "params": [], "passes": []}
+        },
+        {
+          "id": "rop28",
+          "kind": "mlx.Reduce",
+          "operands": ["r36"],
+          "results": ["r37"],
+          "attrs": {"reduce_type": "sum", "axes": [3], "keepdims": false},
+          "provenance": {"primitive": "Reduce", "params": [], "passes": []}
+        },
+        {
+          "id": "rop29",
+          "kind": "mlx.Subtract",
+          "operands": ["r28", "r37"],
+          "results": ["r38"],
+          "attrs": {},
+          "provenance": {"primitive": "Subtract", "params": [], "passes": []}
+        },
+        {
+          "id": "rop30",
+          "kind": "mlx.ExpandDims",
+          "operands": ["r32"],
+          "results": ["r39"],
+          "attrs": {"axes": [2]},
+          "provenance": {"primitive": "ExpandDims", "params": [], "passes": []}
+        },
+        {
+          "id": "rop31",
+          "kind": "mlx.Multiply",
+          "operands": ["r38", "r39"],
+          "results": ["r40"],
+          "attrs": {},
+          "provenance": {"primitive": "Multiply", "params": [], "passes": []}
+        },
+        {
+          "id": "rop32",
+          "kind": "mlx.ExpandDims",
+          "operands": ["r40"],
+          "results": ["r41"],
+          "attrs": {"axes": [3]},
+          "provenance": {"primitive": "ExpandDims", "params": [], "passes": []}
+        },
+        {
+          "id": "rop33",
+          "kind": "mlx.Multiply",
+          "operands": ["r35", "r41"],
+          "results": ["r42"],
+          "attrs": {},
+          "provenance": {"primitive": "Multiply", "params": [], "passes": []}
+        },
+        {
+          "id": "rop34",
+          "kind": "mlx.Add",
+          "operands": ["r34", "r42"],
+          "results": ["r43"],
+          "attrs": {},
+          "provenance": {"primitive": "Add", "params": [], "passes": []}
+        },
+        {
+          "id": "rop35",
+          "kind": "mlx.ExpandDims",
+          "operands": ["r24"],
+          "results": ["r44"],
+          "attrs": {"axes": [2]},
+          "provenance": {"primitive": "ExpandDims", "params": [], "passes": []}
+        },
+        {
+          "id": "rop36",
+          "kind": "mlx.Multiply",
+          "operands": ["r43", "r44"],
+          "results": ["r45"],
+          "attrs": {},
+          "provenance": {"primitive": "Multiply", "params": [], "passes": []}
+        },
+        {
+          "id": "rop37",
+          "kind": "mlx.Reduce",
+          "operands": ["r45"],
+          "results": ["r46"],
+          "attrs": {"reduce_type": "sum", "axes": [3], "keepdims": false},
+          "provenance": {"primitive": "Reduce", "params": [], "passes": []}
+        },
+        {
+          "id": "rop38",
+          "kind": "mlx.ExpandDims",
+          "operands": ["r46"],
+          "results": ["r47"],
+          "attrs": {"axes": [1]},
+          "provenance": {"primitive": "ExpandDims", "params": [], "passes": []}
         }
       ]
     }
