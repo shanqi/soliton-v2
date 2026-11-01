@@ -128,6 +128,24 @@ def test_bad_arguments_are_refused():
     assert proc.returncode == 2 and "give a model package or --probe" in proc.stdout
 
 
+def test_plan_rows_without_a_cost_are_kept(tmp_path, monkeypatch):
+    """The driver omits a cost Core ML does not estimate; such rows count as operations, not errors."""
+    from soliton_harness import hardware, placement
+    from soliton_harness.probes import coreml
+
+    def fake_command(*argv):
+        out = pathlib.Path(argv[argv.index("--out") + 1])
+        out.write_text(json.dumps([{"op": "ios18.conv", "preferred": "ne", "supported": ["cpu", "ne"], "cost": 3.0},
+                                   {"op": "ios18.reshape", "preferred": "ne", "supported": ["cpu", "ne"]}]))
+        return ""
+
+    monkeypatch.setattr(hardware, "command", fake_command)
+    monkeypatch.setattr(hardware, "driver_path", lambda: pathlib.Path("driver"))
+    rows = placement.planned_rows(tmp_path / "model.mlmodelc")
+    assert [r["op"] for r in rows] == ["conv", "reshape"] and rows[1]["cost"] is None
+    assert coreml.planned_residency(rows) == {"neural_engine": 1.0}
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")
 def test_a_named_function_gets_its_own_plan(tmp_path):
     """The plan of a function other than the package's default one (coremltools only plans the default)."""

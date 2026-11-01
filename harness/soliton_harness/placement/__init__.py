@@ -75,7 +75,9 @@ def planned_rows(compiled, function=None, units="cpuAndNeuralEngine"):
         hardware.command(str(hardware.driver_path()), "plan", "--model", str(compiled), "--units", units,
                          "--out", str(out), *(["--function", function] if function else []))
         rows = json.loads(out.read_text(encoding="utf-8"))
-    return [{**row, "op": row["op"].split(".")[-1]} for row in rows]
+    # the driver omits a cost that Core ML does not estimate; planned_residency then counts operations
+    return [dict(op=row["op"].split(".")[-1], preferred=row["preferred"], supported=row.get("supported", []),
+                 cost=row.get("cost")) for row in rows]
 
 
 def traced_run(driver, compiled, name, units, iterations, folder, function=None):
