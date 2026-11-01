@@ -7,7 +7,7 @@
 
 Build, from the MLX 4-bit checkpoint `mlx-community/Qwen3.8-27B-4bit`, a Soliton bundle that runs the
 text model with the checkpoint's **exact** weights entirely on the Neural Engine of the reference
-machine (Apple M5, 24 GB, macOS 27.0.1), and prove it: placement verdict `ne_verified` for every
+machine (Apple M5, 24 GB, macOS 27.0.1 or later), and prove it: placement verdict `ne_verified` for every
 function, same-weights parity against MLX in reference mode, and harness measurements against MLX on
 the GPU. The plan is `knowledge/docs/01-first-target.md`.
 
@@ -52,7 +52,7 @@ locally, `knowledge/kb/` for new pages and experiment records only (never commit
 
 | Metric | Direction | Gate |
 |---|---|---|
-| decode tok/s (W1, W6) | maximize | reported with interval and verdict vs `mlx/gpu`; ≥ the floor set at M0 exit *(frozen at M0 exit)* |
+| decode tok/s (W1, W6) | maximize | reported with interval and verdict vs `mlx/gpu`; no floor: `exact` is the correctness milestone, and performance gates start with native 4-bit (ADR-028) |
 | TTFT (W2, W3) | minimize | reported with interval and verdict vs `mlx/gpu` |
 | cost-model residual per function | — | within ±20% |
 | fixed call overhead share | minimize | ≤ 5% of the decode step |

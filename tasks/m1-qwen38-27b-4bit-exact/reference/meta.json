@@ -7,6 +7,6 @@
     {"name": "qwen3.5-9b-4bit", "repo": null, "revision": null}
   ],
   "tools": {"python": "3.13", "mlx": "0.32.4", "mlx-lm": "0.32.2", "coremltools": "9.0",
-            "macos": "27.0.1 (26A434)", "xcode": "27.2 (27B52)"},
+            "macos": "27.0.1 or later (verified: 27.0.1 26A434, 27.2 26B123)", "xcode": "27.2 (27B52)"},
   "datasets": {"calibration": null, "parity": null, "long_context": null, "oracle_prompts": null}
 }

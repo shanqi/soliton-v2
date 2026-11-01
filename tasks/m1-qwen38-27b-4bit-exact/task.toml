@@ -5,7 +5,7 @@
 [task]
 id = "m1-qwen38-27b-4bit-exact"
 backend = "coreml"
-required_device = { chip = "Apple M5", memory_gb = 24, os_build = "26A434" }
+required_device = { chip = "Apple M5", memory_gb = 24, min_os = "27.0.1" }   # or later; records carry the build
 
 # --- bring-up ladder: each rung is converted, then judged on its own bundle -------------------------
 [[check]]
