@@ -51,12 +51,11 @@ def _constant(value, weights, symbols, where):
 def instance_weights(module, name, instance, weights):
     """The weights as seen by instance `instance` of the template whose function is `name`: each constant's weight is
     a slot of the template's first instance, rebound to the weight `instance` binds to that slot."""
-    template = next((t for t in module.templates if t.function == name), None)
-    inst = next((i for i in template.instances if i.name == instance), None) if template else None
-    if inst is None:
-        raise InterpError(f"{name}: no template instance {instance!r}")
-    slot_of = {w: slot for slot, w in template.instances[0].bindings.items()}
-    return {**weights, **{w: weights[inst.bindings[slot]] for w, slot in slot_of.items()}}
+    try:
+        rebinding = module.rebinding(name, instance)
+    except KeyError as e:
+        raise InterpError(e.args[0]) from None
+    return {**weights, **{w: weights[bound] for w, bound in rebinding.items()}}
 
 
 def run(module, name, inputs, weights=None, composites="reference", symbols=None, instance=None):

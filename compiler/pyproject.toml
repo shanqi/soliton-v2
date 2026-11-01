@@ -23,6 +23,7 @@ dev = ["pytest>=9.2,<10", "jsonschema>=4.26,<5", "pyyaml>=6.0,<7", "ruff==0.17.3
 # Subcommands of `soliton` (the command itself is the harness's, soliton_harness.cli).
 [project.entry-points."soliton.commands"]
 author = "soliton.cli:add_author"
+trace = "soliton.cli:add_trace"
 models = "soliton.cli:add_models"
 
 [tool.setuptools.packages.find]

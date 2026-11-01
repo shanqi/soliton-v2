@@ -22,11 +22,12 @@ class MarkerError(RuntimeError):
 
 
 @contextlib.contextmanager
-def capture():
-    """Marked calls record markers while this is active; compile must be off, or compiled helpers hide them, and it
-    is enabled again when the outermost capture ends. A marked output evaluated during capture is NaN."""
+def capture(record=True):
+    """Compile is off while this is active, or compiled helpers would hide the graph, and on again when the outermost
+    capture ends. With `record`, marked calls record markers (a marked output evaluated during capture is NaN);
+    without, they run the stock function, as a composite's reference trace needs."""
     mx.disable_compile()
-    _capture.append(True)
+    _capture.append(record)
     try:
         yield
     finally:
@@ -36,7 +37,7 @@ def capture():
 
 
 def capturing():
-    return bool(_capture)
+    return bool(_capture) and _capture[-1]
 
 
 @dataclass

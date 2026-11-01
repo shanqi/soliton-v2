@@ -130,3 +130,12 @@ class Module:
 
     def weight(self, id):
         return next(w for w in self.weights if w.id == id)
+
+    def rebinding(self, name, instance):
+        """{weight id: weight id} that runs template function `name` as `instance`: the function is written with its
+        template's first instance's weights, each standing for a slot; KeyError when there is no such instance."""
+        template = next((t for t in self.templates if t.function == name), None)
+        inst = next((i for i in template.instances if i.name == instance), None) if template else None
+        if inst is None:
+            raise KeyError(f"{name}: no template instance {instance!r}")
+        return {w: inst.bindings[slot] for slot, w in template.instances[0].bindings.items()}

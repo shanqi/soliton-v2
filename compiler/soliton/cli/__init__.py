@@ -1,5 +1,6 @@
 """The compiler's `soliton` subcommands, registered under the `soliton.commands` entry points (compiler/pyproject.toml):
-`soliton author` (stage 1 of 02-workflow.md) and `soliton models`."""
+`soliton author` and `soliton trace` (stages 1 and 2 of 02-workflow.md) and `soliton models`."""
+import argparse
 import os
 import pathlib
 import re
@@ -71,6 +72,43 @@ def author(args):
     print(f"overrides: {', '.join(o['name'] for o in spec.overrides) or 'none'}; markers: "
           f"{', '.join(m['composite'] for m in spec.markers) or 'none'}; modes: {', '.join(spec.fidelity_modes)}")
     print(f"wrote {args.work / 'authored'}")
+    return 0
+
+
+def shape(text):
+    """ENTRY=S or ENTRY=S,T (for example decode=1,8192 or head=1) as (entry, S, T)."""
+    entry, _, dims = text.partition("=")
+    try:
+        numbers = [int(d) for d in dims.split(",")]
+    except ValueError:
+        numbers = []
+    if not entry or len(numbers) not in (1, 2) or min(numbers) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not ENTRY=S or ENTRY=S,T")
+    return entry, numbers[0], numbers[1] if len(numbers) == 2 else None
+
+
+def add_trace(subparsers):
+    p = subparsers.add_parser("trace", help="trace the authored model into traced/: block templates per entry point "
+                                            "and shape, the head, the weight index and goldens")
+    p.add_argument("checkpoint", help="the checkpoint authored into the workspace (a directory or a cached repo id)")
+    p.add_argument("-w", "--work", type=pathlib.Path, required=True, help="the conversion's workspace directory")
+    p.add_argument("--shape", type=shape, action="append", metavar="ENTRY=S[,T]",
+                   help="trace this entry point at this shape instead of the spec's (repeatable)")
+    p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="the device MLX traces on")
+    p.add_argument("--no-check", action="store_true", help="skip replaying each template and the head against MLX")
+    p.set_defaults(handler=trace)
+
+
+def trace(args):
+    from soliton import models  # noqa: F401
+    from soliton.trace import stage
+
+    try:
+        stage.trace(checkpoint_directory(args.checkpoint), args.work, args.shape, args.device, not args.no_check)
+    except (OSError, ValueError, LookupError, RuntimeError) as e:
+        print(f"soliton trace: {e}", file=sys.stderr)
+        return 1
+    print(f"wrote {args.work / 'traced'}")
     return 0
 
 

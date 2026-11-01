@@ -1,8 +1,14 @@
 """Configs for the qwen3_5 package tests: the tiny random model (the 27B's 3:1 DeltaNet head ratio at 4 layers and
-256 hidden) and the real checkpoints' config.json files in configs/ (public, Apache-2.0)."""
+256 hidden), written as a checkpoint when a test needs one, and the real checkpoints' config.json files in configs/
+(public, Apache-2.0)."""
 import copy
 import json
 import pathlib
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx.utils import tree_flatten
+from mlx_lm.models import qwen3_5
 
 CONFIGS = pathlib.Path(__file__).resolve().parent / "configs"
 
@@ -34,3 +40,25 @@ def real(name):
 
 
 REAL = sorted(p.stem for p in CONFIGS.glob("*.json"))
+
+
+def write_tiny(directory, dtype=mx.float32, quantized=True, **text):
+    """The tiny random model, quantized to 4 bits or not, saved as mlx-lm saves a checkpoint (its parameter names, its
+    config with `text` changed), with stand-in host files. Returns the directory."""
+    config = tiny()
+    config["text_config"].update(text)
+    if not quantized:
+        del config["quantization"]
+    mx.random.seed(0)
+    model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(config))
+    if quantized:
+        nn.quantize(model, group_size=64, bits=4)
+    if dtype != mx.float32:
+        model.set_dtype(dtype)
+    directory = pathlib.Path(directory)
+    mx.save_safetensors(str(directory / "model.safetensors"), dict(tree_flatten(model.parameters())))
+    (directory / "config.json").write_text(json.dumps(config))
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        (directory / name).write_text("{}")
+    (directory / "chat_template.jinja").write_text("{{ messages }}")
+    return directory

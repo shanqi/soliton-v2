@@ -36,7 +36,8 @@ MODULES = {
     "soliton": {
         "soliton": ({"*", "soliton_runtime"}, {"*"}),
         "soliton.cli": ({"*", "soliton_runtime"}, {"*"}),
-        "soliton.models": ({"soliton.authoring", "soliton.trace.markers"}, {"mlx", "mlx_lm"}),
+        "soliton.models": ({"soliton.authoring", "soliton.trace.markers", "soliton.trace.plan", "soliton.trace.shims",
+                            "soliton.trace.capture"}, {"mlx", "mlx_lm"}),
         "soliton.authoring": ({"soliton.ir"}, {"mlx"}),
         "soliton.trace": ({"soliton.authoring", "soliton.ir"}, {"mlx", "mlx_lm"}),
         "soliton.ir": (set(), {"numpy"}),
