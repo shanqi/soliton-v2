@@ -360,6 +360,40 @@ def test_a_device_op_that_reads_an_integer_state_is_refused():
         partition.run(_stack(f, states=states))
 
 
+def _conv_block(written, dtype="fp32"):
+    """A block with one state: its device ops make the next value from the hidden alone (`written`), which the hidden
+    result also reads, or the state passes through as is; either way no op reads the state."""
+    values = [ir.Value("h", (1, 4, 1, 1), "fp32", "bc1s"), ir.Value("st", (1, 4, 1, 1), dtype, "bc1s"),
+              ir.Value("nst", (1, 4, 1, 1), "fp32", "bc1s"), ir.Value("out", (1, 4, 1, 1), "fp32", "bc1s")]
+    ops = [ir.Op("op0", "ne.mul", ["h", "h"], ["nst"]), ir.Op("op1", "ne.add", ["h", "nst"], ["out"])]
+    f = _block(values, ops, [ir.Port("h", "hidden"), ir.Port("st", "conv", "conv[0]")],
+               [ir.Port("out", "hidden_out"), ir.Port("nst" if written else "st", "conv_out", "conv[0]")], ["conv[0]"])
+    return _stack(f, states=[ir.StateDecl(f"conv[{L}]", "conv", (1, 4, 1, 1), dtype, "fixed", "overwrite")
+                             for L in (0, 1)])
+
+
+@pytest.mark.parametrize("written", [True, False])
+def test_a_segment_takes_the_states_its_device_ops_write_and_the_program_the_rest(written):
+    """A state the device writes but does not read is still the segment's (a Core ML state is an input too); one that
+    passes through as is stays in the program, which returns its own argument."""
+    before = _conv_block(written)
+    after = partition.run(before)
+    segment = after.function("segment")
+    assert [p.role for p in segment.args] == (["hidden", "conv"] if written else ["hidden"])
+    assert [p.role for p in segment.results] == (["hidden_out", "conv_out"] if written else ["hidden_out"])
+    assert ir.verify(precision.run(after)) == [], ir.verify(precision.run(after))
+    assert_runs_the_blocks(before, after, {}, "decode")
+
+
+def test_an_integer_state_that_passes_through_stays_in_the_program():
+    after = partition.run(_conv_block(False, "int8"))
+    assert [p.role for p in after.function("segment").args] == ["hidden"]
+    assert ir.verify(precision.run(after)) == [], ir.verify(precision.run(after))
+    program = after.function("decode")
+    kept = {p.state: p.value for p in program.args if p.state is not None}
+    assert {p.state: p.value for p in program.results if p.state is not None} == kept
+
+
 @pytest.mark.parametrize("case", ["mlx_host_work", "host_reads_hidden", "device_reads_an_integer_result"])
 def test_host_work_the_programs_cannot_hold_is_refused(case):
     h, out = ir.Value("h", (1, 4, 1, 1), "fp32", "bc1s"), ir.Value("out", (1, 4, 1, 1), "fp32", "bc1s")
@@ -402,22 +436,32 @@ def test_entry_points_that_disagree_on_a_shared_state_are_refused(traced):
         stage.shared_states({"decode": decode, "prefill": prefill})
 
 
-def test_kv_buffers_agree_within_a_capacity_and_the_others_across_all(traced):
-    """A bucketed state's shape may differ between KV capacities; its dtype and scale may not, nor a fixed state's
-    shape."""
+def test_kv_buffers_follow_their_capacity_and_agree_on_the_rest(traced):
+    """A bucketed state's last axis is each module's KV capacity; the rest of its shape, its dtype and its scale agree
+    across capacities (a bucket migration copies into the next bucket's buffer); a fixed state agrees whole."""
     decode, prefill = lowered(traced["decode"][0]), lowered(traced["prefill"][0])
     trace = {**decode.metadata["trace"], "capacity": 2 * decode.metadata["trace"]["capacity"]}
     wide = dataclasses.replace(decode, metadata={**decode.metadata, "trace": trace})
 
-    def widened(**change):
-        return [dataclasses.replace(s, shape=s.shape[:-1] + (2 * s.shape[-1],), **change) if s.capacity == "bucketed"
-                else s for s in decode.states]
+    def kv(shape, module=decode, **change):
+        return [dataclasses.replace(s, shape=shape(s.shape), **change) if s.capacity == "bucketed" else s
+                for s in module.states]
 
-    wide.states = widened()
-    assert {s.capacity for s in wide.states} == {"bucketed", "fixed"}
+    def double(x):
+        return (*x[:-1], 2 * x[-1])
+
+    wide.states = kv(double)
     stage.shared_states({"decode": decode, "prefill": prefill, "wide": wide})
-    for states in (widened(dtype="bf16"), widened(scale=2.0),
-                   [dataclasses.replace(s, shape=(*s.shape, 1)) if s.capacity == "fixed" else s for s in widened()]):
-        wide.states = states
+    cases = {"dtype": ("wide", kv(double, dtype="bf16")), "scale": ("wide", kv(double, scale=2.0)),
+             "channels": ("wide", kv(lambda x: (x[0], x[1] // 2, *x[2:-1], 2 * x[-1]))),
+             "capacity on another axis": ("wide", kv(lambda x: (*x[:-2], 2 * x[-1], x[-2]))),
+             "the other capacity's buffers": ("wide", decode.states),
+             "a fixed state": ("wide", [dataclasses.replace(s, shape=(*s.shape, 1)) if s.capacity == "fixed" else s
+                                        for s in kv(double)]),
+             "one capacity": ("prefill", kv(lambda x: (x[0], x[1] // 2, *x[2:]), prefill))}
+    for case, (which, states) in cases.items():
+        modules = {"decode": decode, "prefill": prefill, "wide": dataclasses.replace(wide, states=kv(double))}
+        modules[which] = dataclasses.replace(modules[which], states=states)
         with pytest.raises(ValueError, match="disagree on the states they share"):
-            stage.shared_states({"decode": decode, "prefill": prefill, "wide": wide})
+            stage.shared_states(modules)
+            pytest.fail(case)

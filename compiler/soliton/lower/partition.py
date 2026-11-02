@@ -11,9 +11,10 @@ periods and the step program that runs them.
   is computed once per step and handed to every segment that reads it; one that reads a block's own state is computed
   for that block. A host op that reads device values (the KV store), or another such op's results, runs after the
   calls, and a segment returns the device values in its place. A segment takes a block's state only when its device
-  ops read it or it returns it as is. Refused, each with the reason: an `mlx.*` op over host values alone (work a host
-  op should do, P3), a host op that reads the hidden rows, a device op that reads an integer (a host value or a
-  state), and a float argument that is neither the hidden nor a state.
+  ops read it or make its next value (a Core ML state is an input too); one that only host work touches, or that
+  passes through as is, stays in the program. Refused, each with the reason: an `mlx.*` op over host values alone
+  (work a host op should do, P3), a host op that reads the hidden rows, a device op that reads an integer (a host
+  value or a state), and a float argument that is neither the hidden nor a state.
 - The step program is a function of the module's entry kind: the stack's arguments (hidden, the position and lengths
   the host reads, every block's states) and results (hidden and every next state), its ops the host work before the
   calls, one `host.predict` call per segment in order, then the host work after them, so the calls are consecutive.
@@ -96,9 +97,9 @@ class Block:
             if any((o in self.held or o in states) and self.values[o].dtype in INTEGERS for o in op.operands):
                 raise ValueError(f"{where}: device op {op.id} ({op.kind}) reads an integer; the Neural Engine takes "
                                  "float inputs that host ops make")
-        # the arguments a segment takes: what its device ops read and what it returns as is (a state only host work
-        # reads stays in the program)
-        self.on_device = {o for op in self.device for o in op.operands} | {p.value for p in self.f.results}
+        written = {p.state for p in self.f.results if p.state is not None and p.value in made}
+        self.on_device = {o for op in self.device for o in op.operands} | \
+            {p.value for p in self.f.args if p.state in written}       # the arguments a segment takes
         self.needs = list(dict.fromkeys(o for op in self.device for o in op.operands if o in self.held))
         self.exports = list(dict.fromkeys(o for op in self.post for o in op.operands if o in made))
 
@@ -179,7 +180,7 @@ def segment(group, name):
         for p in b.f.results:
             if p.role == "hidden_out":
                 hidden = m[p.value]
-            elif p.value not in b.held:
+            elif p.value not in b.held and p.value in m:    # not a state passed through unread
                 results.append(ir.Port(m[p.value], p.role, b.state(p.state)))
                 result_src.append(("state", j, p.role))
         for o in b.exports:                             # what the host's work after the calls reads
@@ -390,9 +391,10 @@ def _program(module, groups, built, entry):
     results.append(ir.Port(h, "hidden_out"))
     for b in (b for g in groups for b in g):
         for q in b.f.results:
-            if q.state is not None:                     # from a call, from host work after the calls, or before
+            if q.state is not None:                     # from a call, from host work after or before them, or as is
+                arg = next((a for a in b.f.args if a.value == q.value), None)
                 out = state_results.get((b.L, q.role)) or p.local.get((b.L, q.value)) or \
-                    p.computed.get(b.keys.get(q.value))
+                    p.computed.get(b.keys.get(q.value)) or (state_args[b.L, arg.role] if arg else None)
                 results.append(ir.Port(out, q.role, b.state(q.state)))
     states = list(dict.fromkeys(q.state for q in (*args, *results) if q.state is not None))
     return ir.Function(entry, entry, args, results, states, list(p.values.values()), p.ops)
