@@ -12,7 +12,7 @@ periods and the step program that runs them.
   for that block. A host op that reads device values (the KV store), or another such op's results, runs after the
   calls, and a segment returns the device values in its place. A segment takes a block's state only when its device
   ops read it or make its next value (a Core ML state is an input too); one that only host work touches, or that
-  passes through as is, stays in the program. Refused, each with the reason: an `mlx.*` op over host values alone
+  passes through unread, stays in the program. Refused, each with the reason: an `mlx.*` op over host values alone
   (work a host op should do, P3), a host op that reads the hidden rows, a device op that reads an integer (a host
   value or a state), and a float argument that is neither the hidden nor a state.
 - The step program is a function of the module's entry kind: the stack's arguments (hidden, the position and lengths
