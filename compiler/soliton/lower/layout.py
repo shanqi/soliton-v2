@@ -1,0 +1,300 @@
+"""P6 `layout_bc1s` (05-ir-and-passes.md, Layout rules): the semantic ops rewritten as Neural Engine ops (`ne.*`) over
+BC1S values, converting each function's layout once, at its boundary.
+
+| Standard (traced) value | BC1S value (`layout`) | form |
+|---|---|---|
+| rows (B, S, C) | (B, C, 1, S), `bc1s` | rows |
+| per-head (B, S, H, D) | (B, H, D, S), `bc1s_heads`: a channel split, so no data moves | rows |
+| per-head (B, H, S, D) | the same (B, H, D, S) | heads |
+
+Both per-head standard layouts map to one BC1S value, so the transposes between them vanish; a reshape between rows
+and per-head values is a channel reshape, a split on the last axis a channel or head-dimension slice. Projections
+become 1×1 convs whose weights are declared (O, I, 1, 1) (fp16 weights; `exact` affine ones keep their op until the
+decomposition lands); norms reduce over channels or a head's dimension; RoPE rotates a head's dimension with the
+host's (1, 1, dims, S) tables as they come.
+
+Ops a later pass lowers (attention P7, KV writes P8, the recurrence and the causal conv P8b) and anything this pass
+does not know keep their standard values, behind explicit bridges (`ne.transpose`, `ne.reshape`) that those passes
+absorb; a lowered op bridges a standard operand in when its layout is unambiguous (rows, or the form another operand
+gives). The hidden argument and result become `bc1s` ports; every other port keeps its layout. The check is fp32
+tolerance: the norms compute x · rsqrt(m) where the semantic ops compute x / √m."""
+from soliton import ir
+
+from .rewrite import consistent, stamp, substitute
+
+PASS = "P6"
+BC1S, HEADS = "bc1s", "bc1s_heads"
+ROWS, HEADS_FIRST = "rows", "heads"
+BINARY = {"mlx.Add": "ne.add", "mlx.Subtract": "ne.sub", "mlx.Multiply": "ne.mul", "mlx.Divide": "ne.real_div",
+          "mlx.Maximum": "ne.maximum", "mlx.Minimum": "ne.minimum", "soliton.residual_add": "ne.add"}
+UNARY = {"mlx.Sigmoid": "ne.sigmoid", "mlx.Exp": "ne.exp", "mlx.Log": "ne.log", "mlx.Sqrt": "ne.sqrt",
+         "mlx.Rsqrt": "ne.rsqrt", "mlx.Tanh": "ne.tanh"}
+TO_BC = {(BC1S, ROWS): [0, 2, 1], (HEADS, ROWS): [0, 2, 3, 1], (HEADS, HEADS_FIRST): [0, 1, 3, 2]}
+TO_STD = {(BC1S, ROWS): [0, 2, 1], (HEADS, ROWS): [0, 3, 1, 2], (HEADS, HEADS_FIRST): [0, 1, 3, 2]}
+
+
+def bc_shape(shape, kind, form=ROWS):
+    """The BC1S shape of a standard shape."""
+    if kind == BC1S:
+        b, s, c = shape
+        return (b, c, 1, s)
+    if form == ROWS:
+        b, s, h, d = shape
+    else:
+        b, h, s, d = shape
+    return (b, h, d, s)
+
+
+class Lowering:
+    def __init__(self, f):
+        self.f, self.values = f, {v.id: v for v in f.values}
+        self.ops, self.bc, self.pending, self.n = [], {}, set(), 0
+
+    # -- values and ops
+    def new(self, shape, dtype, layout, hint):
+        self.n += 1
+        v = ir.Value(f"{hint}.p6.{self.n}", tuple(shape), dtype, layout)
+        self.values[v.id] = v
+        return v.id
+
+    def one(self, kind, operands, attrs, origin, layout=BC1S):
+        """One ne op over `operands`, its result typed by the rule; returns the result id."""
+        ((shape, dtype),) = ir.infer(kind, [self.values[o] for o in operands], attrs)
+        out = self.new(shape, dtype, layout, origin.id)
+        self.ops.append(stamp(ir.Op(f"{origin.id}.p6.{self.n}", kind, list(operands), [out], attrs,
+                                    {"params": origin.provenance.get("params", []),
+                                     "passes": list(origin.provenance.get("passes", [])),
+                                     **({"primitive": origin.provenance["primitive"]}
+                                        if "primitive" in origin.provenance else {})}), PASS))
+        return out
+
+    def const(self, x, dtype, origin):
+        self.n += 1
+        v = ir.Value(f"{origin.id}.p6c.{self.n}", (), dtype, const={"inline": x})
+        self.values[v.id] = v
+        return v.id
+
+    def weight_as(self, vid, shape):
+        """Weight constant vid declared in `shape`, its consumer's layout of the stored array."""
+        v = self.values[vid]
+        self.n += 1
+        out = ir.Value(f"{vid}.p6w.{self.n}", tuple(shape), v.dtype, BC1S, v.role, v.const)
+        self.values[out.id] = out
+        return out.id
+
+    # -- layouts
+    def get(self, vid, kind, form=None):
+        """vid's BC1S value in `kind` (and `form`), bridged from its standard value when that is unambiguous: rows of
+        rank 3, or a per-head value whose form is given. None otherwise."""
+        if vid in self.bc:
+            bc, k, f = self.bc[vid]
+            return bc if k == kind and (form is None or f == form) else None
+        v = self.values[vid]
+        rank = {BC1S: 3, HEADS: 4}[kind]
+        if v.const is not None or len(v.shape) != rank or (kind == HEADS and form is None):
+            return None
+        form = form or ROWS
+        origin = ir.Op(f"{vid}.in", "", [], [], {}, {"params": [], "passes": []})
+        moved = self.one("ne.transpose", [vid], {"perm": TO_BC[kind, form]}, origin, "std" if kind == BC1S else HEADS)
+        out = self.one("ne.reshape", [moved], {"shape": list(bc_shape(v.shape, BC1S))}, origin) if kind == BC1S \
+            else moved
+        self.bc[vid] = (out, kind, form)
+        return out
+
+    def define(self, vid, bc, kind, form=ROWS):
+        """vid, a standard value, is computed as bc; a reader that needs vid itself gets a bridge back."""
+        self.bc[vid] = (bc, kind, form)
+        self.pending.add(vid)
+
+    def back(self, vid):
+        """Define the standard value vid from its BC1S value."""
+        bc, kind, form = self.bc[vid]
+        v = self.values[vid]
+        if kind == BC1S:
+            b, s, c = v.shape
+            origin = ir.Op(f"{vid}.out", "", [], [], {}, {"params": [], "passes": []})
+            bc = self.one("ne.reshape", [bc], {"shape": [b, c, s]}, origin, "std")
+        self.ops.append(stamp(ir.Op(f"{vid}.std", "ne.transpose", [bc], [vid], {"perm": TO_STD[kind, form]},
+                                    {"params": [], "passes": []}), PASS))
+        self.pending.discard(vid)
+
+    def standard(self, vids):
+        for v in vids:
+            if v in self.pending:
+                self.back(v)
+
+    # -- the rules
+    def lower(self, op):
+        k, ops, values = op.kind, op.operands, self.values
+        dense = all(values[o].dtype != "uint32" for o in ops if values[o].weight is not None)
+        if k == "soliton.linear" and len(ops) == 2 and dense:
+            x = self.get(ops[0], BC1S)
+            if x is None:
+                return False
+            o, i = values[ops[1]].shape
+            self.define(op.results[0], self.one("ne.conv1x1", [x, self.weight_as(ops[1], (o, i, 1, 1))], {}, op),
+                        BC1S)
+            return True
+        if k == "soliton.glu_mlp" and dense:
+            x = self.get(ops[0], BC1S)
+            if x is None:
+                return False
+            gate, up, down = (self.weight_as(w, (*values[w].shape, 1, 1)) for w in ops[1:])
+            act = self.one("ne.silu", [self.one("ne.conv1x1", [x, gate], {}, op)], {}, op)
+            product = self.one("ne.mul", [act, self.one("ne.conv1x1", [x, up], {}, op)], {}, op)
+            self.define(op.results[0], self.one("ne.conv1x1", [product, down], {}, op), BC1S)
+            return True
+        if k in ("soliton.rms_norm", "soliton.l2_norm"):
+            rank = len(values[ops[0]].shape)
+            kind = BC1S if rank == 3 else HEADS
+            form = self.bc[ops[0]][2] if ops[0] in self.bc else None
+            x = self.get(ops[0], kind, form)
+            if x is None:
+                return False
+            axis = 1 if kind == BC1S else 2
+            y = self.norm(x, axis, op.attrs["eps"], op, mean=k == "soliton.rms_norm", layout=kind)
+            if k == "soliton.rms_norm" and len(ops) == 2:
+                d = values[ops[1]].shape[0]
+                y = self.one("ne.mul", [y, self.weight_as(ops[1], (1, d, 1, 1) if kind == BC1S else (1, 1, d, 1))],
+                             {}, op, kind)
+            if k == "soliton.l2_norm" and op.attrs.get("scale", 1.0) != 1.0:
+                y = self.one("ne.mul", [y, self.const(op.attrs["scale"], values[ops[0]].dtype, op)], {}, op, kind)
+            self.define(op.results[0], y, kind, form or ROWS)
+            return True
+        if k == "soliton.gated_rms_norm":
+            form = next((self.bc[o][2] for o in ops[:2] if o in self.bc and self.bc[o][1] == HEADS), None)
+            y, z = (self.get(o, HEADS, form) for o in ops[:2])
+            if y is None or z is None:
+                return False
+            d = values[ops[2]].shape[0]
+            normed = self.one("ne.mul", [self.norm(y, 2, op.attrs["eps"], op, mean=True, layout=HEADS),
+                                         self.weight_as(ops[2], (1, 1, d, 1))], {}, op, HEADS)
+            gate = self.one("ne.silu", [z], {}, op, HEADS)
+            self.define(op.results[0], self.one("ne.mul", [normed, gate], {}, op, HEADS), HEADS, form)
+            return True
+        if k == "soliton.rotate":
+            x = self.get(ops[0], HEADS, HEADS_FIRST)
+            if x is None:
+                return False
+            self.define(op.results[0], self.rotate(x, ops[1], ops[2], op.attrs["dims"], op), HEADS, HEADS_FIRST)
+            return True
+        if k in BINARY or k in UNARY:
+            return self.elementwise(op)
+        if k == "mlx.Reshape":
+            return self.reshape(op)
+        if k == "mlx.Transpose" and ops[0] in self.bc and self.bc[ops[0]][1] == HEADS and \
+                list(op.attrs["axes"]) == [0, 2, 1, 3]:
+            bc, _, form = self.bc[ops[0]]
+            self.define(op.results[0], bc, HEADS, HEADS_FIRST if form == ROWS else ROWS)
+            return True
+        if k == "mlx.Split" and op.attrs["axis"] in (-1, len(values[ops[0]].shape) - 1):
+            rank = len(values[ops[0]].shape)
+            kind = BC1S if rank == 3 else HEADS
+            form = self.bc[ops[0]][2] if ops[0] in self.bc else None
+            x = self.get(ops[0], kind, form)
+            if x is None:
+                return False
+            form = self.bc[ops[0]][2]
+            axis = 1 if kind == BC1S else 2
+            bounds = [0, *op.attrs["indices"], values[ops[0]].shape[-1]]
+            full = list(self.values[x].shape)
+            for r, lo, hi in zip(op.results, bounds, bounds[1:], strict=False):
+                begin, end = [0, 0, 0, 0], list(full)
+                begin[axis], end[axis] = lo, hi
+                self.define(r, self.one("ne.slice", [x], {"begin": begin, "end": end}, op, kind), kind, form)
+            return True
+        return False
+
+    def norm(self, x, axis, eps, op, mean, layout):
+        squares = self.one("ne.mul", [x, x], {}, op, layout)
+        total = self.one("ne.reduce_mean" if mean else "ne.reduce_sum", [squares], {"axes": [axis], "keep_dims": True},
+                         op, layout)
+        shifted = self.one("ne.add", [total, self.const(eps, self.values[x].dtype, op)], {}, op, layout)
+        return self.one("ne.mul", [x, self.one("ne.rsqrt", [shifted], {}, op, layout)], {}, op, layout)
+
+    def rotate(self, x, cos, sin, dims, op):
+        """M0's rotate-half RoPE on axis 2 of (B, H, D, S), with the host's (1, 1, dims, S) tables."""
+        b, h, d, s = self.values[x].shape
+        half = dims // 2
+
+        def part(lo, hi):
+            return self.one("ne.slice", [x], {"begin": [0, 0, lo, 0], "end": [b, h, hi, s]}, op, HEADS)
+        x1, x2 = part(0, half), part(half, dims)
+        minus = self.one("ne.mul", [x2, self.const(-1.0, self.values[x].dtype, op)], {}, op, HEADS)
+        turned = self.one("ne.concat", [minus, x1], {"axis": 2}, op, HEADS)
+        head = x if dims == d else self.one("ne.concat", [x1, x2], {"axis": 2}, op, HEADS)
+        out = self.one("ne.add", [self.one("ne.mul", [head, cos], {}, op, HEADS),
+                                  self.one("ne.mul", [turned, sin], {}, op, HEADS)], {}, op, HEADS)
+        return out if dims == d else self.one("ne.concat", [out, part(dims, d)], {"axis": 2}, op, HEADS)
+
+    def elementwise(self, op):
+        """An elementwise op over values of one rank, kind and form (scalar constants aside), broadcasting as their
+        standard forms do; a standard operand joins in the others' layout."""
+        values, out_shape = self.values, tuple(self.values[op.results[0]].shape)
+        known = [self.bc[o] for o in op.operands if o in self.bc]
+        if not known or len({(k, f) for _, k, f in known}) != 1:
+            return False
+        _, kind, form = known[0]
+        operands = []
+        for o in op.operands:
+            v = values[o]
+            if v.const is not None and not v.shape:
+                operands.append(o)
+                continue
+            if len(v.shape) != len(out_shape):
+                return False
+            bc = self.get(o, kind, form)
+            if bc is None:
+                return False
+            operands.append(bc)
+        target = BINARY.get(op.kind) or UNARY[op.kind]
+        self.define(op.results[0], self.one(target, operands, {}, op, kind), kind, form)
+        return True
+
+    def reshape(self, op):
+        src, dst = tuple(self.values[op.operands[0]].shape), tuple(self.values[op.results[0]].shape)
+        if len(src) == 3 and len(dst) == 4 and src[:2] == dst[:2] and src[2] == dst[2] * dst[3]:
+            x = self.get(op.operands[0], BC1S)
+            if x is None:
+                return False
+            self.define(op.results[0], self.one("ne.reshape", [x], {"shape": list(bc_shape(dst, HEADS))}, op, HEADS),
+                        HEADS, ROWS)
+            return True
+        if len(src) == 4 and len(dst) == 3 and src[:2] == dst[:2] and dst[2] == src[2] * src[3]:
+            x = self.get(op.operands[0], HEADS, ROWS)
+            if x is None:
+                return False
+            self.define(op.results[0], self.one("ne.reshape", [x], {"shape": list(bc_shape(dst, BC1S))}, op), BC1S)
+            return True
+        return False
+
+    def run(self):
+        f, args = self.f, []
+        for p in f.args:
+            v = self.values[p.value]
+            if p.role == "hidden" and len(v.shape) == 3:
+                bc = self.new(bc_shape(v.shape, BC1S), v.dtype, BC1S, p.value)
+                args.append(ir.Port(bc, p.role, p.state))
+                self.define(p.value, bc, BC1S)
+            else:
+                args.append(p)
+        for op in f.ops:
+            if not self.lower(op):
+                self.standard(op.operands)
+                self.ops.append(op)
+        results = []
+        for p in f.results:
+            if p.role == "hidden_out" and p.value in self.bc and self.bc[p.value][1] == BC1S:
+                results.append(ir.Port(self.bc[p.value][0], p.role, p.state))
+            else:
+                self.standard([p.value])
+                results.append(p)
+        lowered = ir.Function(f.name, f.entry, args, results, f.states, list(self.values.values()), self.ops,
+                              f.regions)
+        return substitute(lowered, lowered.ops, {})
+
+
+def run(module):
+    """P6 over every function of the module but the composites' reference functions."""
+    references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
+    return consistent(module, [f if f.name in references else Lowering(f).run() for f in module.functions])
