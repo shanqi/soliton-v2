@@ -1,13 +1,17 @@
-"""`soliton lower` (stage 3's IR half in 02-workflow.md) on the tiny checkpoint: lowered/text/ holds, per traced module,
-the step program and the functions it calls, each passing the verifier with its Neural Engine rules; a new run
-replaces the old output whole, and a workspace with nothing traced is refused with a message."""
+"""`soliton lower` (stage 3 in 02-workflow.md) on the tiny checkpoint: lowered/text/ holds, per traced module, the step
+program and the functions it calls, each passing the verifier with its Neural Engine rules; lowered/coreml/ holds P11's
+packages, one per segment instance and head shard, compiled; a new run replaces the old output whole, and a workspace
+with nothing traced, or a checkpoint other than the authored one, is refused with a message. Core ML runs on the CPU
+only here."""
 import argparse
 import json
 import pathlib
 from collections import Counter
 
+import coremltools as ct
 import jsonschema
 import mlx.core as mx
+import numpy as np
 import pytest
 
 from soliton import cli, ir
@@ -67,6 +71,48 @@ def test_lower_takes_entry_points_at_several_kv_capacities(tmp_path, capsys):
     assert run("lower", work) == 0, capsys.readouterr().err
     assert sorted(p.name for p in (work / "lowered" / "text").iterdir()) == [
         "decode@S1,T128.ir.json", "decode@S1,T256.ir.json", "prefill@S64,T128.ir.json"]
+    index = json.loads((work / "lowered" / "coreml" / "functions.json").read_text())
+    assert list(index["packages"]["sb00"]["functions"]) == ["decode_t128", "decode_t256", "prefill_t128"]
+
+
+def test_lower_writes_a_core_ml_package_per_segment_instance_and_head_shard(traced_work):
+    """Each package holds its instance's function from every module that calls it, compiled beside it; functions.json
+    names the package and function of every call; the device build (fp16, Core ML states) runs on the CPU."""
+    assert run("lower", traced_work, "--mode", "exact") == 0
+    out = traced_work / "lowered" / "coreml"
+    shards = [f"head_{j:02d}" for j in range(4)]
+    assert sorted(p.name for p in out.iterdir()) == ["compiled", "functions.json",
+                                                     *(f"{n}.mlpackage" for n in [*shards, "sb00"])]
+    assert sorted(p.name for p in (out / "compiled").iterdir()) == [f"{n}.mlmodelc" for n in [*shards, "sb00"]]
+    index = json.loads((out / "functions.json").read_text())
+    assert index["calls"] == {"decode@S1,T128.ir.json": [{"package": "sb00", "function": "decode_t128"}],
+                              "head@S1.ir.json": [{"package": n, "function": "head"} for n in shards],
+                              "prefill@S64,T128.ir.json": [{"package": "sb00", "function": "prefill_t128"}]}
+    decode = index["packages"]["sb00"]["functions"]["decode_t128"]
+    assert (decode["function"], decode["instance"]) == ("segment", "segment0")
+    spec = ct.models.MLModel(str(out / "sb00.mlpackage"), skip_model_load=True).get_spec()
+    assert [f.name for f in spec.description.functions] == ["decode_t128", "prefill_t128"]
+    module = ir.loads((traced_work / "lowered" / "text" / "decode@S1,T128.ir.json").read_text())
+    f = module.function("segment")
+    model = ct.models.CompiledMLModel(str(out / "compiled" / "sb00.mlmodelc"), ct.ComputeUnit.CPU_ONLY,
+                                      function_name="decode_t128")
+    held = {s.name for s in spec.description.functions[0].state}
+    rng, values = np.random.default_rng(0), f.value_map()
+    feed = {n: (rng.standard_normal(values[p.value].shape) * 0.5).astype(np.float16)
+            for p, n in zip(f.args, decode["inputs"], strict=True) if n not in held}
+    got = model.predict(feed, state=model.make_state())
+    assert set(got) == set(decode["outputs"]) - {f"{n}_next" for n in held}
+    assert all(np.isfinite(a).all() for a in got.values())
+
+
+def test_lower_can_stop_at_the_ir_and_refuses_another_checkpoint(traced_work, tmp_path, capsys):
+    assert run("lower", traced_work, "--backend", "none") == 0
+    assert sorted(p.name for p in (traced_work / "lowered").iterdir()) == ["text"]
+    (tmp_path / "other").mkdir()
+    other = write_tiny(tmp_path / "other", mx.float32)
+    assert run("lower", traced_work, "--checkpoint", other) == 1
+    assert "is not the checkpoint" in capsys.readouterr().err
+    assert sorted(p.name for p in (traced_work / "lowered").iterdir()) == ["text"]     # the old output stays
 
 
 def test_lower_needs_the_traced_modules(tmp_path, capsys):

@@ -1,7 +1,8 @@
 """The compiler's `soliton` subcommands, registered under the `soliton.commands` entry points (compiler/pyproject.toml):
-`soliton author`, `soliton trace` and `soliton lower` (stages 1–3 of 02-workflow.md; lower's IR half so far) and
-`soliton models`."""
+`soliton author`, `soliton trace` and `soliton lower` (stages 1–3 of 02-workflow.md) and `soliton models`."""
 import argparse
+import dataclasses
+import json
 import os
 import pathlib
 import re
@@ -115,24 +116,66 @@ def trace(args):
 
 def add_lower(subparsers):
     p = subparsers.add_parser("lower", help="lower the traced modules into lowered/: the passes, the partition into "
-                                            "segments, head shards and step programs, and the device's precision")
+                                            "segments, head shards and step programs, the device's precision, and "
+                                            "the back end's packages")
     p.add_argument("work", type=pathlib.Path, help="the conversion's workspace directory")
     p.add_argument("--mode", choices=["exact", "fp16"], default="exact", help="the fidelity mode of the weights")
     p.add_argument("--head-shards", type=int, default=4,
                    help="vocabulary shards of the LM head (default 4, the fastest of 4, 8 and 16 on M5: EXP-0022)")
     p.add_argument("--periods", type=int, default=1, help="schedule periods per segment function (default 1)")
+    p.add_argument("--backend", choices=["coreml", "none"], default="coreml",
+                   help="the back end whose packages and compiled models lowered/ holds (default coreml; none: the "
+                        "IR alone)")
+    p.add_argument("--checkpoint", help="the checkpoint the workspace was authored from, whose weights the back end "
+                                        "reads (default: the source authored/spec.json names)")
     p.set_defaults(handler=lower)
 
 
+def weight_store(work, checkpoint=None):
+    """The weight store of the checkpoint the workspace was authored from: `checkpoint`, or the source that
+    authored/spec.json names (a Hugging Face cache repo at its revision, or a directory). ValueError unless its spec is
+    still the authored one, as soliton trace checks."""
+    from soliton import authoring, ir, models  # noqa: F401  (importing models registers every family)
+
+    authored = pathlib.Path(work) / "authored" / "spec.json"
+    if not authored.is_file():
+        raise FileNotFoundError(f"{authored} is missing: run soliton author first")
+    if checkpoint is None:
+        source = json.loads(authored.read_text())["source"]
+        checkpoint = f"{source['repo']}@{source['revision']}" if source.get("revision") else source["repo"]
+    directory = checkpoint_directory(checkpoint)
+    spec = authoring.author(directory)
+    if authored.read_text() != spec.dumps():
+        raise ValueError(f"{directory} is not the checkpoint {authored} was authored from, or its spec has changed: "
+                         "re-run soliton author and soliton trace")
+    return ir.WeightStore(directory, spec.quantization or {})
+
+
+def coreml_backend(work, checkpoint=None):
+    """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint."""
+    from soliton.backends import coreml
+    from soliton.lower import weights as P5
+
+    def write(directory, modules):
+        store = weight_store(work, checkpoint)
+
+        def bind(module, ids):
+            return P5.bind(dataclasses.replace(module, weights=[w for w in module.weights if w.id in ids]), store)
+        coreml.build(modules, directory / "coreml", bind)
+    return write
+
+
 def lower(args):
+    from soliton import authoring
     from soliton.lower import stage
 
     if args.head_shards < 1 or args.periods < 1:
         print("soliton lower: --head-shards and --periods take a positive number", file=sys.stderr)
         return 2
     try:
-        stage.lower(args.work, args.mode, args.head_shards, args.periods)
-    except (OSError, ValueError, LookupError) as e:
+        backend = coreml_backend(args.work, args.checkpoint) if args.backend == "coreml" else None
+        stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend)
+    except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton lower: {e}", file=sys.stderr)
         return 1
     print(f"wrote {args.work / 'lowered'}")

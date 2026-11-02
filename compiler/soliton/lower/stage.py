@@ -1,8 +1,9 @@
 """Stage 3's IR half (02-workflow.md): each module of the workspace's traced/ through the passes into lowered/text/,
 under the same file name. A module takes PIPELINE in the fidelity mode, then P10 (a stack's segments and step program,
 the head's vocabulary shards and its program) and the device's precision, and must then pass the verifier, whose
-Neural Engine rules apply to it; the entry points must declare every state they share alike. lowered/ is built aside
-and replaces the old one only when the whole stage succeeds. The back end's packages (P11) are to come."""
+Neural Engine rules apply to it; the entry points must declare every state they share alike. The back end's half
+(P11's packages) is the caller's, as this package may not import a back end. lowered/ is built aside and replaces the
+old one only when the whole stage succeeds."""
 import pathlib
 import shutil
 from collections import Counter
@@ -85,9 +86,11 @@ def shared_states(modules):
         raise ValueError("entry points disagree on the states they share: " + "; ".join(problems[:3]))
 
 
-def lower(work, mode="exact", head_shards=4, periods=1, log=print):
-    """Stage 3's IR half for the workspace `work` in fidelity mode `mode`: the head in `head_shards` vocabulary
-    shards, the stack in segments of `periods` schedule periods. Returns the IR files written."""
+def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None):
+    """Stage 3 for the workspace `work` in fidelity mode `mode`: the head in `head_shards` vocabulary shards, the stack
+    in segments of `periods` schedule periods; then `backend(directory, modules)`, if given, writes the back end's
+    output for the lowered modules (by file name) into the new lowered/ before it replaces the old. Returns the IR
+    files written."""
     work = pathlib.Path(work)
     traced = work / "traced" / COMPONENT
     files = sorted(traced.glob("*.ir.json")) if traced.is_dir() else []
@@ -110,6 +113,8 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print):
             lowered[path.name] = module
             log(f"{path.name.removesuffix('.ir.json')}: {summary(module)}")
         shared_states(lowered)
+        if backend is not None:
+            backend(partial, lowered)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise

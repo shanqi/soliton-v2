@@ -50,3 +50,20 @@ def test_the_device_build_packages_and_compiles(traced, tmp_path):
     assert set(functions) == {"decode", "prefill"}
     assert [s.name for s in functions["decode"].state] == [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent")]
     assert coreml.compile_package(path).is_dir()
+
+
+def test_packages_are_named_by_segment_instance_and_head_shard():
+    assert coreml.package_name("segment", "segment3") == "sb03"
+    assert coreml.package_name("segment_b", "segment15") == "sb15"
+    assert coreml.package_name("head_shard_12", None) == "head_12"
+    for function, instance in (("segment", None), ("head", None), ("segment", "layer0")):
+        with pytest.raises(coreml.EmitError, match="neither a segment instance nor a head shard"):
+            coreml.package_name(function, instance)
+
+
+def test_two_modules_that_would_share_a_package_function_are_refused(traced):
+    head = stage.lower_module(traced["head"][0], "fp16", head_shards=2)
+    packages, calls = coreml.plan({"head@S1.ir.json": head})
+    assert packages == {f"head_0{j}": {"head": ("head@S1.ir.json", f"head_shard_{j}", None)} for j in range(2)}
+    with pytest.raises(coreml.EmitError, match="would hold two functions named head"):
+        coreml.plan({"head@S1.ir.json": head, "head@S1,again.ir.json": head})
