@@ -686,13 +686,18 @@ def embedding_lookup(xs, attrs):
 
 @rule("host.rope_tables")
 def rope_tables(xs, attrs):
-    """cos and sin (1, 1, dims, S) for positions (S,), halves repeated for the rotate-half form."""
+    """cos and sin (1, 1, dims, S) for positions (S,), or for the S = attrs chunk positions from an offset on, halves
+    repeated for the rotate-half form."""
     (positions,) = arity(xs, 1)
-    rank_of(positions, 1)
     required(attrs, "base")
     need(not is_float(positions) and attrs["dims"] % 2 == 0, "integer positions and an even number of dims")
-    shape = (1, 1, attrs["dims"], positions.shape[0])
-    return [(shape, attrs.get("dtype", "fp16"))] * 2
+    if "chunk" in attrs:
+        scalar(positions, "the offset")
+        rows = attrs["chunk"]
+    else:
+        rank_of(positions, 1)
+        rows = positions.shape[0]
+    return [((1, 1, attrs["dims"], rows), attrs.get("dtype", "fp16"))] * 2
 
 
 @rule("host.make_mask")

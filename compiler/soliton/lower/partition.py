@@ -6,13 +6,13 @@ periods and the step program that runs them.
   templates is one segment template: the blocks' functions inlined in order, each block's hidden result the next
   block's hidden argument, each block written with its own weights; its weight slots are the blocks' slots by
   position (`b<j>:<slot>`), its instances `segment<s>`.
-- Host work leaves the segments. An op is the host's when it is a `host.*` op, or an `mlx.*` op over host values and
-  inline constants only (integer arguments, host results; weights stay on the device, each block's its own). A host op
+- Host work leaves the segments: the `host.*` ops, the step programs' fixed vocabulary (09-partitioning.md). A host op
   whose operands name the same values in every block (integer arguments by role, inline constants, such host results)
   is computed once per step and handed to every segment that reads it; one that reads a block's own state is computed
   for that block. A host op that reads device values (the KV store), or another such op's results, runs after the
-  calls, and a segment returns the device values in its place. A device op that reads an integer, or a float argument
-  that is neither the hidden nor a state, is refused.
+  calls, and a segment returns the device values in its place. Refused, each with the reason: an `mlx.*` op over host
+  values alone (work a host op should do, P3), a host op that reads the hidden rows, a device op that reads an integer,
+  and a float argument that is neither the hidden nor a state.
 - The step program is a function of the module's entry kind: the stack's arguments (hidden, the position and lengths
   the host reads, every block's states) and results (hidden and every next state), its ops the host work before the
   calls, one `host.predict` call per segment in order, then the host work after them, so the calls are consecutive.
@@ -55,16 +55,23 @@ class Block:
         self.values = self.f.value_map()
         self.rebind = module.rebinding(template.function, f"layer{L}")
         where = f"block {L} ({template.function})"
-        ints = {p.value for p in self.f.args if self.values[p.value].dtype in INTEGERS}
+        ints = {p.value for p in self.f.args if self.values[p.value].dtype in INTEGERS and p.state is None}
         for p in self.f.args:
             if p.value not in ints and p.role != "hidden" and p.state is None:
                 raise ValueError(f"{where}: argument {p.role} is neither the hidden, a state nor an integer the host "
                                  "reads; P10 does not route it")
+        hidden = {p.value for p in self.f.args if p.role == "hidden"}
         self.held, self.keys = set(ints), {p.value: json.dumps(["arg", p.role]) for p in self.f.args if p.value in ints}
         self.host = []
         for op in self.f.ops:
-            if op.kind.startswith("host.") or (op.kind.startswith("mlx.") and all(
-                    o in self.held or self.inline(o) for o in op.operands)):
+            if op.kind.startswith("mlx.") and op.operands and \
+                    all(o in self.held or self.inline(o) for o in op.operands):
+                raise ValueError(f"{where}: {op.kind} (op {op.id}) over host values is outside the step programs' "
+                                 "host ops; P3 should make a host op of it")
+            if op.kind.startswith("host."):
+                if hidden & set(op.operands):
+                    raise ValueError(f"{where}: host op {op.id} ({op.kind}) reads the hidden rows; a segment cannot "
+                                     "be split there")
                 self.host.append(op)
                 operands = [self.keys.get(o) or self.constant_key(o) for o in op.operands]
                 for i, r in enumerate(op.results):
@@ -84,9 +91,9 @@ class Block:
             if any(o in after for o in op.operands):
                 raise ValueError(f"{where}: host work between its device ops (op {op.id} reads it); a segment "
                                  "cannot hold it")
-            if any(o in ints for o in op.operands):
-                raise ValueError(f"{where}: device op {op.id} ({op.kind}) reads an integer argument; the Neural "
-                                 "Engine takes float inputs that host ops make")
+            if any(o in self.held and self.values[o].dtype in INTEGERS for o in op.operands):
+                raise ValueError(f"{where}: device op {op.id} ({op.kind}) reads an integer; the Neural Engine takes "
+                                 "float inputs that host ops make")
         self.needs = list(dict.fromkeys(o for op in self.device for o in op.operands if o in self.held))
         self.exports = list(dict.fromkeys(o for op in self.post for o in op.operands if o in made))
 
@@ -288,8 +295,8 @@ def run(module, periods=1):
     templates, functions, built = [], [], {}
     for s, group in enumerate(groups):
         shape = tuple(b.template.name for b in group)
-        if shape not in built:
-            name = f"segment{len(built)}" if len({tuple(b.template.name for b in g) for g in groups}) > 1 else "segment"
+        if shape not in built:                          # "segment", then "segment_b", …: no instance's name
+            name = "segment" if not built else f"segment_{chr(ord('a') + len(built))}"
             f, arg_src, result_src = segment(group, name)
             built[shape] = (f, arg_src, result_src, [])
             functions.append(f)
@@ -379,7 +386,8 @@ def _program(module, groups, built, entry):
     for b in (b for g in groups for b in g):
         for q in b.f.results:
             if q.state is not None:                     # from a call, from host work after the calls, or before
-                out = state_results.get((b.L, q.role)) or p.local.get((b.L, q.value))
+                out = state_results.get((b.L, q.role)) or p.local.get((b.L, q.value)) or \
+                    p.computed.get(b.keys.get(q.value))
                 results.append(ir.Port(out, q.role, b.state(q.state)))
     states = list(dict.fromkeys(q.state for q in (*args, *results) if q.state is not None))
     return ir.Function(entry, entry, args, results, states, list(p.values.values()), p.ops)

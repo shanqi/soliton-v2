@@ -118,7 +118,8 @@ def add_lower(subparsers):
                                             "segments, head shards and step programs, and the device's precision")
     p.add_argument("work", type=pathlib.Path, help="the conversion's workspace directory")
     p.add_argument("--mode", choices=["exact", "fp16"], default="exact", help="the fidelity mode of the weights")
-    p.add_argument("--head-shards", type=int, default=8, help="vocabulary shards of the LM head (default 8)")
+    p.add_argument("--head-shards", type=int, default=4,
+                   help="vocabulary shards of the LM head (default 4, the fastest of 4, 8 and 16 on M5: EXP-0022)")
     p.add_argument("--periods", type=int, default=1, help="schedule periods per segment function (default 1)")
     p.set_defaults(handler=lower)
 

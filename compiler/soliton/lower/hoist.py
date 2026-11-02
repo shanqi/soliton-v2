@@ -5,7 +5,7 @@ program, so the interpreter checks this pass on the function's own inputs.
 
 | Before (after P2) | After |
 |---|---|
-| `soliton.rope(x, offset)` | positions offset + 0 … S − 1 → `host.rope_tables` → `soliton.rotate(x, cos, sin)` |
+| `soliton.rope(x, offset)` | `host.rope_tables(offset)`, positions offset … offset + S − 1, → `soliton.rotate` |
 | `soliton.causal_conv1d(x, window, w, lengths)` | the conv with `host.conv_select(lengths)` over [window ; x] |
 | `Select(rows < lengths, x, 0)` (mlx-lm's padded rows) | `x · host.row_mask(lengths)` |
 
@@ -23,7 +23,7 @@ PASS = "P3"
 class Hoister:
     def __init__(self, f):
         self.g, self.ops, self.values = Graph(f), [], list(f.values)
-        self.tables, self.positions, self.selects, self.row_masks = {}, {}, {}, {}
+        self.tables, self.selects, self.row_masks = {}, {}, {}
 
     def value(self, vid, shape, dtype):
         self.values.append(ir.Value(vid, tuple(shape), dtype))
@@ -35,31 +35,19 @@ class Hoister:
         self.ops.append(op)
         return op
 
-    def positions_of(self, offset, S, origin):
-        """offset + 0 … S − 1 (int32), on the host."""
-        if (offset, S) not in self.positions:
-            base = f"{offset}:positions{S}"
-            steps = self.value(f"{base}.steps", (S,), "int32")
-            self.emit(f"{base}.arange", "mlx.Arange", [], [steps], {"start": 0.0, "stop": float(S), "step": 1.0,
-                                                                     "dtype": "int32"}, origin)
-            out = self.value(base, (S,), "int32")
-            self.emit(f"{base}.add", "mlx.Add", [offset, steps], [out], {}, origin)
-            self.positions[offset, S] = out
-        return self.positions[offset, S]
-
     def rope(self, op):
         x, offset = op.operands
         v = self.g.values[x]
         if op.attrs.get("traditional") or self.g.values[offset].shape not in ((), (1,)):
             return op
         S, dims = v.shape[-2], op.attrs["dims"]
-        attrs = {"dims": dims, "base": op.attrs["base"], "scale": op.attrs.get("scale", 1.0), "dtype": "fp32"}
-        key = (offset, S, *attrs.values())
+        attrs = {"dims": dims, "base": op.attrs["base"], "scale": op.attrs.get("scale", 1.0), "chunk": S,
+                 "dtype": "fp32"}
+        key = (offset, *attrs.values())
         if key not in self.tables:
-            positions = self.positions_of(offset, S, op.id)
             base = f"{op.id}:rope"
             cos, sin = (self.value(f"{base}.{t}", (1, 1, dims, S), "fp32") for t in ("cos", "sin"))
-            self.emit(f"{base}.tables", "host.rope_tables", [positions], [cos, sin], attrs, op.id)
+            self.emit(f"{base}.tables", "host.rope_tables", [offset], [cos, sin], attrs, op.id)
             self.tables[key] = (cos, sin)
         cos, sin = self.tables[key]
         return stamp(ir.Op(op.id, "soliton.rotate", [x, cos, sin], op.results,

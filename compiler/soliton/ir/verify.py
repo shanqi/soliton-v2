@@ -194,9 +194,13 @@ def _view_problem(v, ref):
 
 
 def _calls(module, functions, problems):
-    """A step program's calls name a function, and an instance exactly when the function is a template's."""
+    """A step program's calls name a function, and an instance exactly when the function is a template's; a step
+    program holds host ops and calls alone, the vocabulary the runtime executes (09-partitioning.md)."""
     templates = {t.function: {i.name for i in t.instances} for t in module.templates}
     for f in module.functions:
+        if any(op.kind == "host.predict" for op in f.ops):
+            problems.extend(f"function {f.name}: op {op.id} ({op.kind}) is in a step program, which holds host ops "
+                            "and calls alone" for op in f.ops if not op.kind.startswith("host."))
         for op in f.ops:
             if op.kind != "host.predict":
                 continue

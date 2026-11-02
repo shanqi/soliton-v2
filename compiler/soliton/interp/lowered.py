@@ -104,8 +104,10 @@ def embedding_lookup(args, attrs):
 
 @reference("host.rope_tables")
 def rope_tables(args, attrs):
-    """cos and sin (1, 1, dims, S) at positions (S,), each half repeated for the rotate-half form, from float64."""
-    theta = rope_angles(np.asarray(args[0]), attrs["dims"], attrs["base"], attrs.get("scale", 1.0))
+    """cos and sin (1, 1, dims, S) at positions (S,), or at offset + 0 … chunk − 1, each half repeated for the
+    rotate-half form, from float64."""
+    positions = _int(args[0]) + np.arange(attrs["chunk"]) if "chunk" in attrs else np.asarray(args[0])
+    theta = rope_angles(positions, attrs["dims"], attrs["base"], attrs.get("scale", 1.0))
     theta = np.concatenate([theta, theta], axis=-1).T[None, None]
     return [_out(np.cos(theta), attrs), _out(np.sin(theta), attrs)]
 
