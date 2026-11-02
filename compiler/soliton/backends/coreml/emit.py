@@ -10,10 +10,11 @@ step program calls, as a MIL program whose one function is `main`.
 - Each `ne.*` op is one MIL op, with three exceptions for Core ML's CPU runtime (coremltools 9.0, macOS 27.2,
   EXP-0031): simple ops over constants are computed here, a matmul's operand that derives from constants alone is
   transposed before the matmul rather than by it (`matmul` of a constant y with transpose_y crashed or computed wrong),
-  and a slice of a whole value is that value (one crashed). A function with no output but its states, or with two
-  results for one state, is refused. Constants are fp16 (fp32 in the check); an `exact` codes view is a
-  `constexpr_blockwise_shift_scale` over its signed int4 or int8 codes with one scale per output channel, read only
-  by its conv (EXP-0005).
+  and a slice of a whole value is that value (one crashed). A function with no output but its states, with two
+  results for one state, with Core ML states in a build that is not fp16, or that writes a state Core ML does not
+  hold as one (state_blend's KV caches, ADR-029), is refused. Constants are fp16 (fp32 in the check); an `exact`
+  codes view is a `constexpr_blockwise_shift_scale` over its signed int4 or int8 codes with one scale per output
+  channel, read only by its conv (EXP-0005).
 
 The check (step 1.5): the float32 program run on the CPU equals the interpreter."""
 import coremltools as ct
@@ -74,6 +75,14 @@ def emit(module, name, weights, instance=None, precision="fp16", states="mlstate
     formats = {w.id: w.source_format for w in module.weights}
     held = {p.value for p in f.args if p.state is not None and kinds.get(p.state) in CORE_ML_STATES and
             states == "mlstate"}
+    if held and precision != "fp16":
+        raise EmitError(f"{name}: Core ML holds states in fp16 only; a {precision} build takes its states as inputs "
+                        "and outputs (states='io')")
+    device_written = sorted({p.state for p in f.results if p.state is not None and
+                             kinds.get(p.state) not in CORE_ML_STATES} if states == "mlstate" else set())
+    if device_written:
+        raise EmitError(f"{name}: the device writes {', '.join(device_written)}, which only state_blend does "
+                        "(ADR-029); it has no Core ML emitter yet")
     specs = {}
     for p, n in zip(f.args, names(f.args), strict=True):
         v = values[p.value]
@@ -209,8 +218,10 @@ def _op(op, args, where, name, fixed=None):
         return mb.concat(values=args, axis=a["axis"], name=name)
     if k == "ne.slice":
         stride = a.get("stride")
-        if not any(a["begin"]) and list(a["end"]) == list(args[0].shape) and all(s == 1 for s in stride or []):
-            return args[0]                  # the whole input: Core ML's CPU runtime crashes on such a slice
+        shape = list(args[0].shape)
+        if all(slice(b, e, s).indices(n) == (0, n, 1) for b, e, s, n in
+               zip(a["begin"], a["end"], stride or [1] * len(shape), shape, strict=True)):
+            return args[0]                  # the whole input, its bounds read as Python's: Core ML's CPU crashes on it
         return mb.slice_by_index(x=args[0], begin=list(a["begin"]), end=list(a["end"]), name=name,
                                  **({"stride": list(stride)} if stride else {}))
     raise EmitError(f"{where}: no Core ML emitter for {k} (op {op.id})")

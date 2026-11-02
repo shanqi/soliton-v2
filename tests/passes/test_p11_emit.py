@@ -61,38 +61,6 @@ def mil_ops(model):
     return [op.type for block in blocks.values() for op in block.operations]
 
 
-@pytest.mark.parametrize("entry", ["decode", "prefill", "head"])
-def test_the_device_build_runs_its_states_on_the_cpu_within_budget(traced, entry):
-    """The fp16 build with Core ML states, its compressed int4 kernels intact, run on the CPU only: outputs and the
-    states read back after the step within 2e-2 of the interpreter rounding every value to its declared dtype."""
-    module = stage.lower_module(traced[entry][0], "exact", head_shards=4 if entry == "head" else 1)
-    weights = P5.bind(module, store(traced, entry))
-    kinds = {s.name: s.kind for s in module.states}
-    for name, instance, inputs in calls(module, weights, np.random.default_rng(2))[:2]:
-        f = module.function(name)
-        model = coreml.convert(coreml.emit(module, name, weights, instance), "fp16")
-        codes = sum(1 for v in f.values if (v.const or {}).get("exact") == "codes")
-        assert mil_ops(model).count("constexpr_blockwise_shift_scale") == codes > 0
-        want = interp.run(module, name, inputs, weights, instance=instance, rounding="declared")
-        state = model.make_state()
-        feed = {}
-        for p, n in zip(f.args, coreml.names(f.args), strict=True):
-            if p.state is not None and kinds.get(p.state) in ("conv", "recurrent"):
-                state.write_state(n, inputs[p.value].astype(np.float32))
-            else:
-                feed[n] = inputs[p.value].astype(np.float16)
-        got = model.predict(feed, state=state)
-        for p, n in zip(f.results, coreml.output_names(f), strict=True):
-            a = want[p.value]
-            if p.state is not None and kinds.get(p.state) in ("conv", "recurrent"):
-                b = state.read_state(next(m for q, m in zip(f.args, coreml.names(f.args), strict=True)
-                                          if q.state == p.state))
-            else:
-                b = got[n]
-            err = float(np.abs(b.reshape(a.shape) - a).max() / np.abs(a).max())
-            assert err <= 2e-2, f"{name} {p.role} {p.state}: {err:.2e}"
-
-
 def _function(values, ops, args, results, states=()):
     f = ir.Function("f", "block", args, results, [s.name for s in states], values, ops)
     return ir.Module("lowered", {}, [f], [], list(states))
@@ -106,15 +74,30 @@ def _run(module, inputs):
 
 
 def test_a_matmul_by_a_value_made_of_constants_transposes_it_first():
-    """y = sqrt(c), transposed by the matmul: Core ML's CPU computes a matmul by a constant with transpose_y wrong, and
-    MIL folds sqrt(c) into one."""
-    c = np.abs(np.random.default_rng(3).standard_normal((1, 2, 5, 3))).astype(np.float32) + 0.1
-    values = [ir.Value("x", (1, 2, 4, 3), "fp32", "bc1s"), ir.Value("c", c.shape, "fp32", const={"inline": c.tolist()}),
-              ir.Value("y", c.shape, "fp32"), ir.Value("z", (1, 2, 4, 5), "fp32", "bc1s")]
+    """y = sqrt(c), transposed by the matmul, at EXP-0031's shapes: Core ML's CPU computes a matmul by a constant with
+    transpose_y wrong there (by 3e35 with the emitter's transpose undone), and MIL folds sqrt(c) into one."""
+    c = np.abs(np.random.default_rng(3).standard_normal((1, 6, 16, 16))).astype(np.float32) + 0.1
+    values = [ir.Value("x", (1, 6, 1, 16), "fp32", "bc1s"),
+              ir.Value("c", c.shape, "fp32", const={"inline": c.tolist()}), ir.Value("y", c.shape, "fp32"),
+              ir.Value("z", (1, 6, 1, 16), "fp32", "bc1s")]
     ops = [ir.Op("op0", "ne.sqrt", ["c"], ["y"]), ir.Op("op1", "ne.matmul", ["x", "y"], ["z"], {"transpose_y": True})]
     module = _function(values, ops, [ir.Port("x", "hidden")], [ir.Port("z", "hidden_out")])
-    x = np.random.default_rng(4).standard_normal((1, 2, 4, 3)).astype(np.float32)
-    np.testing.assert_allclose(_run(module, {"x": x})["z"], x @ np.swapaxes(np.sqrt(c), -1, -2), rtol=1e-5, atol=1e-6)
+    x = np.random.default_rng(4).standard_normal((1, 6, 1, 16)).astype(np.float32)
+    np.testing.assert_allclose(_run(module, {"x": x})["z"], x @ np.swapaxes(np.sqrt(c), -1, -2), rtol=1e-5, atol=1e-5)
+
+
+def test_a_slice_of_the_whole_value_is_the_value_by_python_bounds():
+    """An end past the axis is still the whole axis (the IR's slices are Python's): the emitted program holds no
+    slice_by_index (the converter's own passes would drop it later, but not before Core ML's CPU crashed on one)."""
+    values = [ir.Value("x", (1, 4, 1, 8), "fp32", "bc1s"), ir.Value("y", (1, 4, 1, 8), "fp32", "bc1s"),
+              ir.Value("z", (1, 4, 1, 8), "fp32", "bc1s")]
+    ops = [ir.Op("op0", "ne.slice", ["x"], ["y"], {"begin": [0, 0, 0, 0], "end": [1, 4, 1, 99]}),
+           ir.Op("op1", "ne.add", ["y", "x"], ["z"])]
+    module = _function(values, ops, [ir.Port("x", "hidden")], [ir.Port("z", "hidden_out")])
+    program = coreml.emit(module, "f", {}, precision="fp32", states="io")
+    assert "slice_by_index" not in [op.op_type for op in program.functions["main"].operations]
+    x = np.random.default_rng(6).standard_normal((1, 4, 1, 8)).astype(np.float32)
+    np.testing.assert_allclose(_run(module, {"x": x})["z"], 2 * x, rtol=1e-6)
 
 
 def test_outputs_may_be_an_input_or_a_constant_and_names_stay_unique():
@@ -134,14 +117,18 @@ def test_outputs_may_be_an_input_or_a_constant_and_names_stay_unique():
     np.testing.assert_array_equal(got["k"], np.full((1, 4, 1, 1), 0.5, np.float32))
 
 
-@pytest.mark.parametrize("results, message", [("states only", "needs an output"), ("twice", "more than one result")])
-def test_functions_core_ml_cannot_hold_are_refused(results, message):
-    states = [ir.StateDecl("conv[0]", "conv", (1, 4, 1, 1), "fp16", "fixed", "overwrite")]
+@pytest.mark.parametrize("case, message", [("states only", "needs an output"), ("twice", "more than one result"),
+                                           ("fp32", "fp16 only"), ("kv", "only state_blend does")])
+def test_functions_core_ml_cannot_hold_are_refused(case, message):
+    """A Core ML state as the only output or written twice; Core ML states in a float32 build; a KV cache the device
+    writes (state_blend, ADR-029), which the emitter does not write as a Core ML state yet."""
+    state = "kv_k[0]" if case == "kv" else "conv[0]"
+    states = [ir.StateDecl(state, state.split("[")[0].split("_")[0], (1, 4, 1, 1), "fp16", "fixed", "overwrite")]
     values = [ir.Value("h", (1, 4, 1, 1), "fp16", "bc1s"), ir.Value("st", (1, 4, 1, 1), "fp16", "bc1s"),
               ir.Value("n", (1, 4, 1, 1), "fp16", "bc1s")]
     ops = [ir.Op("op0", "ne.add", ["h", "st"], ["n"])]
-    out = [ir.Port("n", "conv_out", "conv[0]")] + ([ir.Port("st", "again", "conv[0]"), ir.Port("n", "hidden_out")]
-                                                   if results == "twice" else [])
-    module = _function(values, ops, [ir.Port("h", "hidden"), ir.Port("st", "conv", "conv[0]")], out, states)
+    out = [ir.Port("n", "state_out", state)] + ([ir.Port("st", "again", state)] if case == "twice" else []) + \
+        ([] if case == "states only" else [ir.Port("n", "hidden_out")])
+    module = _function(values, ops, [ir.Port("h", "hidden"), ir.Port("st", "state", state)], out, states)
     with pytest.raises(coreml.EmitError, match=message):
-        coreml.emit(module, "f", {})
+        coreml.emit(module, "f", {}, precision="fp32" if case == "fp32" else "fp16")

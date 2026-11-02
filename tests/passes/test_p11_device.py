@@ -1,10 +1,11 @@
 """P11's device build (fp16, the conv and recurrent states as Core ML states), as the Neural Engine takes it, run by
 Core ML on the CPU only: within fp16's budget of the interpreter's declared rounding, which rounds every value to its
-declared dtype and flushes subnormals. Every new graph runs here before any Neural Engine run. Nothing runs on the
-Neural Engine here."""
+declared dtype and flushes subnormals, with the states read back after the step; in `exact`, each codes view is one
+compressed int4 or int8 kernel. Every new graph runs here before any Neural Engine run. Nothing runs on the Neural
+Engine here."""
 import numpy as np
 import pytest
-from test_p11_emit import calls, store
+from test_p11_emit import calls, mil_ops, store
 
 from soliton import interp
 from soliton.backends import coreml
@@ -25,6 +26,9 @@ def test_each_called_function_runs_on_the_cpu_in_fp16_as_the_declared_rounding_d
         f = module.function(name)
         want = interp.run(module, name, inputs, weights, instance=instance, rounding="declared")
         model = coreml.convert(coreml.emit(module, name, weights, instance), "fp16")
+        if mode == "exact":
+            codes = sum(1 for v in f.values if (v.const or {}).get("exact") == "codes")
+            assert mil_ops(model).count("constexpr_blockwise_shift_scale") == codes > 0, name
         held = {s.name for s in model.get_spec().description.state}
         state, feed = model.make_state(), {}
         for p, n in zip(f.args, coreml.names(f.args), strict=True):

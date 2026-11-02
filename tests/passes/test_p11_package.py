@@ -1,6 +1,7 @@
 """P11's packaging: one multifunction package per template instance holds its function from each entry point, the
 weights stored once; each function, loaded from the package or from its compiled form on the CPU only, equals the
-interpreter. Nothing runs on the Neural Engine here."""
+interpreter; the device build's entry points share their Core ML states; a package or compiled model replaces the old
+one only once built. Nothing runs on the Neural Engine here."""
 import coremltools as ct
 import numpy as np
 import pytest
@@ -40,16 +41,49 @@ def test_a_segment_instance_packages_decode_and_prefill_together(traced, tmp_pat
                                            err_msg=f"{entry} {n}")
 
 
-def test_the_device_build_packages_and_compiles(traced, tmp_path):
-    """The fp16 build with Core ML states: packaged and compiled, not run."""
+def test_the_device_build_shares_its_states_between_entry_points(traced, tmp_path):
+    """The fp16 build with Core ML states: both functions declare the same states, and decode, run from the compiled
+    package on the CPU only, takes the state prefill wrote."""
     entries = {entry: stage.lower_module(traced[entry][0], "exact") for entry in ("decode", "prefill")}
     weights = P5.bind(entries["decode"], store(traced, "decode"))
     path = coreml.package(entries, "segment", weights, tmp_path / "segment0.mlpackage", "segment0")
     spec = ct.models.MLModel(str(path), skip_model_load=True).get_spec()
     functions = {f.name: f for f in spec.description.functions}
     assert set(functions) == {"decode", "prefill"}
-    assert [s.name for s in functions["decode"].state] == [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent")]
-    assert coreml.compile_package(path).is_dir()
+    declared = {e: [(s.name, tuple(s.type.stateType.arrayType.shape)) for s in f.state] for e, f in functions.items()}
+    assert [n for n, _ in declared["decode"]] == [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent")]
+    assert declared["prefill"] == declared["decode"]
+    compiled, state = coreml.compile_package(path), None
+    held = {n for n, _ in declared["decode"]}
+    for entry in ("prefill", "decode"):                 # the inputs the step program computes for its call
+        ((name, _, inputs),) = calls(entries[entry], weights, np.random.default_rng(7))
+        f = entries[entry].function(name)
+        model = ct.models.CompiledMLModel(str(compiled), ct.ComputeUnit.CPU_ONLY, function_name=entry)
+        ports = list(zip(f.args, coreml.names(f.args), strict=True))
+        if state is None:                               # prefill starts from the program's states; decode takes its
+            state = model.make_state()
+            for p, n in ports:
+                if n in held:
+                    state.write_state(n, inputs[p.value].astype(np.float16).astype(np.float32))
+        feed = {n: inputs[p.value].astype(np.float16) for p, n in ports if n not in held}
+        assert all(np.isfinite(a).all() for a in model.predict(feed, state=state).values()), entry
+    assert all(np.isfinite(state.read_state(n)).all() for n in held)
+
+
+def test_paths_take_their_suffix_and_a_failed_rebuild_keeps_the_old_package(traced, tmp_path):
+    entries = {"head": stage.lower_module(traced["head"][0], "fp16", head_shards=2)}
+    weights = P5.bind(entries["head"], store(traced, "head"))
+    with pytest.raises(coreml.EmitError, match="must end in .mlpackage"):
+        coreml.package(entries, "head_shard_0", weights, tmp_path / "head_00")
+    path = coreml.package(entries, "head_shard_0", weights, tmp_path / "head_00.mlpackage")
+    before = size(path)
+    with pytest.raises(coreml.EmitError, match="no data for weight"):
+        coreml.package(entries, "head_shard_0", {}, path)
+    assert size(path) == before and sorted(p.name for p in tmp_path.iterdir()) == ["head_00.mlpackage"]
+    with pytest.raises(coreml.EmitError, match="must end in .mlmodelc"):
+        coreml.compile_package(path, tmp_path)                          # the folder that holds it is left alone
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["head_00.mlpackage"]
+    assert coreml.compile_package(path) == tmp_path / "head_00.mlmodelc"
 
 
 def test_packages_are_named_by_segment_instance_and_head_shard():
