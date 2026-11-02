@@ -30,7 +30,11 @@ def stored(value, data):
 
 def exact_codes(value, data, fmt):
     """An `exact` codes view as (signed codes (I/G · O, G, 1, 1) int8, scales (I/G · O, 1, 1, 1) float32)."""
-    codes, scales, _ = _affine(value, stored(value, data), fmt)
+    return _codes(value, stored(value, data), fmt)
+
+
+def _codes(value, data, fmt):
+    codes, scales, _ = _affine(value, data, fmt)
     bits, g = fmt["bits"], fmt["group_size"]
     o, ng = scales.shape
     signed = unpack(codes, bits).astype(np.int16) - 2 ** (bits - 1)
@@ -44,7 +48,7 @@ def dense(value, data, fmt):
     data = stored(value, data)
     view = value.const.get("exact")
     if view == "codes":
-        kernel, scale = exact_codes(value, data, fmt)
+        kernel, scale = _codes(value, data, fmt)
         return kernel.astype(np.float32) * scale
     if view == "bias":
         _, scales, biases = _affine(value, data, fmt)

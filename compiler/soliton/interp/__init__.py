@@ -12,6 +12,8 @@ them: an emulation of a device that stores every value in its declared precision
 mode)."""
 import numpy as np
 
+from soliton.ir import views
+
 from . import lowered, semantic  # noqa: F401  (they register their ops)
 from .reference import NUMPY_DTYPES, OPS, cast, dequantize_affine
 
@@ -48,34 +50,12 @@ def _check_shape(value, array, symbols, where):
             raise InterpError(f"{where}: {value.id} has shape {list(array.shape)}, declared {list(value.shape)}")
 
 
-def _exact(value, data, fmt, where, rounding=None):
-    """One part of an MLX affine weight's `exact` decomposition (08-weights.md), in float32: with signed codes
-    q' = q − 2^(bits − 1), `codes` is the grouped conv's kernel (I/G · O, G, 1, 1), row g·O + r holding the codes of
-    row r's group g times their scale s[r, g]; `bias` is the (O, I/G, 1, 1) kernel b[r, g] + 2^(bits − 1)·s[r, g] that
-    multiplies the group sums."""
-    if not isinstance(data, tuple) or fmt is None or fmt.get("kind") != "affine":
-        raise InterpError(f"{where}: constant {value.id} is an exact {value.const['exact']} view of {value.weight}, "
-                          "which is not an MLX affine weight")
-    codes, scales, biases = data
-    bits, g = fmt["bits"], fmt["group_size"]
-    half = float(2 ** (bits - 1))
-    scales, biases = np.asarray(scales, np.float32), np.asarray(biases, np.float32)
-    o, ng = scales.shape
-    if value.const["exact"] == "bias":
-        return (biases + half * scales).reshape(o, ng, 1, 1)
-    if rounding == "declared":                          # the device's scales are fp16, its kernel their product
-        scales = declared(scales, "fp16")
-    signed = dequantize_affine(codes, np.ones_like(scales), np.full_like(scales, -half), bits, g)    # q − 2^(bits−1)
-    return (signed.reshape(o, ng, g).transpose(1, 0, 2) * scales.T[:, :, None]).reshape(ng * o, g, 1, 1)
-
-
 def _constant(value, weights, symbols, where, formats=None, rounding=None):
-    """A constant's data: inline data in its declared dtype, or the weight it is bound to (an MLX affine weight is
-    (codes, scales, biases), its codes declared as uint32). A dense weight may be declared in its consumer's layout
-    of the stored array: transposed by the constant's `perm`, if it has one, then with unit axes added or removed,
-    as (O, I, 1, 1) for a conv's (O, I) matrix. An affine weight may be declared as a part of its `exact`
-    decomposition (the constant's `exact`, read with the weight's source format from `formats`). A constant's `rows`
-    [lo, hi] takes those rows of the stored array (of an affine weight's codes, scales and biases) before the rest."""
+    """A constant's data: inline data in its declared dtype, or the weight it is bound to, in its declared views
+    (soliton.ir.views: `rows`, then the whole MLX affine weight as (codes, scales, biases) for a uint32 constant, an
+    `exact` part, or a dense array transposed by `perm` with unit axes added or removed). With rounding="declared", an
+    `exact` kernel's scales are fp16 before they multiply its codes, as on the device; `formats` gives each weight's
+    source format."""
     if value.weight is None:
         array = cast(value.const["inline"], value.dtype if value.dtype in NUMPY_DTYPES or value.dtype == "bf16"
                      else "fp32")
@@ -83,31 +63,26 @@ def _constant(value, weights, symbols, where, formats=None, rounding=None):
         return array
     if weights is None or value.weight not in weights:
         raise InterpError(f"no data for weight {value.weight} (constant {value.id})")
-    data = weights[value.weight]
-    if "rows" in value.const:
-        lo, hi = value.const["rows"]
-        data = tuple(np.asarray(d)[lo:hi] for d in data) if isinstance(data, tuple) else np.asarray(data)[lo:hi]
-    if "exact" in value.const:
-        array = _exact(value, data, (formats or {}).get(value.weight), where, rounding)
-        _check_shape(value, array, symbols, where)
-        return array
-    if not isinstance(data, tuple) and value.dtype != "uint32":
-        array = np.asarray(data)
-        if "perm" in value.const:
-            if sorted(value.const["perm"]) != list(range(array.ndim)):
-                raise InterpError(f"{where}: constant {value.id}'s perm {value.const['perm']} does not permute the "
-                                  f"stored array's {array.ndim} axes")
-            array = np.transpose(array, value.const["perm"])
-        shape = tuple(value.shape)
-        if array.shape != shape and [d for d in array.shape if d != 1] == [d for d in shape if d != 1]:
-            data = array.reshape(shape)       # its consumer's layout: the stored array with unit axes added or removed
+    data, fmt = weights[value.weight], (formats or {}).get(value.weight)
+    try:
+        if value.const.get("exact") == "codes" and rounding == "declared":
+            kernel, scale = views.exact_codes(value, data, fmt)
+            array = kernel.astype(np.float32) * declared(scale, "fp16")
+        elif "exact" in value.const:
+            array = views.dense(value, data, fmt)
+        elif isinstance(data, tuple) != (value.dtype == "uint32"):
+            kind = "affine codes, scales and biases" if isinstance(data, tuple) else "a dense array"
+            raise InterpError(f"{where}: weight {value.weight} is {kind}, but constant {value.id} is {value.dtype}")
+        elif isinstance(data, tuple):
+            array = views.stored(value, data)
+            _check_shape(value, np.asarray(array[0]), symbols, where)
+            return array
         else:
-            data = array
-    if isinstance(data, tuple) != (value.dtype == "uint32"):
-        kind = "affine codes, scales and biases" if isinstance(data, tuple) else "a dense array"
-        raise InterpError(f"{where}: weight {value.weight} is {kind}, but constant {value.id} is {value.dtype}")
-    _check_shape(value, np.asarray(data[0] if isinstance(data, tuple) else data), symbols, where)
-    return data
+            array = views.dense(value, data, fmt)
+    except views.ViewError as e:
+        raise InterpError(f"{where}: {e}") from None
+    _check_shape(value, array, symbols, where)
+    return array
 
 
 def instance_weights(module, name, instance, weights):

@@ -36,11 +36,12 @@ def calls(module, weights, rng):
 
 
 @pytest.mark.parametrize("mode", ["fp16", "exact"])
-@pytest.mark.parametrize("entry", ["decode", "prefill", "head"])
+@pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/deep", "prefill/mixed", "head/mixed",
+                                   "decode/gdn", "prefill/hd256", "prefill/bf16"])
 def test_each_called_function_runs_on_the_cpu_as_the_interpreter_does(traced, entry, mode):
     """Within 1e-5 of each output's largest value (measured: at most 1.1e-6): Core ML's float32 CPU kernels sum in
     their own order."""
-    module = stage.lower_module(traced[entry][0], mode, head_shards=4 if entry == "head" else 1)
+    module = stage.lower_module(traced[entry][0], mode, head_shards=4 if entry.startswith("head") else 1)
     weights = P5.bind(module, store(traced, entry))
     for name, instance, inputs in calls(module, weights, np.random.default_rng(0)):
         f = module.function(name)
