@@ -188,6 +188,19 @@ Y = V("y", (1, 16, 1, 4), "fp16", "bc1s")
 W_INT4 = ir.WeightRef("w0", "lm_head.weight", (16, 1), {"kind": "affine", "bits": 4, "group_size": 32}, "int4-pc", HASH)
 
 
+def test_a_transpose_in_a_region_is_a_recorded_exception_or_a_problem():
+    """The transpose census: grouped-query attention's head move stays, with its reason; a plain BC1S transpose is a
+    problem."""
+    recorded = lowered([V("x", (2, 2, 64, 1), "fp16", "bc1s_heads"), V("y", (2, 64, 2, 1), "fp16", "bc1s_heads")],
+                       [ir.Op("op0", "ne.transpose", ["x"], ["y"], {"perm": [0, 2, 1, 3]})], ["x"], ["y"])
+    assert ir.verify(recorded) == []
+    assert ir.transposes(recorded) == [("main", "op0", ir.TRANSPOSES["bc1s_heads", (0, 2, 1, 3)])]
+    plain = lowered([X, V("y", (1, 4, 1, 8), "fp16", "bc1s")],
+                    [ir.Op("op0", "ne.transpose", ["x"], ["y"], {"perm": [0, 3, 2, 1]})], ["x"], ["y"])
+    assert any("the transpose census does not record as an exception" in p for p in ir.verify(plain))
+    assert ir.transposes(plain) == [("main", "op0", None)]
+
+
 def test_a_compressed_constant_feeds_its_conv_directly():
     direct = lowered([X, V("wq", (16, 8, 1, 1), "uint4", const={"weight": "w0"}), Y],
                      [ir.Op("op0", "ne.conv1x1", ["x", "wq"], ["y"])], ["x"], ["y"], [W_INT4])

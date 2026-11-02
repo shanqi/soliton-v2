@@ -53,6 +53,9 @@ def test_lower_writes_a_verified_program_per_traced_module(traced_work, mode, ca
     for path in lowered.iterdir():
         module = ir.loads(path.read_text())
         assert ir.verify(module) == [], path.name
+        census = ir.transposes(module)          # 2 per attention block, 1 per DeltaNet block in prefill: 1 and 3 here
+        assert all(reason for *_, reason in census), census
+        assert len(census) == {"decode": 2, "prefill": 5, "head": 0}[path.name.partition("@")[0]], path.name
         jsonschema.validate(ir.to_dict(module), SCHEMA)
         program = module.functions[0]
         assert program.regions[0].device == "host" and all(f.regions[0].device == "ne" for f in module.functions[1:])

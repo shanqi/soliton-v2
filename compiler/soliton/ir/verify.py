@@ -14,6 +14,10 @@ COMPRESSED = frozenset({"int4", "uint4", "int8", "uint8"})     # the storage dty
 CONSTANT_CONSUMERS = {"ne.conv1x1": (1,), "ne.grouped_conv1x1": (1,)}   # ops that read them, at these operands
 FLOATS = frozenset({"fp16", "bf16", "fp32"})
 RUNTIME_INDEXED_WRITES = frozenset({"mlx.DynamicSliceUpdate", "mlx.Scatter", "mlx.ScatterAxis"})
+# P12's transpose census (05-ir-and-passes.md): after P6 a region holds no transpose but these, each by its operand's
+# layout and its permutation, with the reason it stays
+TRANSPOSES = {("bc1s_heads", (0, 2, 1, 3)): "grouped-query attention moves its heads between axes (P7)",
+              ("taps", (0, 3, 2, 1)): "prefill's conv window, viewed as its taps (P8b)"}
 STATE_RULES = {"kv": ("bucketed", "positional"), "conv": ("fixed", "overwrite"), "recurrent": ("fixed", "overwrite")}
 SMALL_CONSTANT = 64          # up to this many elements a constant acts like a folded scalar, such as a norm's eps
 FP16_MIN_NORMAL = 2.0 ** -14
@@ -57,14 +61,37 @@ def unsafe_constant(v):
     return None
 
 
+def _exception(op, values):
+    """The reason a transpose stays inside a region (TRANSPOSES), or None."""
+    source = values.get(op.operands[0]) if op.operands else None
+    perm = op.attrs.get("perm")
+    return TRANSPOSES.get((source.layout, tuple(perm))) if source is not None and isinstance(perm, list) else None
+
+
+def transposes(module):
+    """The transpose census: (function, op id, reason) for each transpose in an `ne` region, reason None for one that
+    is no recorded exception."""
+    out = []
+    for f in module.functions:
+        values, in_ne = f.value_map(), {i for r in f.regions or [] if r.device == "ne" for i in r.ops}
+        out.extend((f.name, op.id, _exception(op, values)) for op in f.ops
+                   if op.kind == "ne.transpose" and op.id in in_ne)
+    return out
+
+
 def _ne_op(op, values, where, problems):
     """An op in an `ne` region: an `ne.*` op over fp16 values, whose integers are compressed-constant data read
-    directly by a conv (no run-time op between a compressed constant and its consumer)."""
+    directly by a conv (no run-time op between a compressed constant and its consumer); a transpose only as a recorded
+    exception (the census)."""
     what = f"{where}: op {op.id} ({op.kind})"
     if op.kind in RUNTIME_INDEXED_WRITES:
         problems.append(f"{where}: op {op.id} ({op.kind}) writes at a run-time index on the Neural Engine")
     elif op.namespace != "ne":
         problems.append(f"{what} is in an ne region, where only ne.* ops run")
+    elif op.kind == "ne.transpose" and _exception(op, values) is None:
+        layout = getattr(values.get(op.operands[0]) if op.operands else None, "layout", None)
+        problems.append(f"{what} transposes a {layout} value by {op.attrs.get('perm')} inside an ne region, which "
+                        "the transpose census does not record as an exception")
     for position, vid in [*enumerate(op.operands), *((None, r) for r in op.results)]:
         v = values.get(vid)
         if v is None:
