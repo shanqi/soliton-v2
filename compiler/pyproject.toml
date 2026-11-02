@@ -29,6 +29,7 @@ lower = "soliton.cli:add_lower"
 package = "soliton.cli:add_package"
 inspect = "soliton.cli:add_inspect"
 verify = "soliton.cli:add_verify"
+run = "soliton.cli:add_run"
 models = "soliton.cli:add_models"
 
 [tool.setuptools.packages.find]

@@ -1,6 +1,6 @@
 """The compiler's `soliton` subcommands, registered under the `soliton.commands` entry points (compiler/pyproject.toml):
 `soliton author`, `soliton trace`, `soliton lower` and `soliton package` (the stages of 02-workflow.md), `soliton
-inspect` and `soliton verify` (a bundle), and `soliton models`."""
+inspect`, `soliton verify` and `soliton run` (a bundle), and `soliton models`."""
 import argparse
 import dataclasses
 import importlib.metadata
@@ -307,6 +307,60 @@ def verify(args):
         print(f"{args.bundle}: the manifest matches its schema and every path it names exists; the content hash "
               f"matches ({manifest['content_hash']})")
     return 1 if problems else 0
+
+
+def add_run(subparsers):
+    p = subparsers.add_parser("run", help="generate text from a bundle with the prototype runtime (its step programs "
+                                          "on Core ML)")
+    p.add_argument("bundle", type=pathlib.Path, help="a bundle directory (….soliton)")
+    p.add_argument("--prompt", required=True, help="the prompt")
+    p.add_argument("--chat", action="store_true", help="wrap the prompt in the bundle's chat template")
+    p.add_argument("--max-tokens", type=int, default=32, help="tokens to generate at most (default 32)")
+    p.add_argument("--units", choices=["cpu_and_ne", "cpu_only"], default="cpu_and_ne",
+                   help="Core ML compute units (default cpu_and_ne)")
+    p.add_argument("--sample", action="store_true",
+                   help="sample with the bundle's defaults (seed 0) instead of greedy decoding")
+    p.set_defaults(handler=run_bundle)
+
+
+def run_bundle(args):
+    import time
+
+    from mlx_lm.tokenizer_utils import load as load_tokenizer
+
+    from soliton_runtime import prototype
+    from soliton_runtime.bundle import BundleError
+
+    if args.max_tokens < 1:
+        print("soliton run: --max-tokens takes a positive number", file=sys.stderr)
+        return 2
+    try:
+        tokenizer = load_tokenizer(args.bundle / "tokenizer")
+        prompt = (tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}], add_generation_prompt=True)
+                  if args.chat else tokenizer.encode(args.prompt))
+        started = time.time()
+        runtime = prototype.Runtime(args.bundle, args.units)
+        defaults = runtime.bundle.manifest.get("sampling_defaults", {})
+        session = prototype.Session(runtime, sampler=prototype.sampler(**defaults) if args.sample else
+                                    prototype.greedy)
+        loaded = time.time()
+        session.prefill(list(prompt[:-1]))
+        prefilled = time.time()
+        tokens, token = [], prompt[-1]
+        for _ in range(args.max_tokens):
+            _, token = session.decode(token)
+            tokens.append(token)
+            if token in tokenizer.eos_token_ids:
+                break
+        done = time.time()
+    except (OSError, ValueError, KeyError, BundleError) as e:
+        print(f"soliton run: {e}", file=sys.stderr)
+        return 1
+    print(tokenizer.decode(tokens))
+    print(f"[{len(prompt)} prompt tokens, {len(tokens)} generated; load {loaded - started:.1f} s, prefill "
+          f"{prefilled - loaded:.1f} s, decode {(done - prefilled) / len(tokens):.2f} s per token on {args.units}; "
+          "diagnostic times]", file=sys.stderr)
+    return 0
 
 
 def add_models(subparsers):

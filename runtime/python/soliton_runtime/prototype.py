@@ -1,0 +1,298 @@
+"""The prototype runtime (step 1.7; 11-runtime.md): a bundle's step programs on coremltools, model-agnostic, for first
+tokens and parity runs.
+
+- A step program runs in order. A `predict` step calls a package's function on the bindings it names, the package's
+  Core ML states held in one MLState that its functions share; a host step runs its op on its attributes as the
+  compiler's interpreter does (the vocabulary below, each contract-tested against the interpreter's reference).
+- A session holds the persistent states: the KV caches and any state a function takes as an input are host buffers,
+  updated in place by the KV stores; the conv and recurrent states live in the MLStates. It prefills a prompt in
+  chunks of its prefill program, then decodes token by token, never interleaving the two (EXP-0035); functions that
+  load on demand (prefill) load when first called and are released once the prefill is done (ADR-031).
+- The embedding table is memory-mapped and dequantized one row at a time."""
+import json
+import pathlib
+import struct
+
+import coremltools as ct
+import numpy as np
+
+from .bundle import Bundle, BundleError
+
+MASKED = -40000.0                               # the additive mask value of host-built masks, as the interpreter's
+UNITS = {"cpu_and_ne": ct.ComputeUnit.CPU_AND_NE, "cpu_only": ct.ComputeUnit.CPU_ONLY}
+TENSORS = {"U32": np.uint32, "BF16": np.uint16, "F16": np.float16, "F32": np.float32, "I32": np.int32}
+
+
+def cast(x, dtype):
+    """A host op's output in its declared dtype, as the interpreter holds it: fp16 rounded in float32."""
+    x = np.asarray(x)
+    if dtype == "fp16":
+        return x.astype(np.float16).astype(np.float32)
+    if dtype in (None, "fp32"):
+        return x.astype(np.float32)
+    raise BundleError(f"host op output dtype {dtype} is not one the prototype runtime holds")
+
+
+def _int(x):
+    return int(np.asarray(x).reshape(-1)[0])
+
+
+def _float(x, dtype):
+    """A stored tensor as float32 (bf16 as its bit patterns)."""
+    if dtype == "BF16":
+        return (np.asarray(x, np.uint32) << 16).view(np.float32)
+    return np.asarray(x, np.float32)
+
+
+class EmbeddingTable:
+    """The bundle's embedding table (`host/embedding`), memory-mapped: rows dequantized on demand."""
+
+    def __init__(self, directory):
+        directory = pathlib.Path(directory)
+        described = json.loads((directory / "embedding.json").read_text())
+        path = directory / "embedding.safetensors"
+        with open(path, "rb") as f:
+            (n,) = struct.unpack("<Q", f.read(8))
+            header = json.loads(f.read(n))
+        self.dtypes = {name: h["dtype"] for name, h in header.items()}
+        self.tensors = {name: np.memmap(path, TENSORS[h["dtype"]], "r", offset=8 + n + h["data_offsets"][0],
+                                        shape=tuple(h["shape"])) for name, h in header.items()}
+        self.names, self.format = described["tensors"], described["format"]
+
+    def rows(self, ids):
+        """The rows of token ids (S,) as float32 (S, D): MLX's affine codes, LSB-first in uint32 words, times their
+        group's scale plus its bias."""
+        ids = np.asarray(ids, np.intp)
+        if self.format["kind"] != "affine":
+            return _float(self.tensors[self.names[0]][ids], self.dtypes[self.names[0]])
+        codes, scales, biases = (self.tensors[n][ids] for n in self.names)
+        bits, group = self.format["bits"], self.format["group_size"]
+        shifts = np.arange(32 // bits, dtype=np.uint32) * bits
+        q = (np.asarray(codes, np.uint32)[..., None] >> shifts) & np.uint32((1 << bits) - 1)
+        q = q.reshape(len(ids), -1).astype(np.float32)
+        return (q * np.repeat(_float(scales, self.dtypes[self.names[1]]), group, -1)
+                + np.repeat(_float(biases, self.dtypes[self.names[2]]), group, -1))
+
+
+# ------------------------------------------------------------------------------------------------- host ops
+# Each takes (session, args, attrs) and returns its outputs, as the interpreter's reference (soliton.interp.lowered).
+
+def embedding_lookup(session, args, attrs):
+    """The token rows (S,) as a BC1S input (1, D, 1, S)."""
+    rows = session.runtime.table.rows(np.asarray(args[0]).reshape(-1))
+    return [cast(rows.T[None, :, None, :], attrs.get("dtype", "fp16"))]
+
+
+def rope_tables(session, args, attrs):
+    """cos and sin (1, 1, dims, S) at offset + 0 … chunk − 1, each half repeated for the rotate-half form, from
+    float64."""
+    positions = _int(args[0]) + np.arange(attrs["chunk"]) if "chunk" in attrs else np.asarray(args[0])
+    dims = attrs["dims"]
+    theta = (np.asarray(positions, np.float64)[:, None] * attrs.get("scale", 1.0)) * \
+        attrs["base"] ** (-np.arange(0, dims, 2) / dims)
+    theta = np.concatenate([theta, theta], axis=-1).T[None, None]
+    dtype = attrs.get("dtype", "fp16")
+    return [cast(np.cos(theta), dtype), cast(np.sin(theta), dtype)]
+
+
+def make_mask(session, args, attrs):
+    """Query i (position offset + i) reads the cache columns before the offset and the real new rows up to i:
+    `readonly_io` keys are [T cache columns ; S new rows]."""
+    offset, t, s = _int(args[0]), attrs["capacity"], attrs["chunk"]
+    length = _int(args[1]) if len(args) > 1 else s
+    i = np.arange(s)[None]
+    if attrs["pattern"] != "readonly_io":
+        raise BundleError(f"the prototype runtime builds readonly_io masks, not {attrs['pattern']}")
+    j = np.arange(t + s)[:, None]
+    keep = np.where(j < t, j < offset, (j - t <= i) & (j - t < length))
+    return [cast(np.where(keep, 0.0, MASKED)[None, :, None, :], attrs.get("dtype", "fp16"))]
+
+
+def row_mask(session, args, attrs):
+    """1 for a chunk's real rows (below the length), 0 for its padding: (1, 1, 1, S)."""
+    keep = np.arange(attrs["chunk"]) < _int(args[0])
+    return [cast(keep.reshape(1, 1, 1, -1), attrs.get("dtype", "fp16"))]
+
+
+def conv_select(session, args, attrs):
+    """The one-hot (1, 1, K − 1 + S, taps) that picks the next conv window from [old window ; chunk rows], the taps
+    rows ending at the real length."""
+    w, s = attrs["window"], attrs["chunk"]
+    taps = attrs.get("taps", w)
+    end = min(max(_int(args[0]), 0), s)
+    rows = end + w - taps + np.arange(taps)
+    out = np.zeros((w + s, taps), np.float32)
+    out[rows[rows >= 0], np.arange(taps)[rows >= 0]] = 1
+    return [cast(out[None, None], attrs.get("dtype", "fp16"))]
+
+
+def kv_store(session, args, attrs):
+    """The `readonly_io` write of new columns (1, C, 1, S) into the cache (1, C, 1, T) from the offset, skipping
+    padded columns past the length; in place, as the cache is the session's."""
+    cache, new, offset = args[0], np.asarray(args[1]), _int(args[2])
+    n = _int(args[3]) if len(args) > 3 else new.shape[3]
+    if offset + n > cache.shape[3]:
+        raise BundleError(f"the KV cache holds {cache.shape[3]} positions; writing {n} at {offset} overflows it")
+    cache[..., offset:offset + n] = new[..., :n]
+    return [cache]
+
+
+def logits_merge(session, args, attrs):
+    """Shards' logits (1, V_j, 1, S) to (S, V) in float32."""
+    return [cast(np.concatenate([np.asarray(a)[0, :, 0, :].T for a in args], axis=-1), attrs.get("dtype", "fp32"))]
+
+
+def sample(session, args, attrs):
+    """The next token of each row of logits (S, V): the session's sampler (greedy by default)."""
+    return [session.sampler(np.asarray(args[0], np.float32))]
+
+
+HOST = {"host.embedding_lookup": embedding_lookup, "host.rope_tables": rope_tables, "host.make_mask": make_mask,
+        "host.row_mask": row_mask, "host.conv_select": conv_select, "host.kv_store": kv_store,
+        "host.logits_merge": logits_merge, "host.sample": sample}
+
+
+def greedy(logits):
+    return np.argmax(logits, axis=-1).astype(np.int32)
+
+
+def sampler(temperature=1.0, top_p=1.0, top_k=0, seed=0):
+    """A random sampler: the logits over `temperature`, the `top_k` most likely (0: all), then the smallest set whose
+    probability reaches `top_p`."""
+    rng = np.random.default_rng(seed)
+
+    def draw(logits):
+        out = []
+        for row in np.atleast_2d(logits).astype(np.float64):
+            order = np.argsort(-row)[:top_k or None]
+            p = np.exp((row[order] - row[order[0]]) / max(temperature, 1e-6))
+            p /= p.sum()
+            keep = np.searchsorted(np.cumsum(p), top_p) + 1
+            p = p[:keep] / p[:keep].sum()
+            out.append(order[rng.choice(len(p), p=p)])
+        return np.asarray(out, np.int32)
+    return draw
+
+
+class Runtime:
+    """A bundle's component loaded for Core ML on `units` ("cpu_and_ne" or "cpu_only"): its eager functions now, the
+    others when first called."""
+
+    def __init__(self, path, units="cpu_and_ne", component="text"):
+        self.bundle = Bundle(path)
+        self.component = self.bundle.component(component)
+        unknown = {s["op"] for steps in self.component["step_programs"].values() for s in steps} - set(HOST) - \
+            {"predict"}
+        if unknown:
+            raise BundleError(f"the prototype runtime has no host op {', '.join(sorted(unknown))}")
+        self.functions = {f"{pathlib.PurePosixPath(f['package']).stem}.{f['name']}": f
+                          for f in self.component["functions"]}
+        self.units, self.models = UNITS[units], {}
+        pipeline = next(p for p in self.bundle.manifest["pipelines"] if component in p["components"])
+        self.table = EmbeddingTable(self.bundle.path / pipeline["host"]["embedding"])
+        for key, f in self.functions.items():
+            if f["load"] == "eager":
+                self.model(key)
+
+    def model(self, key):
+        """The function `package.name`, loaded from the package's compiled form beside it."""
+        if key not in self.models:
+            f = self.functions[key]
+            package = self.bundle.path / f["package"]
+            compiled = package.parent / "compiled" / f"{package.stem}.mlmodelc"
+            self.models[key] = ct.models.CompiledMLModel(str(compiled), self.units, function_name=f["name"])
+        return self.models[key]
+
+    def release(self):
+        """Drop the functions that load on demand (ADR-031: only decode functions stay resident)."""
+        for key in [k for k in self.models if self.functions[k]["load"] == "on_demand"]:
+            del self.models[key]
+
+
+def _bindings(value):
+    return [] if value is None else [value] if isinstance(value, str) else list(value)
+
+
+class Session:
+    """One conversation's state on a runtime, at KV capacity `capacity` (the largest bucket by default)."""
+
+    def __init__(self, runtime, capacity=None, sampler=greedy):
+        self.runtime, self.sampler, self.position = runtime, sampler, 0
+        kv = next((s for s in runtime.component["states"] if s["kind"] == "kv"), None)
+        self.capacity = capacity or (max(kv["buckets"]) if kv else None)
+        self.programs = runtime.component["step_programs"]
+        self.persistent, self.mlstates = {}, {}
+        for s in runtime.component["states"]:
+            shape = [self.capacity if d == "T" else d for d in s["shape_per_layer"]]
+            for name in s["names"]:
+                for layer in s["layers"]:
+                    self.persistent[f"{name}[{layer}]"] = np.zeros(shape, np.float16)
+
+    def state(self, key):
+        """The MLState of the function's package, made by the first of its functions to run, its states zero."""
+        package = key.split(".", 1)[0]
+        if package not in self.mlstates:
+            state = self.runtime.model(key).make_state()
+            for s in self.runtime.functions[key].get("states", []):
+                state.write_state(s["name"], np.zeros(s["shape"], np.float32))
+            self.mlstates[package] = state
+        return self.mlstates[package]
+
+    def run(self, name, inputs):
+        """One run of step program `name` on the session's inputs; returns its bindings."""
+        bindings = {**self.persistent, **inputs}
+        for step in self.programs[name]:
+            if step["op"] == "predict":
+                bindings.update(self.predict(step, bindings))
+                continue
+            results = HOST[step["op"]](self, [bindings[b] for b in _bindings(step.get("in"))], step.get("attrs", {}))
+            for b, r in zip(_bindings(step.get("out")), results, strict=True):
+                bindings[b] = r
+        return bindings
+
+    def predict(self, step, bindings):
+        """A `predict` step's outputs by binding: its function run by Core ML, on its package's MLState."""
+        key = step["function"]
+        feed = {n: np.asarray(bindings[b], np.float16) for n, b in step["in"].items()}
+        model = self.runtime.model(key)
+        out = model.predict(feed, state=self.state(key)) if step.get("states") else model.predict(feed)
+        return {b: out[n] for n, b in step["out"].items()}
+
+    def prefill(self, ids):
+        """Every token of `ids` into the states, in chunks of the prefill program (by decode steps without one);
+        then the on-demand functions are released."""
+        name = f"prefill_t{self.capacity}"
+        if name not in self.programs:
+            for token in ids:
+                self.decode(token)
+            return
+        chunk = self.programs[name][0]["attrs"]["shape"][-1]
+        for start in range(0, len(ids), chunk):
+            part = np.asarray(ids[start:start + chunk], np.int32)
+            tokens = np.zeros(chunk, np.int32)
+            tokens[:len(part)] = part
+            self.run(name, {"tokens": tokens, "position": np.array(self.position, np.int32),
+                            "lengths": np.array([len(part)], np.int32)})
+            self.position += len(part)
+        self.runtime.release()
+
+    def decode(self, token):
+        """One decode step of `token` at the session's position: (logits (V,), the next token)."""
+        out = self.run(f"decode_t{self.capacity}", {"tokens": np.array([token], np.int32),
+                                                    "position": np.array(self.position, np.int32)})
+        self.position += 1
+        return np.asarray(out["logits"], np.float32).reshape(-1), _int(out["next_token"])
+
+    def generate(self, prompt, max_tokens, stop=()):
+        """The prompt prefilled but its last token, which decode takes and continues from: ([tokens], [logits])."""
+        if not prompt:
+            raise BundleError("an empty prompt")
+        self.prefill(list(prompt[:-1]))
+        token, tokens, logits = prompt[-1], [], []
+        for _ in range(max_tokens):
+            row, token = self.decode(token)
+            tokens.append(token)
+            logits.append(row)
+            if token in stop:
+                break
+        return tokens, logits
