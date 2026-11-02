@@ -119,6 +119,22 @@ def test_outputs_may_be_an_input_or_a_constant_and_names_stay_unique():
     np.testing.assert_array_equal(got["k"], np.full((1, 4, 1, 1), 0.5, np.float32))
 
 
+def test_a_reversed_slice_and_a_shape_the_ir_does_not_declare_are_refused():
+    """Core ML reads a reversed slice's bounds otherwise than Python (one that runs to the front drops an element), and
+    an op's emitted shape must be the one the IR declares."""
+    values = [ir.Value("x", (1, 4, 1, 8), "fp32", "bc1s"), ir.Value("y", (1, 4, 1, 8), "fp32", "bc1s")]
+    reversed_ = _function(values, [ir.Op("op0", "ne.slice", ["x"], ["y"], {"begin": [0, 0, 0, 7], "end": [1, 4, 1, -9],
+                                                                         "stride": [1, 1, 1, -1]})],
+                          [ir.Port("x", "hidden")], [ir.Port("y", "hidden_out")])
+    with pytest.raises(coreml.EmitError, match="slices in reverse"):
+        coreml.emit(reversed_, "f", {}, precision="fp32", states="io")
+    narrow = ir.Value("y", (1, 4, 1, 4), "fp32", "bc1s")                  # x + x is (1, 4, 1, 8)
+    wrong = _function([values[0], narrow], [ir.Op("op0", "ne.add", ["x", "x"], ["y"])], [ir.Port("x", "hidden")],
+                      [ir.Port("y", "hidden_out")])
+    with pytest.raises(coreml.EmitError, match=r"emits shape \(1, 4, 1, 8\), the IR declares \(1, 4, 1, 4\)"):
+        coreml.emit(wrong, "f", {}, precision="fp32", states="io")
+
+
 @pytest.mark.parametrize("case, message", [("states only", "needs an output"), ("twice", "more than one result"),
                                            ("fp32", "fp16 only"), ("kv", "only state_blend does")])
 def test_functions_core_ml_cannot_hold_are_refused(case, message):

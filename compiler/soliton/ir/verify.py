@@ -15,8 +15,8 @@ CONSTANT_CONSUMERS = {"ne.conv1x1": (1,), "ne.grouped_conv1x1": (1,)}   # ops th
 FLOATS = frozenset({"fp16", "bf16", "fp32"})
 RUNTIME_INDEXED_WRITES = frozenset({"mlx.DynamicSliceUpdate", "mlx.Scatter", "mlx.ScatterAxis"})
 # P12's transpose census (05-ir-and-passes.md): after P6 a region holds no transpose but these, each by its operand's
-# layout and its permutation, made by the pass named, with the reason it stays; a transpose of a transpose's result is a
-# pair the layout pass should have cancelled, never one of them
+# layout and its permutation, made by the pass named, with the reason it stays; a transpose of a transpose's result,
+# through reshapes or not, is a pair the layout pass should have cancelled, never one of them
 TRANSPOSES = {("bc1s_heads", (0, 2, 1, 3)): ("P7", "grouped-query attention moves its heads between axes"),
               ("taps", (0, 3, 2, 1)): ("P8b", "prefill's conv window, viewed as its taps")}
 STATE_RULES = {"kv": ("bucketed", "positional"), "conv": ("fixed", "overwrite"), "recurrent": ("fixed", "overwrite")}
@@ -62,11 +62,20 @@ def unsafe_constant(v):
     return None
 
 
+def _maker(vid, producer):
+    """The op that makes value vid, seen through reshapes (views that move no data)."""
+    op = producer.get(vid)
+    while op is not None and op.kind == "ne.reshape":
+        op = producer.get(op.operands[0])
+    return op
+
+
 def _exception(op, values, producer):
     """The reason a transpose stays inside a region (TRANSPOSES), or None."""
     source = values.get(op.operands[0]) if op.operands else None
     perm = op.attrs.get("perm")
-    if source is None or not isinstance(perm, list) or getattr(producer.get(op.operands[0]), "kind", None) == op.kind:
+    maker = _maker(op.operands[0], producer) if op.operands else None
+    if source is None or not isinstance(perm, list) or getattr(maker, "kind", None) == op.kind:
         return None
     made_by, reason = TRANSPOSES.get((source.layout, tuple(perm)), (None, None))
     return reason if made_by in op.provenance.get("passes", []) else None

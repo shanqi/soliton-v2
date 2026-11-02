@@ -108,3 +108,15 @@ def test_two_modules_that_would_share_a_package_function_are_refused(traced):
     assert packages == {f"head_0{j}": {"head": ("head@S1.ir.json", f"head_shard_{j}", None)} for j in range(2)}
     with pytest.raises(coreml.EmitError, match="would hold two functions named head"):
         coreml.plan({"head@S1.ir.json": head, "head@S1,again.ir.json": head})
+
+
+def test_packaging_leaves_no_temporary_packages(traced, tmp_path, monkeypatch):
+    """coremltools removes its own temporary packages only at exit (40 GB over the 27B's): packaging leaves none."""
+    import tempfile
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    entries = {"head": stage.lower_module(traced["head"][0], "fp16", head_shards=2)}
+    weights = P5.bind(entries["head"], store(traced, "head"))
+    for _ in range(2):
+        coreml.package(entries, "head_shard_0", weights, tmp_path / "head_00.mlpackage")
+    assert list((tmp_path / "tmp").iterdir()) == [] and tempfile.tempdir == str(tmp_path / "tmp")

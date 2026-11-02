@@ -144,6 +144,9 @@ def emit(module, name, weights, instance=None, precision="fp16", states="mlstate
             args = [get(o) for o in op.operands]
             fixed = [o in derived for o in op.operands]
             env[op.results[0]] = _op(op, args, name, f"v{i}", fixed)
+            if tuple(env[op.results[0]].shape) != tuple(values[op.results[0]].shape):
+                raise EmitError(f"{name}: op {op.id} ({op.kind}) emits shape {tuple(env[op.results[0]].shape)}, the "
+                                f"IR declares {tuple(values[op.results[0]].shape)}")
             if all(fixed):
                 derived.update(op.results)
         outputs = []
@@ -230,21 +233,24 @@ def _op(op, args, where, name, fixed=None):
         return mb.transpose(x=args[0], perm=list(a["perm"]), name=name)
     if k == "ne.concat":
         return mb.concat(values=args, axis=a["axis"], name=name)
-    if k == "ne.slice":
+    if k == "ne.slice":                     # the IR's bounds are Python's: emitted as the indices they take
         stride = a.get("stride")
         shape = list(args[0].shape)
-        if all(range(*slice(b, e, s).indices(n)) == range(n) for b, e, s, n in
-               zip(a["begin"], a["end"], stride or [1] * len(shape), shape, strict=True)):
-            return args[0]                  # the whole input, its bounds read as Python's: Core ML's CPU crashes on it
-        return mb.slice_by_index(x=args[0], begin=list(a["begin"]), end=list(a["end"]), name=name,
-                                 **({"stride": list(stride)} if stride else {}))
+        bounds = [slice(b, e, s).indices(n) for b, e, s, n in
+                  zip(a["begin"], a["end"], stride or [1] * len(shape), shape, strict=True)]
+        if any(s < 0 for *_, s in bounds):
+            raise EmitError(f"{where}: op {op.id} slices in reverse, whose bounds Core ML reads otherwise than Python")
+        if all(range(*b) == range(n) for b, n in zip(bounds, shape, strict=True)):
+            return args[0]                  # the whole input: Core ML's CPU runtime crashes on such a slice
+        return mb.slice_by_index(x=args[0], begin=[b[0] for b in bounds], end=[b[1] for b in bounds], name=name,
+                                 **({"stride": [b[2] for b in bounds]} if stride else {}))
     raise EmitError(f"{where}: no Core ML emitter for {k} (op {op.id})")
 
 
-def convert(program, precision="fp16", units="cpu_only", load=True):
+def convert(program, precision="fp16", units="cpu_only", load=True, path=None):
     """The program as an ML Program model: fp16 or fp32 compute, on the given compute units; `load=False` only builds
-    it (to save or package it)."""
+    it (to save or package it); `path` (….mlpackage) is where it is written, else a temporary package."""
     compute = {"fp16": ct.precision.FLOAT16, "fp32": ct.precision.FLOAT32}[precision]
     unit = {"cpu_only": ct.ComputeUnit.CPU_ONLY, "cpu_and_ne": ct.ComputeUnit.CPU_AND_NE}[units]
     return ct.convert(program, convert_to="mlprogram", minimum_deployment_target=OPSET, compute_precision=compute,
-                      compute_units=unit, skip_model_load=not load)
+                      compute_units=unit, skip_model_load=not load, **({"package_dir": str(path)} if path else {}))

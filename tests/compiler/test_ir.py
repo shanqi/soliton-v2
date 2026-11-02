@@ -190,7 +190,8 @@ W_INT4 = ir.WeightRef("w0", "lm_head.weight", (16, 1), {"kind": "affine", "bits"
 
 def test_a_transpose_in_a_region_is_a_recorded_exception_or_a_problem():
     """The transpose census: grouped-query attention's head move, made by P7, stays with its reason; the same move from
-    no recorded pass, a pair of moves that cancel, and a plain BC1S transpose are problems."""
+    no recorded pass, a pair of moves that cancel (a reshape between them or not), and a plain BC1S transpose are
+    problems."""
     by_p7 = {"params": [], "passes": ["P2", "P7"]}
     heads, moved = V("x", (2, 2, 64, 1), "fp16", "bc1s_heads"), V("y", (2, 64, 2, 1), "fp16", "bc1s_heads")
     recorded = lowered([heads, moved], [ir.Op("op0", "ne.transpose", ["x"], ["y"], {"perm": [0, 2, 1, 3]}, by_p7)],
@@ -201,9 +202,14 @@ def test_a_transpose_in_a_region_is_a_recorded_exception_or_a_problem():
     pair = lowered([heads, moved, V("z", (2, 2, 64, 1), "fp16", "bc1s_heads")],
                    [ir.Op("op0", "ne.transpose", ["x"], ["y"], {"perm": [0, 2, 1, 3]}, by_p7),
                     ir.Op("op1", "ne.transpose", ["y"], ["z"], {"perm": [0, 2, 1, 3]}, by_p7)], ["x"], ["z"])
+    viewed = lowered([heads, moved, V("v", (2, 64, 2, 1), "fp16", "bc1s_heads"),
+                      V("z", (2, 2, 64, 1), "fp16", "bc1s_heads")],
+                     [ir.Op("op0", "ne.transpose", ["x"], ["y"], {"perm": [0, 2, 1, 3]}, by_p7),
+                      ir.Op("op1", "ne.reshape", ["y"], ["v"], {"shape": [2, 64, 2, 1]}),
+                      ir.Op("op2", "ne.transpose", ["v"], ["z"], {"perm": [0, 2, 1, 3]}, by_p7)], ["x"], ["z"])
     plain = lowered([X, V("y", (1, 4, 1, 8), "fp16", "bc1s")],
                     [ir.Op("op0", "ne.transpose", ["x"], ["y"], {"perm": [0, 3, 2, 1]}, by_p7)], ["x"], ["y"])
-    for module, refused in ((unmade, ["op0"]), (pair, ["op1"]), (plain, ["op0"])):
+    for module, refused in ((unmade, ["op0"]), (pair, ["op1"]), (viewed, ["op2"]), (plain, ["op0"])):
         problems = [p for p in ir.verify(module) if "the transpose census does not record as an exception" in p]
         assert [p.split("op ")[1].split(" ")[0] for p in problems] == refused, problems
         assert [op for _, op, reason in ir.transposes(module) if reason is None] == refused
