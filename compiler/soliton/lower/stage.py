@@ -15,12 +15,37 @@ from . import weights as P5
 COMPONENT = "text"
 
 
+CASTS = frozenset({"soliton.cast", "mlx.AsType"})
+
+
+def unlowered(module):
+    """The ops the passes left that neither the Neural Engine nor the host runs, by kind: [(kind, count, examples)],
+    each example an op id and the parameters it reads."""
+    left = {}
+    for f in module.functions:
+        if f.entry == "reference":
+            continue
+        for op in f.ops:
+            if not op.kind.startswith(("ne.", "host.")) and op.kind not in CASTS:
+                params = ", ".join(op.provenance.get("params", [])) or "no parameters"
+                left.setdefault(op.kind, []).append(f"{op.id} ({params})")
+    return [(k, len(v), v[:2]) for k, v in sorted(left.items())]
+
+
 def lower_module(module, mode, head_shards=1, periods=1):
-    """One traced module lowered: the passes, the partition and the device's precision; ValueError if it fails the
-    verifier."""
+    """One traced module lowered: the passes, the partition and the device's precision. ValueError for a module traced
+    on the CPU, ops the passes leave that no device runs (named with the parameters they read), or a module that fails
+    the verifier."""
+    if module.metadata.get("trace", {}).get("device") == "cpu":
+        raise ValueError("traced on the CPU, where MLX decomposes its fused ops (RMSNorm, RoPE, attention) into "
+                         "primitives the passes do not raise; trace on the GPU to lower")
     for pid, run in PIPELINE:
         module = P5.run(module, mode) if pid == "P5" else layout.run(module, head_shards=head_shards) \
             if run is layout.run else run(module)
+    left = unlowered(module)
+    if left:
+        raise ValueError("the passes left ops no device runs: " + "; ".join(
+            f"{kind} × {n} (e.g. {', '.join(examples)})" for kind, n, examples in left))
     module = precision.run(partition.run(module, periods))
     problems = ir.verify(module)
     if problems:

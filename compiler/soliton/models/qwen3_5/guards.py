@@ -110,6 +110,17 @@ def layer_types(config, checkpoint):
     return None
 
 
+def both_kinds(config, checkpoint):
+    """mlx-lm's Qwen3.5 forward builds an attention mask from its first full-attention layer and a DeltaNet mask from
+    its first linear one: a schedule without one of them fails there."""
+    a = effective(config)
+    kinds = {"full_attention" if (i + 1) % a.full_attention_interval == 0 else "linear_attention"
+             for i in range(a.num_hidden_layers)}
+    missing = sorted({"full_attention", "linear_attention"} - kinds)
+    return (f"no {' or '.join(missing)} layer among {a.num_hidden_layers} (full_attention_interval "
+            f"{a.full_attention_interval}); mlx-lm's forward needs both kinds" if missing else None)
+
+
 def output_gate(config, checkpoint):
     t = text(config)
     if t.get("output_gate_type", "swish") != "swish":
@@ -257,6 +268,7 @@ def outer_copies(config, checkpoint):
 
 
 GUARDS = [Guard("resolves-to-qwen3-5", resolves), Guard("layer-types-match-interval", layer_types),
+          Guard("both-layer-kinds", both_kinds),
           Guard("output-gate-swish", output_gate), Guard("hidden-act-silu", hidden_act), Guard("dense-mlp", dense),
           Guard("rope-supported", rope), Guard("quantization-understood", quantization),
           Guard("components-match-config", components), Guard("outer-copies-agree", outer_copies)]

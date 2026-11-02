@@ -22,6 +22,7 @@ def flat(c):
 FAILING = {
     "resolves-to-qwen3-5": lambda c: c.update(model_type="qwen3_5_moe"),
     "layer-types-match-interval": lambda c: text(c)["layer_types"].reverse(),
+    "both-layer-kinds": lambda c: text(c).update(num_hidden_layers=3, layer_types=["linear_attention"] * 3),
     "output-gate-swish": lambda c: text(c).update(output_gate_type="sigmoid"),
     "hidden-act-silu": lambda c: text(c).update(hidden_act="gelu"),
     "dense-mlp": lambda c: text(c).update(num_experts=8, num_experts_per_tok=2),
@@ -32,6 +33,7 @@ FAILING = {
     "config-keys-accounted": lambda c: text(c).update(sliding_window=4096),
 }
 MORE_FAILING = [
+    ("both-layer-kinds", lambda c: text(c).update(full_attention_interval=1, layer_types=["full_attention"] * 4)),
     ("output-gate-swish", lambda c: text(c).update(attn_output_gate=False)),
     ("rope-supported", lambda c: text(c).update(rope_parameters=None, rope_scaling={"type": "yarn", "factor": 4})),
     ("rope-supported", lambda c: text(c).update(rope_parameters={"rope_type": "default"}, rope_theta=1e7)),
