@@ -44,7 +44,7 @@ MODULES = {
         "soliton.interp": ({"soliton.ir"}, {"numpy"}),
         "soliton.lower": ({"soliton.ir", "soliton.interp", "soliton.quant"}, set()),
         "soliton.quant": (set(), {"numpy", "mlx"}),
-        "soliton.backends": ({"soliton.ir"}, {"coremltools"}),
+        "soliton.backends": ({"soliton.ir"}, {"coremltools", "numpy"}),
         "soliton.bundle": ({"soliton.ir"}, set()),
     },
     "soliton_harness": {
