@@ -1,7 +1,9 @@
-"""`soliton package`, `inspect` and `verify` (stage 4 in 02-workflow.md; 12-bundle.md, ADR-034) on the tiny checkpoint:
-the bundle's manifest matches its schema, its step programs are the lowered programs with every binding defined before
-it is read, its packages are the workspace's (hard links), its embedding table is the checkpoint's bytes, and verify
-finds a changed or missing file. Nothing runs on the Neural Engine here."""
+"""`soliton package`, `inspect` and `verify` (stage 4 in 02-workflow.md; 12-bundle.md, ADR-034) on tiny checkpoints:
+the bundle's manifest matches its schema; its step programs are the lowered programs, one per entry point and KV
+capacity, every binding defined before it is read and each segment's states its own layers'; its packages are the
+workspace's (hard links) and its host data the authored checkpoint's; a degraded bundle, a residency planned for other
+packages or a path that is not a bundle is refused; verify finds a changed or missing file. Nothing runs on the Neural
+Engine here."""
 import argparse
 import json
 import pathlib
@@ -14,6 +16,7 @@ import pytest
 
 from soliton import bundle, cli, ir
 from soliton.models.qwen3_5.tests.configs import write_tiny
+from soliton_harness import placement
 
 SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" /
                      "soliton-bundle.v1.schema.json").read_text())
@@ -29,30 +32,60 @@ def run(*argv):
     return args.handler(args)
 
 
-@pytest.fixture(scope="module")
-def lowered(tmp_path_factory):
-    checkpoint = write_tiny(tmp_path_factory.mktemp("tiny"), mx.bfloat16)
-    work = tmp_path_factory.mktemp("work") / "w"
+def workspace(root, *shapes, check=True, **config):
+    (root / "tiny").mkdir(parents=True)
+    checkpoint = write_tiny(root / "tiny", mx.bfloat16, **config)
+    work = root / "w"
     assert run("author", checkpoint, "-w", work) == 0
-    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,128", "--shape", "prefill=64,128",
-               "--shape", "head=1", "--no-check") == 0
+    assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s)),
+               *(() if check else ("--no-check",))) == 0
     assert run("lower", work) == 0
     return work, checkpoint
 
 
-def residency(work, share=None, off=()):
-    index = json.loads((work / "lowered" / "coreml" / "functions.json").read_text())
-    return {pkg: {fn: ({"cpu": 1.0} if (pkg, fn) in off else share or {"neural_engine": 1.0})
-                  for fn in info["functions"]} for pkg, info in index["packages"].items()}
+def residency(work, off=()):
+    """A residency file as `soliton placement --plan-all` writes it, every function wholly on the Neural Engine but
+    those in `off`."""
+    coreml = work / "lowered" / "coreml"
+    index = json.loads((coreml / "functions.json").read_text())
+    return {"format": "soliton-residency", "format_version": 1, "packages": {
+        pkg: {"compiled_digest": bundle.tree_digest(coreml / info["compiled"]),
+              "functions": {fn: {"cpu": 1.0} if (pkg, fn) in off else {"neural_engine": 1.0}
+                            for fn in info["functions"]}}
+        for pkg, info in index["packages"].items()}}
+
+
+def package(work, out, plan, *flags):
+    (out.parent / "residency.json").write_text(json.dumps(plan))
+    return run("package", work, "-o", out, "--residency", out.parent / "residency.json", *flags)
+
+
+@pytest.fixture(scope="module")
+def lowered(tmp_path_factory):
+    return workspace(tmp_path_factory.mktemp("one"), "decode=1,128", "prefill=64,128", "head=1")
 
 
 @pytest.fixture(scope="module")
 def packaged(lowered, tmp_path_factory):
-    work, checkpoint = lowered
-    root = tmp_path_factory.mktemp("bundle")
-    (root / "residency.json").write_text(json.dumps(residency(work)))
-    assert run("package", work, "-o", root / "tiny.soliton", "--residency", root / "residency.json") == 0
-    return root / "tiny.soliton"
+    work, _ = lowered
+    out = tmp_path_factory.mktemp("bundle") / "tiny.soliton"
+    assert package(work, out, residency(work)) == 0
+    return out
+
+
+def bindings(value):
+    return [value] if isinstance(value, str) else list(value.values() if isinstance(value, dict) else value)
+
+
+def defined_before_read(component):
+    """Every program's bindings are session inputs, persistent states or earlier steps' outputs."""
+    states = {f"{n}[{layer}]" for s in component["states"] for n in s["names"] for layer in s["layers"]}
+    for program, steps in component["step_programs"].items():
+        defined = SESSION | states
+        for step in steps:
+            for b in bindings(step.get("in", [])) + step.get("states", []):
+                assert b in defined, (program, step["op"], b)
+            defined |= set(bindings(step.get("out", [])))
 
 
 def test_the_manifest_matches_its_schema_and_names_every_function(packaged, lowered):
@@ -66,11 +99,12 @@ def test_the_manifest_matches_its_schema_and_names_every_function(packaged, lowe
                               *((f"head_0{j}.mlpackage", "head") for j in range(4))}
     assert {f["load"] for (_, name), f in functions.items() if name.startswith("prefill")} == {"on_demand"}
     assert {f["load"] for (_, name), f in functions.items() if not name.startswith("prefill")} == {"eager"}
-    decode = functions["sb00.mlpackage", "decode_t128"]
-    assert [s["name"] for s in decode["states"]] == [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent")]
+    assert [s["name"] for s in functions["sb00.mlpackage", "decode_t128"]["states"]] == \
+        [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent")]
     kinds = {s["kind"]: s for s in component["states"]}
-    assert kinds["kv"]["shape_per_layer"][-1] == "T" and kinds["kv"]["buckets"] == [128]
-    assert kinds["recurrent"]["scale"] == 256 and kinds["recurrent"]["layers"] == [0, 1, 2]
+    assert kinds["kv"]["names"] == ["kv_k", "kv_v"] and kinds["kv"]["shape_per_layer"][-1] == "T"
+    assert kinds["kv"]["buckets"] == [128] and kinds["recurrent"]["scale"] == 256
+    assert set(component["step_programs"]) == {"decode_t128", "prefill_t128"}
     for name in ("sb00.mlpackage", "compiled/sb00.mlmodelc"):           # hard links, no second copy
         made = next(p for p in sorted((work / "lowered" / "coreml" / name).rglob("*")) if p.is_file())
         assert (packaged / "components" / "text" / made.relative_to(work / "lowered" / "coreml")).stat().st_ino == \
@@ -78,57 +112,54 @@ def test_the_manifest_matches_its_schema_and_names_every_function(packaged, lowe
 
 
 def test_step_programs_bind_every_value_before_it_is_read(packaged):
-    """Each binding a step reads is a session input, a persistent state or written by an earlier step; decode ends in
-    the head, its shards' logits merged and sampled, and prefill in the stack's KV stores."""
+    """Decode ends in the head, its shards' logits merged and sampled; prefill in the stack's KV stores; the segment
+    holds its blocks' Core ML states."""
     component = json.loads((packaged / "manifest.json").read_text())["components"][0]
-    states = {f"{s['kind'] if s['kind'] != 'kv' else t}[{layer}]" for s in component["states"] for layer in s["layers"]
-              for t in (("kv_k", "kv_v") if s["kind"] == "kv" else (s["kind"],))}
-    inputs = {(f["package"].rsplit("/", 1)[1].removesuffix(".mlpackage"), f["name"]): f for f in component["functions"]}
-
-    def names(bindings):
-        return [bindings] if isinstance(bindings, str) else list(bindings.values() if isinstance(bindings, dict)
-                                                                 else bindings)
+    defined_before_read(component)
+    functions = {f"{f['package'].rsplit('/', 1)[1].removesuffix('.mlpackage')}.{f['name']}": f
+                 for f in component["functions"]}
     for program, steps in component["step_programs"].items():
-        defined = SESSION | states
-        for step in steps:
-            for b in names(step.get("in", [])) + step.get("states", []):
-                assert b in defined, (program, step["op"], b)
-            if step["op"] == "predict":
-                f = inputs[tuple(step["function"].split("."))]
-                assert set(step["in"]) == {i["name"] for i in f["inputs"]}
-                assert set(step["out"]) == {o["name"] for o in f["outputs"]}
-            defined |= set(names(step.get("out", [])))
         ops = [s["op"] for s in steps]
         assert ops[0] == "host.embedding_lookup"
-        if program == "decode":
-            assert ops[-2:] == ["host.logits_merge", "host.sample"] and ops.count("predict") == 5
+        predicts = [s for s in steps if s["op"] == "predict"]
+        for p in predicts:
+            f = functions[p["function"]]
+            assert set(p["in"]) == {i["name"] for i in f["inputs"]}
+            assert set(p["out"]) == {o["name"] for o in f["outputs"]}
+        assert predicts[0]["states"] == [f"{k}[{i}]" for i in range(3) for k in ("conv", "recurrent")]
+        if program.startswith("decode"):
+            assert ops[-2:] == ["host.logits_merge", "host.sample"] and len(predicts) == 5
+            assert {p["in"]["hidden"] for p in predicts[1:]} == {"h_out"}
         else:
-            assert ops.count("predict") == 1 and ops[-1] == "host.kv_store"
+            assert len(predicts) == 1 and ops[-1] == "host.kv_store"
 
 
 def test_host_data_is_the_checkpoints(packaged, lowered):
-    """The embedding table byte for byte as the checkpoint stores it, and the tokenizer files as they are."""
-    work, checkpoint = lowered
+    """The embedding table byte for byte as the checkpoint stores it, its format in the lookup step, and the tokenizer
+    files as they are."""
+    _, checkpoint = lowered
     store = ir.WeightStore(checkpoint)
-    path = packaged / "host" / "embedding" / "embedding.safetensors"
-    data = path.read_bytes()
+    data = (packaged / "host" / "embedding" / "embedding.safetensors").read_bytes()
     (n,) = struct.unpack("<Q", data[:8])
     header = json.loads(data[8:8 + n])
     assert set(header) == {f"language_model.model.embed_tokens.{k}" for k in ("weight", "scales", "biases")}
     for name, entry in header.items():
         begin, end = entry["data_offsets"]
         assert data[8 + n + begin:8 + n + end] == store.raw(name).tobytes(), name
-    described = json.loads((packaged / "host" / "embedding" / "embedding.json").read_text())
-    assert described["format"] == {"kind": "affine", "bits": 4, "group_size": 64}
+    component = json.loads((packaged / "manifest.json").read_text())["components"][0]
+    lookup = component["step_programs"]["decode_t128"][0]
+    assert lookup["attrs"]["format"] == {"kind": "affine", "bits": 4, "group_size": 64}
     for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
         assert (packaged / "tokenizer" / name).read_bytes() == (checkpoint / name).read_bytes()
 
 
-def test_verify_finds_a_changed_or_missing_file(packaged, tmp_path, capsys):
+def test_verify_finds_a_changed_or_missing_file_and_ignores_finders(packaged, tmp_path, capsys):
     assert run("verify", packaged) == 0 and run("inspect", packaged) == 0
     assert "converted" in capsys.readouterr().out
     copy = tmp_path / "copy.soliton"
     shutil.copytree(packaged, copy)
+    (copy / "tokenizer" / ".DS_Store").write_bytes(b"\0")
+    assert bundle.verify(copy) == []
     with open(copy / "tokenizer" / "tokenizer.json", "a") as f:
         f.write(" ")
     assert run("verify", copy) == 1 and "content hash differs" in capsys.readouterr().err
@@ -136,18 +167,72 @@ def test_verify_finds_a_changed_or_missing_file(packaged, tmp_path, capsys):
     assert any("no package components/text/head_00.mlpackage" in p for p in bundle.verify(copy))
 
 
-def test_a_function_off_the_neural_engine_degrades_the_bundle_and_a_missing_plan_is_refused(lowered, tmp_path, capsys):
+def test_a_degraded_bundle_needs_leave_and_a_plan_for_other_packages_is_refused(lowered, tmp_path, capsys):
     work, _ = lowered
-    (tmp_path / "residency.json").write_text(json.dumps(residency(work, off={("sb00", "decode_t128")})))
-    assert run("package", work, "-o", tmp_path / "b.soliton", "--residency", tmp_path / "residency.json") == 0
-    manifest = json.loads((tmp_path / "b.soliton" / "manifest.json").read_text())
+    out = tmp_path / "b.soliton"
+    assert package(work, out, residency(work, off={("sb00", "decode_t128")})) == 1
+    assert "would be degraded: sb00.decode_t128 is planned {'cpu': 1.0}" in capsys.readouterr().err
+    assert package(work, out, residency(work, off={("sb00", "decode_t128")}), "--allow-degraded") == 0
+    manifest = json.loads((out / "manifest.json").read_text())
     jsonschema.validate(manifest, SCHEMA)
     assert manifest["status"] == "degraded" and manifest["degraded_reasons"] == ["sb00.decode_t128 is planned "
                                                                                  "{'cpu': 1.0}"]
-    partial = residency(work)
-    del partial["head_02"]
-    (tmp_path / "residency.json").write_text(json.dumps(partial))
-    assert run("package", work, "-o", tmp_path / "b.soliton", "--residency", tmp_path / "residency.json") == 1
-    assert "no planned residency for head_02.head" in capsys.readouterr().err
-    assert json.loads((tmp_path / "b.soliton" / "manifest.json").read_text())["status"] == "degraded"   # kept
+    stale = residency(work)
+    stale["packages"]["head_02"]["compiled_digest"] = "sha256:" + "0" * 64
+    assert package(work, out, stale) == 1
+    assert "planned for another build of head_02" in capsys.readouterr().err
+    assert json.loads((out / "manifest.json").read_text())["status"] == "degraded"       # the old bundle stays
     assert not (tmp_path / "b.soliton.partial").exists()
+    del stale["packages"]["head_02"]
+    assert package(work, out, stale) == 1 and "no planned residency for head_02.head" in capsys.readouterr().err
+
+
+def test_only_a_bundle_is_replaced(lowered, tmp_path, capsys):
+    work, _ = lowered
+    (tmp_path / "notes.soliton").mkdir()
+    (tmp_path / "notes.soliton" / "notes.txt").write_text("x")
+    assert package(work, tmp_path / "notes.soliton", residency(work)) == 1
+    assert "exists and is not a bundle" in capsys.readouterr().err
+    assert (tmp_path / "notes.soliton" / "notes.txt").read_text() == "x"
+    assert package(work, tmp_path / "bundle", residency(work)) == 1 and "ends in .soliton" in capsys.readouterr().err
+
+
+def test_two_segments_at_two_capacities(tmp_path, capsys):
+    """Eight layers (two segments) traced unchecked at two KV capacities: a step program per entry point and capacity,
+    each calling its capacity's functions; the hidden rows pass from segment to segment and on to the head; each
+    segment's states are its own blocks'; unchecked traces degrade the bundle; host data changed since authoring is
+    refused."""
+    work, checkpoint = workspace(tmp_path / "two", "decode=1,128", "decode=1,256", "prefill=64,128", "head=1",
+                                 check=False, num_hidden_layers=8,
+                                 layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 2)
+    out = tmp_path / "two.soliton"
+    assert package(work, out, residency(work)) == 1
+    assert "replay checks were skipped" in capsys.readouterr().err
+    assert package(work, out, residency(work), "--allow-degraded") == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    jsonschema.validate(manifest, SCHEMA)
+    component = manifest["components"][0]
+    assert set(component["step_programs"]) == {"decode_t128", "decode_t256", "prefill_t128"}
+    defined_before_read(component)
+    for program, steps in component["step_programs"].items():
+        capacity = program.rpartition("_t")[2]
+        predicts = [s for s in steps if s["op"] == "predict"]
+        segments = [p for p in predicts if p["function"].startswith("sb")]
+        assert [p["function"] for p in segments] == [f"sb0{s}.{program}" for s in range(2)], program
+        assert segments[1]["in"]["hidden"] == segments[0]["out"]["hidden_out"]
+        assert segments[1]["states"] == [f"{k}[{i}]" for i in (4, 5, 6) for k in ("conv", "recurrent")]
+        stores = [s for s in steps if s["op"] == "host.kv_store"]
+        assert {s["out"][0] for s in stores} == {f"kv_{t}[{L}]" for t in "kv" for L in (3, 7)}
+        if program.startswith("decode"):
+            assert {p["in"]["hidden"] for p in predicts[2:]} == {"h_out"} and len(predicts) == 6
+            assert {s["attrs"]["capacity"] for s in steps if s["op"] == "host.make_mask"} == {int(capacity)}
+    (checkpoint / "tokenizer.json").write_text('{"changed": true}')
+    assert package(work, out, residency(work), "--allow-degraded") == 1
+    assert "not the file the workspace was authored from" in capsys.readouterr().err
+
+
+def test_the_harness_digests_a_package_as_the_bundle_writer_does(lowered):
+    """`soliton placement --plan-all` and `soliton package` compute one digest per compiled package."""
+    work, _ = lowered
+    compiled = work / "lowered" / "coreml" / "compiled" / "sb00.mlmodelc"
+    assert placement.tree_digest(compiled) == bundle.tree_digest(compiled)

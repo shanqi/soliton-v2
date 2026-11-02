@@ -203,6 +203,9 @@ def add_package(subparsers):
                    help="every function's planned residency, as `soliton placement --plan-all` writes it")
     p.add_argument("--checkpoint", help="the checkpoint the workspace was authored from (default: the source "
                                         "authored/spec.json names)")
+    p.add_argument("--allow-degraded", action="store_true",
+                   help="write the bundle even when it is degraded (a function off the Neural Engine, unchecked "
+                        "traces), with the reasons in its manifest")
     p.set_defaults(handler=package)
 
 
@@ -242,7 +245,7 @@ def package(args):
         if family.embedding is None:
             raise ValueError(f"the {family.name} model package names no embedding parameter")
         bundle.write(args.work, args.out, store, family.embedding, json.loads(args.residency.read_text()),
-                     toolchain(), device(), sampling_defaults(store.directory))
+                     toolchain(), device(), sampling_defaults(store.directory), allow_degraded=args.allow_degraded)
     except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton package: {e}", file=sys.stderr)
         return 1

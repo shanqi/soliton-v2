@@ -250,9 +250,9 @@ def model_weights(model, module):
 
 def trace(directory, work, shapes=None, device="gpu", check=True, log=print):
     """Stage 2 for the checkpoint in `directory` into work/traced/. `shapes` ([(entry, S, T)]) defaults to the spec's
-    entry points and buckets; `check` replays each template's first instance and the head against MLX, bit for bit.
-    traced/ is built aside and replaces the old one only when the whole stage succeeds. Returns the IR files written
-    and the goldens."""
+    entry points and buckets; `check` replays each template's first instance and the head against MLX, bit for bit,
+    and checks.json records whether it did (a bundle from unchecked traces is degraded). traced/ is built aside and
+    replaces the old one only when the whole stage succeeds. Returns the IR files written and the goldens."""
     directory, work = pathlib.Path(directory), pathlib.Path(work)
     family = resolve(read_config(directory)[1])
     spec = author(directory, family)
@@ -298,6 +298,7 @@ def trace(directory, work, shapes=None, device="gpu", check=True, log=print):
         (partial / "weights.index.json").write_text(json.dumps(weights.index(), indent=1) + "\n")
         (partial / "goldens").mkdir()
         (partial / "goldens" / "histograms.json").write_text(json.dumps(goldens, indent=1, sort_keys=True) + "\n")
+        (partial / "checks.json").write_text(json.dumps({"replay": "passed" if check else "skipped"}) + "\n")
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise

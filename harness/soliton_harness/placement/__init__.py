@@ -80,21 +80,36 @@ def planned_rows(compiled, function=None, units="cpuAndNeuralEngine"):
                  cost=row.get("cost")) for row in rows]
 
 
+def tree_digest(root):
+    """sha256 over each file's path and digest in path order, Finder's `.DS_Store` aside: the compiled package a
+    residency was planned for, which `soliton package` checks (`soliton.bundle.tree_digest` computes the same)."""
+    root, lines = pathlib.Path(root), []
+    for path in sorted(p for p in root.rglob("*") if p.is_file() and p.name != ".DS_Store"):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            while chunk := f.read(1 << 24):
+                h.update(chunk)
+        lines.append(f"{path.relative_to(root).as_posix()}\t{h.hexdigest()}\n")
+    return "sha256:" + hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
 def plan_directory(directory, units="cpuAndNeuralEngine", log=print):
     """Every function's planned residency in a back end's output (`lowered/coreml/`: its `functions.json` and the
-    compiled packages it names), {package: {function: {device: share}}}, which `soliton package` records in the
-    bundle; nothing runs."""
+    compiled packages it names) as the residency file `soliton package` records in the bundle: {"format":
+    "soliton-residency", "packages": {package: {"compiled_digest", "functions": {function: {device: share}}}}}.
+    Nothing runs."""
     from ..probes import coreml
 
     directory = pathlib.Path(directory)
     index = json.loads((directory / "functions.json").read_text(encoding="utf-8"))
-    out = {}
+    packages = {}
     for package, info in sorted(index["packages"].items()):
+        planned = packages[package] = {"compiled_digest": tree_digest(directory / info["compiled"]), "functions": {}}
         for function in info["functions"]:
             share = coreml.planned_residency(planned_rows(directory / info["compiled"], function, units))
-            out.setdefault(package, {})[function] = share
+            planned["functions"][function] = share
             log(f"{package} {function}: {share}")
-    return out
+    return {"format": "soliton-residency", "format_version": 1, "packages": packages}
 
 
 def traced_run(driver, compiled, name, units, iterations, folder, function=None):
@@ -171,16 +186,16 @@ def add_command(subparsers):
 
 def run_command(args):
     if args.plan_all is not None:
-        if args.out is None:
-            print("error: --plan-all takes --out, the residency file to write")
+        if args.out is None or not args.out.parent.is_dir():
+            print("error: --plan-all takes --out, the residency file to write, in a folder that exists")
             return 2
         try:
             residency = plan_directory(args.plan_all)
+            args.out.write_text(json.dumps(residency, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         except (OSError, ValueError, KeyError, hardware.HardwareError) as exc:
             print(f"error: {exc}")
             return 1
-        args.out.write_text(json.dumps(residency, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        shares = [share for functions in residency.values() for share in functions.values()]
+        shares = [share for planned in residency["packages"].values() for share in planned["functions"].values()]
         wholly = sum(share == {"neural_engine": 1.0} for share in shares)
         print(f"{wholly} of {len(shares)} functions planned wholly on the Neural Engine; wrote {args.out}")
         return 0

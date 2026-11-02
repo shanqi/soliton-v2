@@ -1,20 +1,26 @@
 """Stage 4, package (02-workflow.md, 12-bundle.md; ADR-010, ADR-034): a workspace's lowered output as a `.soliton`
 bundle directory.
 
-- `components/text/` holds the back end's packages and their compiled forms (hard links to `lowered/coreml/`, so a
-  bundle beside its workspace takes no second copy of the weights); `host/embedding/` the embedding table as the
-  checkpoint stores it (an affine weight's codes, scales and biases, byte for byte); `tokenizer/` the checkpoint's
-  tokenizer files and chat template; `provenance/` the authored source and spec, the toolchain and the device;
-  `reports/` the planned residency and each weight's encoding.
-- The manifest's step programs are the lowered step programs (ADR-033), each host op with its attributes (ADR-034),
-  each call a `predict` step whose bindings are its ports: a value's binding is its id within its program (prefixed
-  with the program's name), a persistent state's its state name, the session's inputs `tokens`, `position` and
-  `lengths`. Decode is the embedding lookup, the stack's program, the head's and sampling; prefill stops after the
-  stack, so a prompt's last token goes through decode. Decode and head functions load eagerly, prefill functions on
-  demand (ADR-031). A function not planned wholly on the Neural Engine makes the bundle `degraded`, naming it (stage
-  3's residency oracle, 02-workflow.md).
-- `content_hash` covers every file but `reports/bench/` and `reports/verification.json`, the manifest with its hash
-  blanked. The bundle is built aside and replaces the old one only once whole."""
+- `components/text/` holds the back end's packages and their compiled forms (hard links to `lowered/coreml/`, copies
+  across volumes, so a bundle beside its workspace takes no second copy of the weights); `host/embedding/` the
+  embedding table as the checkpoint stores it (an affine weight's codes, scales and biases, byte for byte);
+  `tokenizer/` the checkpoint's tokenizer files and chat template; `provenance/` the authored source and spec, the
+  toolchain and the device; `reports/` the planned residency and each weight's encoding. The host data must still be
+  the authored checkpoint's (the digests `authored/source.json` records).
+- The manifest's step programs are the lowered step programs (ADR-033), one per entry point and KV capacity
+  (`decode_t8192`, `prefill_t8192`), each host op with its attributes (ADR-034), each call a `predict` step whose
+  bindings are its ports: a value's binding is its id within its program (prefixed with the program's name), a
+  persistent state's its state name (`<name>[<layer>]`, the state entry listing the names), the session's inputs
+  `tokens`, `position` and `lengths`. A decode program is the embedding lookup, the stack's program, the head's and
+  sampling; a prefill program stops after the stack, so a prompt's last token goes through decode. Decode and head
+  functions load eagerly, prefill functions on demand (ADR-031).
+- A bundle is `degraded` when a function is not planned wholly on the Neural Engine (stage 3's residency oracle) or
+  stage 2's replay checks did not run, each reason named; the writer refuses to write one unless allowed. The planned
+  residency must be the residency of these packages (each compiled package's digest).
+- `content_hash` covers every file but `reports/bench/`, `reports/verification.json` and Finder's `.DS_Store`, the
+  manifest with its hash blanked. The bundle is built aside and replaces the old one, which must be a bundle, only
+  once whole."""
+import errno
 import hashlib
 import json
 import os
@@ -25,6 +31,7 @@ import struct
 from soliton import ir
 
 FORMAT = "soliton-bundle"
+RESIDENCY = "soliton-residency"
 COMPONENT = "text"
 MIN_OS = {"macOS": "27.0.1"}                                    # ADR-030
 UNHASHED = ("reports/verification.json",)
@@ -46,11 +53,23 @@ def file_digest(path):
     return h.hexdigest()
 
 
+def _files(root):
+    """A tree's files in path order, as (relative path, path), without Finder's `.DS_Store`."""
+    root = pathlib.Path(root)
+    return [(p.relative_to(root).as_posix(), p) for p in sorted(root.rglob("*"))
+            if p.is_file() and p.name != ".DS_Store"]
+
+
+def tree_digest(root):
+    """sha256 over each file's path and digest in path order: a compiled package's identity in a residency file."""
+    lines = "".join(f"{rel}\t{file_digest(p)}\n" for rel, p in _files(root))
+    return "sha256:" + hashlib.sha256(lines.encode()).hexdigest()
+
+
 def content_hash(root):
     """sha256 over each hashed file's path and digest in path order; the manifest's with its `content_hash` blanked."""
-    root, lines = pathlib.Path(root), []
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        rel = path.relative_to(root).as_posix()
+    lines = []
+    for rel, path in _files(root):
         if rel in UNHASHED or rel.startswith("reports/bench/"):
             continue
         if rel == "manifest.json":
@@ -62,13 +81,32 @@ def content_hash(root):
     return "sha256:" + hashlib.sha256("".join(lines).encode()).hexdigest()
 
 
-def _embedding(store, parameter, directory):
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        shutil.copy2(src, dst)
+
+
+def _authored(source, path):
+    """ValueError unless the checkpoint file at `path` is the one `authored/source.json` records."""
+    want = source.get("files", {}).get(path.name, {}).get("sha256")
+    if want is None or want.removeprefix("sha256:") != file_digest(path):
+        raise BundleError(f"{path} is not the file the workspace was authored from: re-run soliton author, trace and "
+                          "lower")
+
+
+def _embedding(store, parameter, directory, source):
     """The parameter's tensors as stored, byte for byte, in `embedding.safetensors`, with its format in
-    `embedding.json`. Returns the bytes of tensor data."""
-    base = parameter.removesuffix(".weight")
-    names = [n for n in (parameter, f"{base}.scales", f"{base}.biases") if n in store.tensors]
+    `embedding.json`. Returns (the bytes of tensor data, its format)."""
     if parameter not in store.tensors:
         raise BundleError(f"the checkpoint has no embedding parameter {parameter}")
+    base = parameter.removesuffix(".weight")
+    names = [n for n in (parameter, f"{base}.scales", f"{base}.biases") if n in store.tensors]
+    for file in dict.fromkeys(pathlib.Path(store.tensors[n][0]) for n in names):
+        _authored(source, file)
     header, offset = {}, 0
     for name in names:
         _, dtype, shape, start, end = store.tensors[name]
@@ -85,17 +123,19 @@ def _embedding(store, parameter, directory):
                 f.seek(start)
                 for at in range(start, end, CHUNK):
                     out.write(f.read(min(CHUNK, end - at)))
+    fmt = store.source_format(parameter)
     (directory / "embedding.json").write_text(json.dumps(
-        {"parameter": parameter, "format": store.source_format(parameter), "tensors": names,
-         "content_hash": store.content_hash(parameter)}, indent=2) + "\n")
-    return offset
+        {"parameter": parameter, "format": fmt, "tensors": names, "content_hash": store.content_hash(parameter)},
+        indent=2) + "\n")
+    return offset, fmt
 
 
-def _lookup(program):
+def _lookup(program, fmt):
     """The embedding lookup that makes the program's hidden rows from the session's tokens, as it takes them."""
     v = program.value_map()[next(p.value for p in program.args if p.role == "hidden")]
     return {"op": "host.embedding_lookup", "in": "tokens", "out": "h",
-            "attrs": {"shape": list(v.shape), "layout": v.layout, "dtype": v.dtype}}
+            "attrs": {"table": "host/embedding", "format": fmt, "shape": list(v.shape), "layout": v.layout,
+                      "dtype": v.dtype}}
 
 
 def _binder(program, prefix, hidden="h", hidden_out="h_out"):
@@ -145,28 +185,32 @@ def _io(f, names, ports):
 
 
 def _states(modules):
-    """The component's states by kind, from the lowered modules' declarations (the KV caches' last axis is the
-    capacity, ADR-034)."""
+    """The component's states by kind, from the lowered modules' declarations: the layers, the bindings' names, the
+    KV caches' capacities (their last axis, ADR-034) and the recurrent states' scales, one number when every layer
+    has the same."""
     kinds, buckets = {}, set()
     for module in modules.values():
         capacity = module.metadata.get("trace", {}).get("capacity")
         for s in module.states:
             if s.capacity == "bucketed":
                 buckets.add(capacity)
-            layer = int(s.name.split("[")[1].rstrip("]"))
-            kind = kinds.setdefault(s.kind, {"layers": set(), "decl": s})
-            kind["layers"].add(layer)
+            name, _, layer = s.name.partition("[")
+            kind = kinds.setdefault(s.kind, {"layers": {}, "names": {}, "decl": s})
+            kind["layers"].setdefault(int(layer.rstrip("]")), s.scale)
+            kind["names"][name] = None
     out = []
     for kind, found in sorted(kinds.items()):
-        s = found["decl"]
+        s, layers = found["decl"], sorted(found["layers"])
         shape = [*s.shape[:-1], "T"] if s.capacity == "bucketed" else list(s.shape)
-        entry = {"kind": kind, "layers": sorted(found["layers"]), "shape_per_layer": shape, "dtype": s.dtype}
+        entry = {"kind": kind, "layers": layers, "shape_per_layer": shape, "dtype": s.dtype,
+                 "names": list(found["names"])}
         if kind == "kv":
             entry.update(buckets=sorted(b for b in buckets if b is not None), pattern="readonly_io")
         else:
             entry["update"] = "overwrite"
         if kind == "recurrent":
-            entry.update(decay="plain", scale=s.scale)
+            scales = [found["layers"][layer] for layer in layers]
+            entry.update(decay="plain", scale=scales[0] if len(set(scales)) == 1 else scales)
         out.append(entry)
     return out
 
@@ -190,24 +234,52 @@ def _package_bytes(path):
     return sum(p.stat().st_size for p in pathlib.Path(path).rglob("*") if p.is_file() and "weights" in p.parts)
 
 
-def write(work, out, store, embedding, residency, toolchain, device=None, sampling=None, log=print):
+def _program_name(module):
+    trace = module.metadata["trace"]
+    return trace["entry"] + (f"_t{trace['capacity']}" if trace.get("capacity") is not None else "")
+
+
+def _destination(out):
+    """`out`, which must end in `.soliton` and, when it exists, be a bundle: packaging replaces it whole."""
+    out = pathlib.Path(out)
+    if out.suffix != ".soliton":
+        raise BundleError(f"{out}: a bundle's path ends in .soliton")
+    if out.exists():
+        manifest = out / "manifest.json"
+        try:
+            ok = json.loads(manifest.read_text()).get("format") == FORMAT
+        except (OSError, ValueError):
+            ok = False
+        if not ok:
+            raise BundleError(f"{out} exists and is not a bundle; packaging would replace it")
+    return out
+
+
+def write(work, out, store, embedding, residency, toolchain, device=None, sampling=None, allow_degraded=False,
+          log=print):
     """The bundle of workspace `work` at `out` (a `.soliton` directory): `store` is the checkpoint's weight store (the
     embedding table and tokenizer come from its directory), `embedding` the parameter the runtime's lookup reads,
-    `residency` {package: {function: {device: share}}} planned for every function, `toolchain` and `device` what
-    provenance records, `sampling` the model's sampling defaults. Returns the manifest."""
-    work, out = pathlib.Path(work), pathlib.Path(out)
+    `residency` a residency file as `soliton placement --plan-all` writes it for these packages, `toolchain` and
+    `device` what provenance records, `sampling` the model's sampling defaults. A degraded bundle is refused unless
+    `allow_degraded`. Returns the manifest."""
+    work, out = pathlib.Path(work), _destination(out)
     coreml = work / "lowered" / "coreml"
     if not (coreml / "functions.json").is_file():
         raise BundleError(f"{coreml} holds no back end output: run soliton lower with the Core ML back end first")
+    if residency.get("format") != RESIDENCY:
+        raise BundleError(f"the residency file is not a {RESIDENCY} file: write it with soliton placement --plan-all")
+    planned = residency["packages"]
     index = json.loads((coreml / "functions.json").read_text())
     modules = {f: ir.loads((work / "lowered" / "text" / f).read_text()) for f in index["calls"]}
     missing = [f"{p}.{f}" for p, info in index["packages"].items() for f in info["functions"]
-               if not residency.get(p, {}).get(f)]
+               if not planned.get(p, {}).get("functions", {}).get(f)]
     if missing:
         raise BundleError(f"no planned residency for {', '.join(missing[:4])}" +
                           (f" (and {len(missing) - 4} more)" if len(missing) > 4 else ""))
     spec = json.loads((work / "authored" / "spec.json").read_text())
     source = json.loads((work / "authored" / "source.json").read_text())
+    checks = work / "traced" / "checks.json"
+    replay = json.loads(checks.read_text()).get("replay") if checks.is_file() else None
     partial = out.with_name(out.name + ".partial")
     shutil.rmtree(partial, ignore_errors=True)
     try:
@@ -216,9 +288,12 @@ def write(work, out, store, embedding, residency, toolchain, device=None, sampli
         functions, weights_bytes = [], 0
         for pkg, info in sorted(index["packages"].items()):
             for name in (info["package"], info["compiled"]):
-                shutil.copytree(coreml / name, text / name, copy_function=os.link)
+                shutil.copytree(coreml / name, text / name, copy_function=_link_or_copy)
+            if tree_digest(text / info["compiled"]) != planned[pkg].get("compiled_digest"):
+                raise BundleError(f"the residency file was planned for another build of {pkg}: re-run soliton "
+                                  "placement --plan-all")
             weights_bytes += _package_bytes(text / info["package"])
-            tag = file_digest(next(iter(sorted((text / info["package"]).rglob("Manifest.json")))))[:8]
+            tag = file_digest(text / info["package"] / "Manifest.json")[:8]
             for fname, desc in info["functions"].items():
                 f = modules[desc["module"]].function(desc["function"])
                 io_in = _io(f, desc["args"], f.args)
@@ -227,14 +302,15 @@ def write(work, out, store, embedding, residency, toolchain, device=None, sampli
                          "template": desc["function"], "display_name": f"soliton-{tag}-{COMPONENT}-{pkg}-{fname}",
                          "load": "on_demand" if fname.startswith("prefill") else "eager",
                          "inputs": io_in(desc["inputs"]), "outputs": io_out(desc["outputs"]),
-                         "planned_residency": residency[pkg][fname]}
+                         "planned_residency": planned[pkg]["functions"][fname]}
                 if desc["states"]:
                     entry["states"] = io_in(desc["states"])
                 functions.append(entry)
-        host_bytes = _embedding(store, embedding, partial / "host" / "embedding")
+        host_bytes, fmt = _embedding(store, embedding, partial / "host" / "embedding", source)
         tokenizer = partial / "tokenizer"
         tokenizer.mkdir()
         for name in dict.fromkeys([*source.get("host", {}).get("tokenizer", []), source["host"]["chat_template"]]):
+            _authored(source, pathlib.Path(store.directory) / name)
             shutil.copy2(pathlib.Path(store.directory) / name, tokenizer / name)
         provenance = partial / "provenance"
         provenance.mkdir()
@@ -248,30 +324,36 @@ def write(work, out, store, embedding, residency, toolchain, device=None, sampli
         encodings = {w.id: {"path": w.path, "source_format": w.source_format, "target_encoding": w.target_encoding,
                             "content_hash": w.content_hash} for m in modules.values() for w in m.weights}
         (reports / "weights.json").write_text(json.dumps(encodings, indent=2, sort_keys=True) + "\n")
-        by_entry = {m.metadata["trace"]["entry"]: (f, m) for f, m in modules.items()}
+        head = next(((f, m) for f, m in modules.items() if m.metadata["trace"]["entry"] == "head"), None)
         programs = {}
-        if "decode" in by_entry:
-            f, m = by_entry["decode"]
-            steps = [_lookup(m.functions[0]),
-                     *_steps(m, "decode", index["calls"][f], index, _binder(m.functions[0], "decode"))]
-            if "head" in by_entry:
-                hf, hm = by_entry["head"]
-                steps += _steps(hm, "head", index["calls"][hf], index,
-                                _binder(hm.functions[0], "head", hidden="h_out"))
-                steps.append({"op": "host.sample", "in": "logits", "out": "next_token"})
-            programs["decode"] = steps
-        if "prefill" in by_entry:
-            f, m = by_entry["prefill"]
-            programs["prefill"] = [_lookup(m.functions[0]),
-                                   *_steps(m, "prefill", index["calls"][f], index,
-                                           _binder(m.functions[0], "prefill"))]
-        rope = next((s["attrs"] for s in programs.get("decode", []) if s["op"] == "host.rope_tables"), None)
+        for f, m in sorted(modules.items()):
+            entry = m.metadata["trace"]["entry"]
+            if entry == "head":
+                continue
+            name = _program_name(m)
+            if name in programs:
+                raise BundleError(f"two modules make step program {name}")
+            steps = [_lookup(m.functions[0], fmt),
+                     *_steps(m, entry, index["calls"][f], index, _binder(m.functions[0], name))]
+            if entry == "decode" and head is not None:
+                steps += _steps(head[1], "head", index["calls"][head[0]], index,
+                                _binder(head[1].functions[0], f"{name}.head", hidden="h_out"))
+                steps.append({"op": "host.sample", "in": "logits", "out": "next_token", "attrs": {"method": "greedy"}})
+            programs[name] = steps
+        rope = next((s["attrs"] for steps in programs.values() for s in steps if s["op"] == "host.rope_tables"), None)
         component = spec["components"][0]
-        off = [f"{f['package'].rsplit('/', 1)[-1].removesuffix('.mlpackage')}.{f['name']} is planned "
-               f"{f['planned_residency']}" for f in functions if f["planned_residency"] != {"neural_engine": 1.0}]
+        reasons = [f"{f['package'].rsplit('/', 1)[-1].removesuffix('.mlpackage')}.{f['name']} is planned "
+                   f"{f['planned_residency']}" for f in functions if f["planned_residency"] != {"neural_engine": 1.0}]
+        if replay != "passed":
+            reasons.append("stage 2's replay checks " + ("were skipped (soliton trace --no-check)" if replay else
+                                                         "are not recorded (traced/checks.json)"))
+        if reasons and not allow_degraded:
+            raise BundleError("the bundle would be degraded: " + "; ".join(reasons[:4]) +
+                              (f" (and {len(reasons) - 4} more)" if len(reasons) > 4 else "") +
+                              "; package it anyway with --allow-degraded")
         manifest = {
-            "format": FORMAT, "format_version": 1, "status": "degraded" if off else "converted",
-            **({"degraded_reasons": off} if off else {}),
+            "format": FORMAT, "format_version": 1, "status": "degraded" if reasons else "converted",
+            **({"degraded_reasons": reasons} if reasons else {}),
             "model": {"family": spec["family"], "source": spec["source"]["repo"],
                       "revision": spec["source"]["revision"]},
             "backend": {"kind": "coreml", "min_os": MIN_OS},
@@ -299,7 +381,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, sampli
         out.rename(old)
     partial.rename(out)
     shutil.rmtree(old, ignore_errors=True)
-    log(f"wrote {out}: {len(functions)} functions; step programs "
+    log(f"wrote {out}: {manifest['status']}, {len(functions)} functions; step programs "
         f"{', '.join(f'{k} ({len(v)} steps)' for k, v in programs.items())}")
     return manifest
 

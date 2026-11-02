@@ -181,14 +181,18 @@ def test_plan_all_plans_every_function_a_back_end_wrote(tmp_path, monkeypatch, c
     placement.add_command(parser.add_subparsers())
     args = parser.parse_args(["placement", "--plan-all", str(tmp_path), "--out", str(tmp_path / "residency.json")])
     assert args.handler(args) == 0
-    assert json.loads((tmp_path / "residency.json").read_text()) == {
-        "head_00": {"head": {"cpu": 1.0}}, "sb00": {"decode_t8": {"neural_engine": 1.0},
-                                                   "prefill_t8": {"neural_engine": 1.0}}}
+    digest = placement.tree_digest(tmp_path / "compiled" / "absent")            # no files: the empty listing's
+    assert json.loads((tmp_path / "residency.json").read_text()) == {"format": "soliton-residency", "format_version": 1,
+                                                                    "packages": {
+        "head_00": {"compiled_digest": digest, "functions": {"head": {"cpu": 1.0}}},
+        "sb00": {"compiled_digest": digest, "functions": {"decode_t8": {"neural_engine": 1.0},
+                                                          "prefill_t8": {"neural_engine": 1.0}}}}}
     assert sorted(seen) == [("head_00.mlmodelc", "head"), ("sb00.mlmodelc", "decode_t8"),
                             ("sb00.mlmodelc", "prefill_t8")]
     assert "2 of 3 functions planned wholly on the Neural Engine" in capsys.readouterr().out
-    args = parser.parse_args(["placement", "--plan-all", str(tmp_path)])
-    assert args.handler(args) == 2
+    for out in ([], ["--out", str(tmp_path / "missing" / "residency.json")]):       # checked before planning
+        args = parser.parse_args(["placement", "--plan-all", str(tmp_path), *out])
+        assert args.handler(args) == 2
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")
