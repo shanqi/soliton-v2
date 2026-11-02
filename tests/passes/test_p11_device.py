@@ -30,6 +30,9 @@ def test_each_called_function_runs_on_the_cpu_in_fp16_as_the_declared_rounding_d
             codes = sum(1 for v in f.values if (v.const or {}).get("exact") == "codes")
             assert mil_ops(model).count("constexpr_blockwise_shift_scale") == codes > 0, name
         held = {s.name for s in model.get_spec().description.state}
+        kinds = {s.name: s.kind for s in module.states}
+        assert held == {n for p, n in zip(f.args, coreml.names(f.args), strict=True)
+                        if p.state is not None and kinds[p.state] in ("conv", "recurrent")}, name
         state, feed = model.make_state(), {}
         for p, n in zip(f.args, coreml.names(f.args), strict=True):
             if n in held:                       # write_state takes float32 and stores the state's fp16

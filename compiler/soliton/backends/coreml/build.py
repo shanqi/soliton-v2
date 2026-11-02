@@ -3,11 +3,12 @@ multifunction package per segment instance, `sb<NN>.mlpackage`, with that instan
 (`decode_t8192`, `prefill_t8192`: the entry point and its KV capacity), and one per head shard, `head_<NN>.mlpackage`
 (`head`); each compiled to `compiled/<package>.mlmodelc`, a path that stays put across launches, as Core ML's
 specialization cache, keyed by path, needs; and `functions.json`: each module's calls in its step program's order, and
-each package's functions with the IR function, instance and port names that run them."""
+each package's functions with the IR function and instance that run them and the model's port names (its inputs,
+outputs and Core ML states, apart)."""
 import json
 import pathlib
 
-from .emit import EmitError, names, output_names
+from .emit import EmitError, ports
 from .package import compile_package, package
 
 FORMAT = "soliton-coreml-functions"
@@ -65,18 +66,16 @@ def build(modules, out, bind, precision="fp16", states="mlstate", log=print):
              "calls": {file: [{"package": p, "function": f} for p, f in c] for file, c in calls.items()}}
     (out / "compiled").mkdir(parents=True)
     for pkg, functions in sorted(packages.items()):
-        entries, weights, ports = {}, {}, {}
+        entries, weights, described = {}, {}, {}
         for fname, (file, fn, instance) in functions.items():
             module = modules[file]
             weights.update(bind(module, needed(module, fn, instance)))
             entries[fname] = module
-            f = module.function(fn)
-            ports[fname] = {"module": file, "function": fn, "instance": instance, "inputs": names(f.args),
-                            "outputs": output_names(f)}
+            described[fname] = {"module": file, "function": fn, "instance": instance, **ports(module, fn, states)}
         path = package(entries, fn, weights, out / f"{pkg}.mlpackage", instance, precision, states)
         compile_package(path, out / "compiled" / f"{pkg}.mlmodelc")
         index["packages"][pkg] = {"package": f"{pkg}.mlpackage", "compiled": f"compiled/{pkg}.mlmodelc",
-                                  "functions": ports}
+                                  "functions": described}
         log(f"{pkg}: {', '.join(functions)}")
     (out / "functions.json").write_text(json.dumps(index, indent=2) + "\n")
     return index

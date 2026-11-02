@@ -23,8 +23,13 @@ def _aside(path, suffix):
 
 
 def _replace(path, partial):
-    shutil.rmtree(path, ignore_errors=True)
+    """`partial` in `path`'s place: the old one moves aside first, so only two renames apart is nothing there."""
+    old = path.with_name(f"{path.stem}.old{path.suffix}")
+    shutil.rmtree(old, ignore_errors=True)
+    if path.exists():
+        path.rename(old)
     partial.rename(path)
+    shutil.rmtree(old, ignore_errors=True)
     return path
 
 

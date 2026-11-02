@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 
 from soliton import cli, ir
+from soliton.backends import coreml
 from soliton.models.qwen3_5.tests.configs import write_tiny
 
 SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json").read_text())
@@ -82,7 +83,8 @@ def test_lower_takes_entry_points_at_several_kv_capacities(tmp_path, capsys):
 
 def test_lower_writes_a_core_ml_package_per_segment_instance_and_head_shard(traced_work):
     """Each package holds its instance's function from every module that calls it, compiled beside it; functions.json
-    names the package and function of every call; the device build (fp16, Core ML states) runs on the CPU."""
+    names the package and function of every call and each function's ports as the model has them (inputs, outputs and
+    Core ML states apart); the device build (fp16, Core ML states) runs on the CPU."""
     assert run("lower", traced_work, "--mode", "exact") == 0
     out = traced_work / "lowered" / "coreml"
     shards = [f"head_{j:02d}" for j in range(4)]
@@ -95,19 +97,23 @@ def test_lower_writes_a_core_ml_package_per_segment_instance_and_head_shard(trac
                               "prefill@S64,T128.ir.json": [{"package": "sb00", "function": "prefill_t128"}]}
     decode = index["packages"]["sb00"]["functions"]["decode_t128"]
     assert (decode["function"], decode["instance"]) == ("segment", "segment0")
-    spec = ct.models.MLModel(str(out / "sb00.mlpackage"), skip_model_load=True).get_spec()
-    assert [f.name for f in spec.description.functions] == ["decode_t128", "prefill_t128"]
+    for name, package in index["packages"].items():
+        spec = ct.models.MLModel(str(out / package["package"]), skip_model_load=True).get_spec()
+        assert [f.name for f in spec.description.functions] == list(package["functions"]), name
+        for f in spec.description.functions:                # by name: Core ML may list outputs in its own order
+            described = package["functions"][f.name]
+            assert [{p.name for p in ports} for ports in (f.input, f.output, f.state)] == \
+                [set(described[k]) for k in ("inputs", "outputs", "states")], (name, f.name)
+    assert decode["states"] == [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent")]
     module = ir.loads((traced_work / "lowered" / "text" / "decode@S1,T128.ir.json").read_text())
     f = module.function("segment")
     model = ct.models.CompiledMLModel(str(out / "compiled" / "sb00.mlmodelc"), ct.ComputeUnit.CPU_ONLY,
                                       function_name="decode_t128")
-    held = {s.name for s in spec.description.functions[0].state}
     rng, values = np.random.default_rng(0), f.value_map()
     feed = {n: (rng.standard_normal(values[p.value].shape) * 0.5).astype(np.float16)
-            for p, n in zip(f.args, decode["inputs"], strict=True) if n not in held}
+            for p, n in zip(f.args, coreml.names(f.args), strict=True) if n in decode["inputs"]}
     got = model.predict(feed, state=model.make_state())
-    assert set(got) == set(decode["outputs"]) - {f"{n}_next" for n in held}
-    assert all(np.isfinite(a).all() for a in got.values())
+    assert set(got) == set(decode["outputs"]) and all(np.isfinite(a).all() for a in got.values())
 
 
 def test_lower_can_stop_at_the_ir_and_refuses_another_checkpoint(traced_work, tmp_path, capsys):
@@ -118,6 +124,23 @@ def test_lower_can_stop_at_the_ir_and_refuses_another_checkpoint(traced_work, tm
     assert run("lower", traced_work, "--checkpoint", other) == 1
     assert "is not the checkpoint" in capsys.readouterr().err
     assert sorted(p.name for p in (traced_work / "lowered").iterdir()) == ["text"]     # the old output stays
+
+
+def test_lower_refuses_a_checkpoint_whose_weights_changed_since_the_trace(tmp_path, capsys):
+    """The spec pins the checkpoint's path and config, not its bytes: each weight is held to the trace's content hash,
+    so weights rewritten in place (names, dtypes, shapes and config.json unchanged) are refused."""
+    (tmp_path / "tiny").mkdir()
+    checkpoint = write_tiny(tmp_path / "tiny", mx.bfloat16)
+    work = tmp_path / "w"
+    assert run("author", checkpoint, "-w", work) == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,128", "--shape", "head=1", "--no-check") == 0
+    path = str(checkpoint / "model.safetensors")
+    changed = {k: v * 1.5 + 0.01 if mx.issubdtype(v.dtype, mx.floating) else v for k, v in mx.load(path).items()}
+    mx.eval(list(changed.values()))
+    mx.save_safetensors(path, changed)
+    assert run("lower", work) == 1
+    assert "the checkpoint's bytes are not the ones traced" in capsys.readouterr().err
+    assert not (work / "lowered").exists()
 
 
 def test_lower_needs_the_traced_modules(tmp_path, capsys):

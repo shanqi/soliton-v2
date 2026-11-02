@@ -152,15 +152,23 @@ def weight_store(work, checkpoint=None):
 
 
 def coreml_backend(work, checkpoint=None):
-    """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint."""
+    """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint and
+    held to the content hash the trace recorded (the spec pins the checkpoint's path and config, not its bytes)."""
     from soliton.backends import coreml
     from soliton.lower import weights as P5
 
     def write(directory, modules):
-        store = weight_store(work, checkpoint)
+        store, hashes = weight_store(work, checkpoint), {}
 
         def bind(module, ids):
-            return P5.bind(dataclasses.replace(module, weights=[w for w in module.weights if w.id in ids]), store)
+            refs = [w for w in module.weights if w.id in ids]
+            for w in refs:
+                if w.path not in hashes:
+                    hashes[w.path] = store.content_hash(w.path)
+                if hashes[w.path] != w.content_hash:
+                    raise ValueError(f"{w.path}: the checkpoint's bytes are not the ones traced (its content hash "
+                                     "differs); re-run soliton author and soliton trace")
+            return P5.bind(dataclasses.replace(module, weights=refs), store)
         coreml.build(modules, directory / "coreml", bind)
     return write
 

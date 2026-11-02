@@ -42,8 +42,9 @@ def test_a_segment_instance_packages_decode_and_prefill_together(traced, tmp_pat
 
 
 def test_the_device_build_shares_its_states_between_entry_points(traced, tmp_path):
-    """The fp16 build with Core ML states: both functions declare the same states, and decode, run from the compiled
-    package on the CPU only, takes the state prefill wrote."""
+    """The fp16 build with Core ML states: both functions declare the same states; run from the compiled package on the
+    CPU only, prefill leaves its next states in them and decode computes from those, each within fp16's budget (2e-2)
+    of the interpreter's declared rounding."""
     entries = {entry: stage.lower_module(traced[entry][0], "exact") for entry in ("decode", "prefill")}
     weights = P5.bind(entries["decode"], store(traced, "decode"))
     path = coreml.package(entries, "segment", weights, tmp_path / "segment0.mlpackage", "segment0")
@@ -53,21 +54,27 @@ def test_the_device_build_shares_its_states_between_entry_points(traced, tmp_pat
     declared = {e: [(s.name, tuple(s.type.stateType.arrayType.shape)) for s in f.state] for e, f in functions.items()}
     assert [n for n, _ in declared["decode"]] == [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent")]
     assert declared["prefill"] == declared["decode"]
-    compiled, state = coreml.compile_package(path), None
-    held = {n for n, _ in declared["decode"]}
+    compiled, held, state, written = coreml.compile_package(path), {n for n, _ in declared["decode"]}, None, {}
     for entry in ("prefill", "decode"):                 # the inputs the step program computes for its call
-        ((name, _, inputs),) = calls(entries[entry], weights, np.random.default_rng(7))
+        ((name, instance, inputs),) = calls(entries[entry], weights, np.random.default_rng(7))
         f = entries[entry].function(name)
-        model = ct.models.CompiledMLModel(str(compiled), ct.ComputeUnit.CPU_ONLY, function_name=entry)
         ports = list(zip(f.args, coreml.names(f.args), strict=True))
-        if state is None:                               # prefill starts from the program's states; decode takes its
+        model = ct.models.CompiledMLModel(str(compiled), ct.ComputeUnit.CPU_ONLY, function_name=entry)
+        if state is None:                               # prefill starts from the program's states
             state = model.make_state()
             for p, n in ports:
                 if n in held:
                     state.write_state(n, inputs[p.value].astype(np.float16).astype(np.float32))
-        feed = {n: inputs[p.value].astype(np.float16) for p, n in ports if n not in held}
-        assert all(np.isfinite(a).all() for a in model.predict(feed, state=state).values()), entry
-    assert all(np.isfinite(state.read_state(n)).all() for n in held)
+        else:                                           # decode, from the states prefill wrote
+            inputs = {**inputs, **{p.value: written[n] for p, n in ports if n in held}}
+        got = model.predict({n: inputs[p.value].astype(np.float16) for p, n in ports if n not in held}, state=state)
+        want = interp.run(entries[entry], name, inputs, weights, instance=instance, rounding="declared")
+        for p, n in zip(f.results, coreml.output_names(f), strict=True):
+            kept = next((m for q, m in ports if m in held and q.state == p.state), None)
+            a, b = want[p.value], state.read_state(kept) if kept else got[n]
+            np.testing.assert_allclose(np.asarray(b, np.float32).reshape(a.shape), a, rtol=0,
+                                       atol=2e-2 * float(np.abs(a).max()), err_msg=f"{entry} {n}")
+        written = {n: np.asarray(state.read_state(n), np.float32) for n in held}
 
 
 def test_paths_take_their_suffix_and_a_failed_rebuild_keeps_the_old_package(traced, tmp_path):

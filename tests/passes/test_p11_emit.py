@@ -86,13 +86,15 @@ def test_a_matmul_by_a_value_made_of_constants_transposes_it_first():
     np.testing.assert_allclose(_run(module, {"x": x})["z"], x @ np.swapaxes(np.sqrt(c), -1, -2), rtol=1e-5, atol=1e-5)
 
 
-def test_a_slice_of_the_whole_value_is_the_value_by_python_bounds():
-    """An end past the axis is still the whole axis (the IR's slices are Python's): the emitted program holds no
-    slice_by_index (the converter's own passes would drop it later, but not before Core ML's CPU crashed on one)."""
+@pytest.mark.parametrize("end, stride", [([1, 4, 1, 99], None), ([1, 4, 1, 8], [2, 1, 1, 1])])
+def test_a_slice_of_the_whole_value_is_the_value_by_python_bounds(end, stride):
+    """An end past the axis, or a stride over an axis of one, still takes the whole value (the IR's slices are
+    Python's): the emitted program holds no slice_by_index (the converter's own passes would drop it later, but not
+    before Core ML's CPU crashed on one)."""
     values = [ir.Value("x", (1, 4, 1, 8), "fp32", "bc1s"), ir.Value("y", (1, 4, 1, 8), "fp32", "bc1s"),
               ir.Value("z", (1, 4, 1, 8), "fp32", "bc1s")]
-    ops = [ir.Op("op0", "ne.slice", ["x"], ["y"], {"begin": [0, 0, 0, 0], "end": [1, 4, 1, 99]}),
-           ir.Op("op1", "ne.add", ["y", "x"], ["z"])]
+    attrs = {"begin": [0, 0, 0, 0], "end": end, **({"stride": stride} if stride else {})}
+    ops = [ir.Op("op0", "ne.slice", ["x"], ["y"], attrs), ir.Op("op1", "ne.add", ["y", "x"], ["z"])]
     module = _function(values, ops, [ir.Port("x", "hidden")], [ir.Port("z", "hidden_out")])
     program = coreml.emit(module, "f", {}, precision="fp32", states="io")
     assert "slice_by_index" not in [op.op_type for op in program.functions["main"].operations]

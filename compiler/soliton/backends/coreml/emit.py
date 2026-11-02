@@ -57,6 +57,20 @@ def output_names(f):
     return names(f.results, next_states=True, taken=names(f.args))
 
 
+def ports(module, name, states="mlstate"):
+    """The emitted model's ports for function `name`: {"inputs", "outputs", "states"}, each a list of names; a Core ML
+    state is neither an input nor an output (its next value updates it)."""
+    f = module.function(name)
+    kinds = {s.name: s.kind for s in module.states}
+    held = {p.state for p in f.args if p.state is not None and kinds.get(p.state) in CORE_ML_STATES} \
+        if states == "mlstate" else set()
+    args = list(zip(f.args, names(f.args), strict=True))
+    return {"inputs": [n for p, n in args if p.state not in held or p.state is None],
+            "outputs": [n for p, n in zip(f.results, output_names(f), strict=True) if p.state not in held or
+                        p.state is None],
+            "states": [n for p, n in args if p.state is not None and p.state in held]}
+
+
 def _bf16(x):
     """float32 rounded to bfloat16 (to nearest, ties to even), held in float32."""
     bits = np.asarray(x, np.float32).view(np.uint32)
@@ -219,7 +233,7 @@ def _op(op, args, where, name, fixed=None):
     if k == "ne.slice":
         stride = a.get("stride")
         shape = list(args[0].shape)
-        if all(slice(b, e, s).indices(n) == (0, n, 1) for b, e, s, n in
+        if all(range(*slice(b, e, s).indices(n)) == range(n) for b, e, s, n in
                zip(a["begin"], a["end"], stride or [1] * len(shape), shape, strict=True)):
             return args[0]                  # the whole input, its bounds read as Python's: Core ML's CPU crashes on it
         return mb.slice_by_index(x=args[0], begin=list(a["begin"]), end=list(a["end"]), name=name,
