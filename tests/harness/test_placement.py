@@ -17,6 +17,16 @@ FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "placement"
 NAME = "soliton-3ad06bff-model-probe-main"
 
 
+def no_driver():
+    """Why the bench driver cannot run here (the planned level asks it for the compute plan), or None."""
+    from soliton_harness import hardware
+    try:
+        hardware.driver_path()
+    except hardware.HardwareError as exc:
+        return str(exc)
+    return None
+
+
 def observed(units):
     folder = FIXTURES / units
     log = json.loads((folder / "calls.json").read_text())
@@ -149,6 +159,8 @@ def test_plan_rows_without_a_cost_are_kept(tmp_path, monkeypatch):
 @pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")
 def test_a_named_function_gets_its_own_plan(tmp_path):
     """The plan of a function other than the package's default one (coremltools only plans the default)."""
+    if reason := no_driver():
+        pytest.skip(f"no plan here: {reason}")
     import coremltools as ct
 
     from soliton_harness.probes import coreml
@@ -170,6 +182,8 @@ def test_a_named_function_gets_its_own_plan(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")
 def test_the_planned_level_end_to_end(tmp_path):
+    if reason := no_driver():
+        pytest.skip(f"no plan here: {reason}")
     proc = subprocess.run([sys.executable, "-m", "soliton_harness.cli", "placement", "--probe", "--levels", "plan",
                            "--store", str(tmp_path / "store")], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr

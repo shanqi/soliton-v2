@@ -56,6 +56,19 @@ def test_lower_writes_a_verified_program_per_traced_module(traced_work, mode, ca
     assert sorted(p.name for p in traced_work.iterdir()) == ["authored", "lowered", "traced"]
 
 
+def test_lower_takes_entry_points_at_several_kv_capacities(tmp_path, capsys):
+    """Each KV capacity has KV buffers of its own shape; the DeltaNet states, one buffer for all, still agree."""
+    (tmp_path / "tiny").mkdir()
+    checkpoint = write_tiny(tmp_path / "tiny", mx.bfloat16)
+    work = tmp_path / "w"
+    assert run("author", checkpoint, "-w", work) == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,128", "--shape", "decode=1,256",
+               "--shape", "prefill=64,128", "--no-check") == 0
+    assert run("lower", work) == 0, capsys.readouterr().err
+    assert sorted(p.name for p in (work / "lowered" / "text").iterdir()) == [
+        "decode@S1,T128.ir.json", "decode@S1,T256.ir.json", "prefill@S64,T128.ir.json"]
+
+
 def test_lower_needs_the_traced_modules(tmp_path, capsys):
     assert run("lower", tmp_path / "empty") == 1
     assert "run soliton trace first" in capsys.readouterr().err
