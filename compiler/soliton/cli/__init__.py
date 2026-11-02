@@ -354,6 +354,8 @@ def run_bundle(args):
         loaded = time.time()
         session.prefill(prompt[:-1])
         prefilled = time.time()
+        session.prepare(f"decode_t{session.capacity}")
+        ready = time.time()
         tokens, token, steps, end = [], prompt[-1], 0, "the token limit"
         while len(tokens) < args.max_tokens:
             if session.capacity is not None and session.position >= session.capacity:
@@ -370,9 +372,9 @@ def run_bundle(args):
         print(f"soliton run: {e}", file=sys.stderr)
         return 1
     print(tokenizer.decode(tokens))
-    print(f"[{len(prompt)} prompt tokens, {len(tokens)} generated, ending at {end}; load {loaded - started:.1f} s, "
-          f"prefill {prefilled - loaded:.1f} s, decode {(done - prefilled) / max(steps, 1):.2f} s per step on "
-          f"{args.units}; diagnostic times]", file=sys.stderr)
+    print(f"[{len(prompt)} prompt tokens, {len(tokens)} generated, ending at {end}; open {loaded - started:.1f} s, "
+          f"prefill {prefilled - loaded:.1f} s, decode functions loaded in {ready - prefilled:.1f} s, decode "
+          f"{(done - ready) / max(steps, 1):.2f} s per step on {args.units}; diagnostic times]", file=sys.stderr)
     return 0
 
 

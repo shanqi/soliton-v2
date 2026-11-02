@@ -148,24 +148,53 @@ def test_a_session_holds_one_entry_points_functions_at_a_time(tiny):
     prefill functions beside anything else (EXP-0036); decode's functions load again after a prefill."""
     path, _, _ = tiny
     runtime = prototype.Runtime(path, "cpu_only")
-    loaded, model = [], runtime.model
+    loads, model = [], runtime.model
 
     def watched(key):
+        new = key not in runtime.models
         out = model(key)
-        loaded.append((key, set(runtime.models)))
+        if new:
+            loads.append((key, set(runtime.models)))
         return out
 
     runtime.model = watched
     session = prototype.Session(runtime)
-    session.generate(PROMPT, 2)
-    session.prefill(PROMPT[:3])
+    session.generate(PROMPT, 2)                     # 78 tokens prefilled: two chunks
+    session.prefill(PROMPT[:3])                     # a third
     session.decode(PROMPT[3])
     prefill = {k for k in runtime.functions if runtime.functions[k]["load"] == "on_demand"}
-    assert prefill and {f for f, _ in loaded} == set(runtime.functions)
-    for function, models in loaded:
+    assert prefill and {f for f, _ in loads} == set(runtime.functions)
+    for function, models in loads:
         assert models == {function} if function in prefill else not models & prefill, (function, models)
-    calls = [f for f, _ in loaded if f in prefill]
-    assert len(calls) >= 3 and not any(f in prefill for f in runtime.models)
+    counts = {f: sum(g == f for g, _ in loads) for f in runtime.functions}
+    assert counts == {f: 3 if f in prefill else 2 for f in runtime.functions}, counts   # a load per call; decode's
+    assert not prefill & set(runtime.models)                                             # again after each prefill
+
+
+def test_releasing_functions_changes_no_result(tiny):
+    """Two prompts on one session, the second after decoding the first, give logits and states bitwise equal to the
+    same session on a runtime that never releases a function (Core ML's CPU is deterministic): no state is lost,
+    stale or swapped at a release, whatever its effect on the logits."""
+    path, _, _ = tiny
+    runs = []
+    for release in (True, False):
+        runtime = prototype.Runtime(path, "cpu_only")
+        if not release:
+            runtime.hold = lambda keys: None
+        session = prototype.Session(runtime)
+        logits = session.generate(PROMPT, 3)[1]
+        session.prefill(PROMPT[5:40])                # at position 82, in the cache's second half
+        logits += [session.decode(t)[0] for t in (11, 12)]
+        held = {b: v for b, v in session.persistent.items() if b.startswith("kv_")}
+        for (_, bindings), (maker, state) in session.mlstates.items():
+            ports = [s["name"] for s in runtime.functions[maker]["states"]]
+            held |= state if isinstance(state, dict) else {b: state.read_state(n)
+                                                           for n, b in zip(ports, bindings, strict=True)}
+        runs.append((logits, held))
+    (a, held_a), (b, held_b) = runs
+    assert all(np.array_equal(x, y) for x, y in zip(a, b, strict=True))
+    assert held_a.keys() == held_b.keys()
+    assert all(np.array_equal(np.asarray(held_a[k], np.float32), np.asarray(held_b[k], np.float32)) for k in held_a)
 
 
 def test_core_ml_carries_the_states_from_prefill_into_decode(tiny):
@@ -183,8 +212,8 @@ def test_core_ml_carries_the_states_from_prefill_into_decode(tiny):
         got = {b: v for b, v in core.persistent.items() if b.startswith("kv_")}
         for (_, bindings), (maker, state) in core.mlstates.items():     # read out at a release, or an MLState
             names = [s["name"] for s in runtime.functions[maker]["states"]]
-            values = state if isinstance(state, dict) else {n: state.read_state(n) for n in names}
-            got |= {b: values[n] for n, b in zip(names, bindings, strict=True)}
+            got |= state if isinstance(state, dict) else {b: state.read_state(n)
+                                                          for n, b in zip(names, bindings, strict=True)}
         assert got.keys() == ref.persistent.keys()
         for b, v in got.items():
             want = np.asarray(ref.persistent[b], np.float32).reshape(-1)
@@ -265,8 +294,12 @@ def test_soliton_run(tiny, tmp_path, capsys):
     assert f"[{len(PROMPT)} prompt tokens, {len(want)} generated, ending at " in out.err
     code, out = cli("--prompt", words((PROMPT * 2)[:126]), "--max-tokens", 8)
     assert code == 0 and "3 generated, ending at the KV capacity (128 positions)" in out.err, out
-    for flag in ("--sample", "--chat"):
-        assert cli("--prompt", "w5 w6", "--max-tokens", 2, flag)[0] == 0
+    code, greedy = cli("--prompt", words(PROMPT), "--max-tokens", 4)
+    code_s, sampled = cli("--prompt", words(PROMPT), "--max-tokens", 4, "--sample")
+    assert code == code_s == 0 and sampled.out != greedy.out
+    chat = tokenizer.apply_chat_template([{"role": "user", "content": "w5 w6"}], add_generation_prompt=True)
+    code, out = cli("--prompt", "w5 w6", "--max-tokens", 2, "--chat")
+    assert code == 0 and f"[{len(chat)} prompt tokens" in out.err and len(chat) != 2
     assert cli("--prompt", "", "--max-tokens", 2)[0] == 2
     assert cli("--prompt", "w5", "--max-tokens", 0)[0] == 2
     code, out = cli("--prompt", words((PROMPT * 2)[:129]))

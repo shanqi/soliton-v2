@@ -11,13 +11,13 @@ tokens and parity runs.
   chunks of its prefill program, then decodes token by token, never interleaving the two (EXP-0035).
 - Each function wires its own copy of its weights, apart from its package siblings', and on a 24 GB machine the
   27B's two entry points do not fit together, nor its 16 prefill functions beside anything else (EXP-0036). So a step
-  program's run first releases every loaded function it does not call: the eager functions (decode) load at start and
-  again after a prefill, and a function that loads on demand (prefill) loads for each call and is released after it.
+  program's run first releases every loaded function it does not call. A function loads when first called (or when
+  `Session.prepare` readies its program): an eager one (decode) stays loaded until another program runs, and one
+  that loads on demand (prefill) is released after each call.
   Before a function is released, every session on the runtime reads out the states in the MLStates it made; the next
   function to use them writes them into a new MLState of its own.
 - A session's position never passes its KV capacity: a prefill or decode step that would is refused before it runs.
 - The embedding table is memory-mapped and dequantized one row at a time."""
-import gc
 import json
 import pathlib
 import struct
@@ -185,8 +185,8 @@ def sampler(temperature=1.0, top_p=1.0, top_k=0, seed=0):
 
 
 class Runtime:
-    """A bundle's component loaded for Core ML on `units` ("cpu_and_ne" or "cpu_only"): its eager functions now, the
-    others when first called; `hold` releases what a step program does not call."""
+    """A bundle's component for Core ML on `units` ("cpu_and_ne" or "cpu_only"): each function loads when first
+    called, and `hold` releases what a step program does not call."""
 
     def __init__(self, path, units="cpu_and_ne", component="text"):
         self.bundle = Bundle(path)
@@ -198,9 +198,6 @@ class Runtime:
         self.units, self.models, self.sessions = UNITS[units], {}, weakref.WeakSet()
         pipeline = next(p for p in self.bundle.manifest["pipelines"] if component in p["components"])
         self.table = EmbeddingTable(self.bundle.path / pipeline["host"]["embedding"])
-        for key, f in self.functions.items():
-            if f["load"] == "eager":
-                self.model(key)
 
     def model(self, key):
         """The function `package.name`, loaded from the package's compiled form beside it."""
@@ -218,9 +215,8 @@ class Runtime:
         if released:
             for session in list(self.sessions):
                 session.read_out(released)
-            for key in released:
+            for key in released:                    # freed here unless a caller still holds the model
                 del self.models[key]
-            gc.collect()
 
 
 def unsupported(component):
@@ -270,26 +266,37 @@ class Session:
 
     def state(self, key, bindings):
         """The MLState of the states `bindings` in the function's package, made by the first function to use them:
-        zero, or the values read out when the function that made the previous one was released."""
+        zero, or the values read out, by binding, when the function that made the previous one was released."""
         ident = (key.split(".", 1)[0], tuple(bindings))
         maker, held = self.mlstates.get(ident, (None, {}))
         if isinstance(held, dict):
-            names = [s["name"] for s in self.runtime.functions[key].get("states", [])]
-            if held and set(held) != set(names):
-                raise BundleError(f"{key}'s states {names} are not the states {sorted(held)} of {maker}")
+            ports = self.runtime.functions[key].get("states", [])
+            if len(ports) != len(bindings):
+                raise BundleError(f"{key} has {len(ports)} states; its step binds {len(bindings)}")
             state = self.runtime.model(key).make_state()
-            for s in self.runtime.functions[key].get("states", []):
-                state.write_state(s["name"], held.get(s["name"], np.zeros(s["shape"], np.float32)))
+            for port, b in zip(ports, bindings, strict=True):
+                state.write_state(port["name"], held[b] if held else np.zeros(port["shape"], np.float32))
             self.mlstates[ident] = key, state
             return state
         return held
 
     def read_out(self, keys):
-        """Hold as host arrays the states in the MLStates that the functions `keys` made, before their release."""
+        """Hold as host arrays, by binding, the states in the MLStates the functions `keys` made, before their
+        release."""
         for ident, (maker, held) in list(self.mlstates.items()):
             if maker in keys and not isinstance(held, dict):
-                self.mlstates[ident] = maker, {s["name"]: held.read_state(s["name"])
-                                               for s in self.runtime.functions[maker].get("states", [])}
+                ports = self.runtime.functions[maker].get("states", [])
+                self.mlstates[ident] = maker, {b: held.read_state(port["name"])
+                                               for port, b in zip(ports, ident[1], strict=True)}
+
+    def prepare(self, name):
+        """Ready step program `name`: the other functions released and its eager ones loaded (a run loads them as it
+        calls them), so that its first run is timed like the rest."""
+        keys = {s["function"] for s in self.programs[name] if s["op"] == "predict"}
+        self.runtime.hold(keys)
+        for key in sorted(keys):
+            if self.runtime.functions[key]["load"] == "eager":
+                self.runtime.model(key)
 
     def run(self, name, inputs):
         """One run of step program `name` on the session's inputs, the runtime holding only the functions it calls;
@@ -312,6 +319,7 @@ class Session:
         model = self.runtime.model(key)
         out = model.predict(feed, state=self.state(key, step["states"])) if step.get("states") else \
             model.predict(feed)
+        del model                                   # so that a release frees it
         if self.runtime.functions[key]["load"] == "on_demand":
             self.runtime.hold(set(self.runtime.models) - {key})
         return {b: out[n] for n, b in step["out"].items()}

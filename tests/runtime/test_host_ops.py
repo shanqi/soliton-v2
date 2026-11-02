@@ -124,6 +124,10 @@ def manifest(**change):
     ({"components": [{"name": "text", "states": [], "step_programs": {"d": [{"op": "host.sample", "seed": 1}]}}]},
      "a host.sample step with unknown fields seed"),
     ({"pipelines": [{"name": "chat", "driver": "autoregressive", "speed": 2}]}, "pipeline chat: unknown fields speed"),
+    ({"pipelines": [{"name": "chat", "driver": "autoregressive", "host": {"embedding": "e", "lm_head": "h"}}]},
+     "pipeline chat host: unknown fields lm_head"),
+    ({"pipelines": [{"name": "chat", "driver": "autoregressive", "host": {"rope": {"partial_dims": 4, "yarn": 1}}}]},
+     "pipeline chat host rope: unknown fields yarn"),
 ])
 def test_the_reader_refuses_what_it_does_not_know(change, message):
     assert bundle.refusals(manifest(), os_version="27.2") == []
@@ -146,6 +150,9 @@ def test_the_readers_field_tables_are_the_schemas():
         assert bundle.STATE_FIELDS[kind] == set(defs[f"{kind}_state"]["properties"]), kind
     assert bundle.STATE_KINDS == set(defs["state_kind"]["enum"])
     assert bundle.PIPELINE_FIELDS == set(defs["pipeline"]["properties"])
+    host = defs["pipeline"]["properties"]["host"]
+    assert bundle.HOST_FIELDS == set(host["properties"]) and bundle.ROPE_FIELDS == set(host["properties"]["rope"][
+        "properties"])
 
 
 def test_the_reader_hashes_as_the_writer_does(tmp_path):

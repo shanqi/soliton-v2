@@ -24,6 +24,7 @@ STATE_FIELDS = {"kv": frozenset({"kind", "layers", "shape_per_layer", "dtype", "
                 "recurrent": frozenset({"kind", "layers", "shape_per_layer", "dtype", "update", "decay", "scale",
                                         "names"})}
 PIPELINE_FIELDS = frozenset({"name", "driver", "components", "host"})
+HOST_FIELDS, ROPE_FIELDS = frozenset({"embedding", "rope"}), frozenset({"partial_dims", "theta"})
 STEP_OPS, STATE_KINDS = frozenset(STEP_FIELDS), frozenset(STATE_FIELDS)
 DRIVERS = frozenset({"autoregressive"})
 UNHASHED = ("reports/verification.json",)
@@ -88,8 +89,11 @@ def refusals(manifest, os_version=None):
     for p in manifest.get("pipelines", []):
         if p.get("driver") not in DRIVERS:
             out.append(f"pipeline {p.get('name')}: unknown driver {p.get('driver')}")
-        if extra := set(p) - PIPELINE_FIELDS:
-            out.append(f"pipeline {p.get('name')}: unknown fields {_list(extra)}")
+        host = p.get("host", {})
+        for where, value, fields in (("", p, PIPELINE_FIELDS), (" host", host, HOST_FIELDS),
+                                     (" host rope", host.get("rope", {}), ROPE_FIELDS)):
+            if extra := set(value) - fields:
+                out.append(f"pipeline {p.get('name')}{where}: unknown fields {_list(extra)}")
     return out
 
 
