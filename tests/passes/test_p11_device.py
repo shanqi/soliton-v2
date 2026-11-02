@@ -1,0 +1,42 @@
+"""P11's device build (fp16, the conv and recurrent states as Core ML states), as the Neural Engine takes it, run by
+Core ML on the CPU only: within fp16's budget of the interpreter's declared rounding, which rounds every value to its
+declared dtype and flushes subnormals. Every new graph runs here before any Neural Engine run. Nothing runs on the
+Neural Engine here."""
+import numpy as np
+import pytest
+from test_p11_emit import calls, store
+
+from soliton import interp
+from soliton.backends import coreml
+from soliton.lower import stage
+from soliton.lower import weights as P5
+
+BUDGET = 2e-2      # of each output's largest value, the end-to-end test's fp16 budget (measured: at most 8.9e-3, in
+                   # prefill; decode 6.5e-3, the head shards 4.3e-3)
+
+
+@pytest.mark.parametrize("mode", ["exact", "fp16"])
+@pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/gdn", "prefill/gdn", "decode/hd256",
+                                   "prefill/hd256", "prefill/bf16", "decode/deep", "prefill/mixed", "head/mixed"])
+def test_each_called_function_runs_on_the_cpu_in_fp16_as_the_declared_rounding_does(traced, entry, mode):
+    module = stage.lower_module(traced[entry][0], mode, head_shards=4 if entry.startswith("head") else 1)
+    weights = P5.bind(module, store(traced, entry))
+    for name, instance, inputs in calls(module, weights, np.random.default_rng(0)):
+        f = module.function(name)
+        want = interp.run(module, name, inputs, weights, instance=instance, rounding="declared")
+        model = coreml.convert(coreml.emit(module, name, weights, instance), "fp16")
+        held = {s.name for s in model.get_spec().description.state}
+        state, feed = model.make_state(), {}
+        for p, n in zip(f.args, coreml.names(f.args), strict=True):
+            if n in held:                       # write_state takes float32 and stores the state's fp16
+                state.write_state(n, inputs[p.value].astype(np.float16).astype(np.float32))
+            else:
+                feed[n] = inputs[p.value].astype(np.float16)
+        got = model.predict(feed, state=state)
+        written = {p.state: n for p, n in zip(f.args, coreml.names(f.args), strict=True) if n in held}
+        for p, n in zip(f.results, coreml.output_names(f), strict=True):
+            a = want[p.value]
+            out = state.read_state(written[p.state]) if p.state in written else got[n]
+            assert np.isfinite(out).all(), f"{name} {instance} {n}"
+            np.testing.assert_allclose(np.asarray(out, np.float32).reshape(a.shape), a, rtol=0,
+                                       atol=BUDGET * float(np.abs(a).max()), err_msg=f"{name} {instance} {n}")
