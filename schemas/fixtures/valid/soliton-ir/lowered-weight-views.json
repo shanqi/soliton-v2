@@ -68,6 +68,10 @@
         {
           "value": "conv",
           "role": "conv_rows"
+        },
+        {
+          "value": "shard_offset",
+          "role": "shard_rows"
         }
       ],
       "states": [],
@@ -250,6 +254,36 @@
             1,
             1,
             8
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s"
+        },
+        {
+          "id": "shard_bias",
+          "shape": [
+            4,
+            2,
+            1,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s",
+          "const": {
+            "weight": "w_down",
+            "rows": [
+              4,
+              8
+            ],
+            "exact": "bias"
+          }
+        },
+        {
+          "id": "shard_offset",
+          "shape": [
+            1,
+            4,
+            1,
+            1
           ],
           "dtype": "fp16",
           "layout": "bc1s"
@@ -507,6 +541,28 @@
               "P6"
             ]
           }
+        },
+        {
+          "id": "op10",
+          "kind": "ne.conv1x1",
+          "operands": [
+            "sums",
+            "shard_bias"
+          ],
+          "results": [
+            "shard_offset"
+          ],
+          "attrs": {},
+          "provenance": {
+            "params": [
+              "layers.0.mlp.down_proj.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
         }
       ],
       "regions": [
@@ -522,7 +578,8 @@
             "op6",
             "op7",
             "op8",
-            "op9"
+            "op9",
+            "op10"
           ]
         }
       ]

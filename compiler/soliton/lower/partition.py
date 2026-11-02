@@ -13,6 +13,9 @@ periods and the step program that runs them.
 - The step program is a function of the module's entry kind: the stack's arguments (hidden, the position and lengths
   the host reads, every block's states) and results (hidden and every next state), its ops the host work and one
   `host.predict` call per segment, in order.
+- A head module's function splits at P6's channel concat of the logits' projection shards: each shard is a function
+  computing the head up to its rows (`<head>_shard_<j>`), and the head program calls them all and merges their logits
+  on the host (`host.logits_merge`, (S, V) in float32).
 
 The check is exact: the program reproduces the blocks run one after another."""
 import hashlib
@@ -21,7 +24,7 @@ from collections import Counter
 
 from soliton import ir
 
-from .rewrite import stamp
+from .rewrite import Graph, stamp
 
 PASS = "P10"
 INTEGERS = frozenset({"int8", "int16", "int32", "uint8", "uint32", "bool"})
@@ -183,8 +186,54 @@ class Program:
         return results
 
 
+MOVES = frozenset({"ne.reshape", "ne.transpose", "mlx.Reshape", "mlx.Transpose"})
+
+
+def heads(module):
+    """A head module as its shards (the operands of the channel concat that makes the logits, or the one projection
+    when there is no concat) and the head program."""
+    f = next(f for f in module.functions if f.entry == "head")
+    g = Graph(f)
+    v = next(p.value for p in f.results if p.role == "logits")
+    while v in g.producer and g.producer[v].kind in MOVES:
+        v = g.producer[v].operands[0]
+    concat = g.producer.get(v)
+    parts = concat.operands if concat is not None and concat.kind == "ne.concat" and concat.attrs["axis"] == 1 else [v]
+    shards = []
+    for j, part in enumerate(parts):
+        needed, stack = set(), [part]
+        while stack:
+            op = g.producer.get(stack.pop())
+            if op is not None and op.id not in needed:
+                needed.add(op.id)
+                stack.extend(op.operands)
+        ops = [op for op in f.ops if op.id in needed]
+        used = {p.value for p in f.args} | {o for op in ops for o in (*op.operands, *op.results)}
+        shards.append(ir.Function(f"{f.name}_shard_{j}", "head", f.args, [ir.Port(part, "logits")], f.states,
+                                  [x for x in f.values if x.id in used], ops))
+    p = Program(module)
+    fv = f.value_map()
+    args = [ir.Port(p.new(fv[q.value], q.role), q.role, q.state) for q in f.args]
+    outs = []
+    for j, shard in enumerate(shards):
+        outs.append(p.new(shard.value_map()[shard.results[0].value], f"shard{j}"))
+        p.ops.append(stamp(ir.Op(f"call{j}", "host.predict", [a.value for a in args], [outs[-1]],
+                                 {"function": shard.name}, _origin()), PASS))
+    ((shape, dtype),) = ir.infer("host.logits_merge", [p.values[o] for o in outs], {})
+    merged = ir.Value("logits", shape, dtype)
+    p.values[merged.id] = merged
+    p.ops.append(stamp(ir.Op("merge", "host.logits_merge", outs, [merged.id], {}, _origin()), PASS))
+    program = ir.Function(f.name, "head", args, [ir.Port(merged.id, "logits")], f.states, list(p.values.values()),
+                          p.ops)
+    return ir.Module(module.stage, module.metadata, [program, *shards], module.weights, module.states,
+                     module.templates)
+
+
 def run(module, periods=1):
-    """P10 over a stack module: segments of `periods` schedule periods, and the step program."""
+    """P10 over a stack module (segments of `periods` schedule periods, and the step program) or a head module (its
+    shards and the head program)."""
+    if not module.templates and any(f.entry == "head" for f in module.functions):
+        return heads(module)
     order = sorted(((int(i.name.removeprefix("layer")), t) for t in module.templates for i in t.instances),
                    key=lambda x: x[0])
     if not order or [L for L, _ in order] != list(range(len(order))):

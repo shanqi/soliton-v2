@@ -19,6 +19,10 @@
     "path": "/stage",
     "keyword": "enum"
   },
+  "weight-rows-not-a-range.json": {
+    "path": "/functions/0/values/15/const/rows",
+    "keyword": "maxItems"
+  },
   "weight-view-unknown.json": {
     "path": "/functions/0/values/1/const/exact",
     "keyword": "enum"

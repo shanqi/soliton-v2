@@ -52,9 +52,10 @@ def bc_shape(shape, kind, form=ROWS):
 
 
 class Lowering:
-    def __init__(self, f):
+    def __init__(self, f, head_shards=1):
         self.f, self.values = f, {v.id: v for v in f.values}
         self.ops, self.bc, self.pending, self.n = [], {}, set(), 0
+        self.shards, self.logits = head_shards, {p.value for p in f.results if p.role == "logits"}
 
     # -- values and ops
     def new(self, shape, dtype, layout, hint):
@@ -117,6 +118,15 @@ class Lowering:
         return self.one("ne.add", [self.one("ne.reshape", [main], {"shape": [1, o, 1, s]}, op),
                                    self.one("ne.conv1x1", [sums, bias], {}, op)], {}, op)
 
+    def sharded(self, x, w, op):
+        """The head's projection as `shards` projections over row ranges of its weight, concatenated over channels;
+        P10 makes each one a function (09-partitioning.md, the LM head's shards)."""
+        rows, cols = self.values[w].shape
+        bounds = [rows * i // self.shards for i in range(self.shards + 1)]
+        parts = [self.project(x, self.weight_as(w, (hi - lo, cols), rows=[lo, hi]), op)
+                 for lo, hi in zip(bounds, bounds[1:], strict=False)]
+        return self.one("ne.concat", parts, {"axis": 1}, op)
+
     def projects(self, op, weights):
         """Whether project() takes each weight: dense, or affine with the op's 4- or 8-bit format."""
         return all(self.values[w].dtype != "uint32" or (op.attrs.get("bits") in (4, 8) and "group_size" in op.attrs)
@@ -177,7 +187,8 @@ class Lowering:
             x = self.get(ops[0], BC1S)
             if x is None:
                 return False
-            self.define(op.results[0], self.project(x, ops[1], op), BC1S)
+            sharded = self.shards > 1 and op.results[0] in self.logits
+            self.define(op.results[0], (self.sharded if sharded else self.project)(x, ops[1], op), BC1S)
             return True
         if k == "soliton.glu_mlp" and all(values[w].weight is not None for w in ops[1:]) and self.projects(op, ops[1:]):
             x = self.get(ops[0], BC1S)
@@ -361,9 +372,11 @@ class Lowering:
         return substitute(lowered, lowered.ops, {})
 
 
-def run(module):
-    """P6 over every function of the module but the composites' reference functions."""
+def run(module, head_shards=1):
+    """P6 over every function of the module but the composites' reference functions; the projection that makes the
+    logits in `head_shards` row shards."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
-    out = consistent(module, [f if f.name in references else Lowering(f).run() for f in module.functions])
+    out = consistent(module, [f if f.name in references else Lowering(f, head_shards).run()
+                              for f in module.functions])
     out.stage = "lowered"
     return out

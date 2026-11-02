@@ -54,7 +54,8 @@ def _constant(value, weights, symbols, where, formats=None):
     (codes, scales, biases), its codes declared as uint32). A dense weight may be declared in its consumer's layout
     of the stored array: transposed by the constant's `perm`, if it has one, then with unit axes added or removed,
     as (O, I, 1, 1) for a conv's (O, I) matrix. An affine weight may be declared as a part of its `exact`
-    decomposition (the constant's `exact`, read with the weight's source format from `formats`)."""
+    decomposition (the constant's `exact`, read with the weight's source format from `formats`). A constant's `rows`
+    [lo, hi] takes those rows of the stored array (of an affine weight's codes, scales and biases) before the rest."""
     if value.weight is None:
         array = cast(value.const["inline"], value.dtype if value.dtype in NUMPY_DTYPES or value.dtype == "bf16"
                      else "fp32")
@@ -63,6 +64,9 @@ def _constant(value, weights, symbols, where, formats=None):
     if weights is None or value.weight not in weights:
         raise InterpError(f"no data for weight {value.weight} (constant {value.id})")
     data = weights[value.weight]
+    if "rows" in value.const:
+        lo, hi = value.const["rows"]
+        data = tuple(np.asarray(d)[lo:hi] for d in data) if isinstance(data, tuple) else np.asarray(data)[lo:hi]
     if "exact" in value.const:
         array = _exact(value, data, (formats or {}).get(value.weight), where)
         _check_shape(value, array, symbols, where)

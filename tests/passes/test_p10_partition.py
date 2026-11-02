@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from soliton import interp, ir
-from soliton.lower import PIPELINE, partition
+from soliton.lower import PIPELINE, layout, partition
 from soliton.lower import weights as P5
 
 
@@ -105,3 +105,30 @@ def test_two_periods_per_segment_make_one_call(traced):
     (template,) = after.templates
     assert [i.name for i in template.instances] == ["segment0"]
     assert Counter(op.kind for op in after.function("decode").ops)["host.predict"] == 1
+
+
+@pytest.mark.parametrize("mode", ["fp16", "exact"])
+@pytest.mark.parametrize("shards", [1, 4, 3])
+@pytest.mark.parametrize("entry", ["head", "head/bf16"])
+def test_the_head_program_merges_its_shards_exactly(traced, entry, shards, mode):
+    """P6 lowers the logits' projection in row shards, and P10 makes each a function: the head program's (S, V)
+    logits equal the unsharded head's, for an even split, an uneven one (1024 rows in 3) and one shard."""
+    module = traced[entry][0]
+    for pid, run in PIPELINE:
+        module = P5.run(module, mode) if pid == "P5" else layout.run(module, head_shards=shards) if run is layout.run \
+            else run(module)
+    after = partition.run(module)
+    assert ir.verify(after) == [], ir.verify(after)[:5]
+    assert [f.name for f in after.functions] == ["head", *(f"head_shard_{j}" for j in range(shards))]
+    reference = lowered(traced[entry][0], mode)
+    weights = P5.bind(reference, store(traced, entry))
+    f = reference.function("head")
+    x = (np.random.default_rng(3).standard_normal(f.value_map()[f.args[0].value].shape) * 0.5).astype(np.float32)
+    want = interp.run(reference, "head", {f.args[0].value: x}, weights)[f.results[0].value]
+    program = after.function("head")
+    got = interp.run(after, "head", {program.args[0].value: x}, weights)[program.results[0].value]
+    np.testing.assert_array_equal(got, want.reshape(got.shape))
+    for j in range(shards):
+        rows = {v.const["rows"][1] - v.const["rows"][0] for v in after.function(f"head_shard_{j}").values
+                if v.const and "rows" in v.const}
+        assert len(rows) == (shards > 1), rows
