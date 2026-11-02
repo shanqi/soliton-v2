@@ -48,7 +48,7 @@ def _reshape(view, shape):
                 parts.append((need, s * (n // need)))
                 axes.insert(0, (n // need, s))
                 need = 1
-        for (n1, s1), (n2, s2) in zip(parts, parts[1:], strict=False):
+        for (_, s1), (n2, s2) in zip(parts, parts[1:], strict=False):
             if s1 != n2 * s2:
                 return None
         out.append((d, parts[-1][1]) if parts else (d, 0))
