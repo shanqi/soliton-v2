@@ -1,0 +1,531 @@
+{
+  "format": "soliton-ir",
+  "format_version": 1,
+  "stage": "lowered",
+  "metadata": {
+    "family": "qwen3_5",
+    "model_package": "qwen3_5",
+    "source": {
+      "repo": "tests/fixtures/qwen3_5-tiny-4bit",
+      "revision": null
+    },
+    "mlx": "0.32.4",
+    "mlx_lm": "0.32.2",
+    "device_profile": "sha256:9a107e1bd7eac0500c1a1efbf91d36e1106d21444b0c2f50629439271da925c4"
+  },
+  "weights": [
+    {
+      "id": "w_down",
+      "path": "layers.0.mlp.down_proj.weight",
+      "shape": [
+        8,
+        16
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": "exact",
+      "content_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "id": "w_conv",
+      "path": "layers.0.linear_attn.conv1d.weight",
+      "shape": [
+        8,
+        4,
+        1
+      ],
+      "source_format": {
+        "kind": "bf16"
+      },
+      "target_encoding": "fp16",
+      "content_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  ],
+  "states": [],
+  "templates": [],
+  "functions": [
+    {
+      "name": "exact_projection",
+      "entry": "block",
+      "args": [
+        {
+          "value": "x",
+          "role": "hidden"
+        },
+        {
+          "value": "window",
+          "role": "window"
+        }
+      ],
+      "results": [
+        {
+          "value": "y",
+          "role": "hidden_out"
+        },
+        {
+          "value": "conv",
+          "role": "conv_rows"
+        }
+      ],
+      "states": [],
+      "values": [
+        {
+          "id": "x",
+          "shape": [
+            1,
+            128,
+            1,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s",
+          "role": "hidden"
+        },
+        {
+          "id": "codes",
+          "shape": [
+            16,
+            64,
+            1,
+            1
+          ],
+          "dtype": "int4",
+          "layout": "bc1s",
+          "const": {
+            "weight": "w_down",
+            "exact": "scales"
+          }
+        },
+        {
+          "id": "groups",
+          "shape": [
+            1,
+            16,
+            1,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s"
+        },
+        {
+          "id": "groups4",
+          "shape": [
+            1,
+            2,
+            8,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s"
+        },
+        {
+          "id": "main",
+          "shape": [
+            1,
+            1,
+            8,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s"
+        },
+        {
+          "id": "main_rows",
+          "shape": [
+            1,
+            8,
+            1,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s"
+        },
+        {
+          "id": "x4",
+          "shape": [
+            1,
+            2,
+            64,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s"
+        },
+        {
+          "id": "sums",
+          "shape": [
+            1,
+            2,
+            1,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s"
+        },
+        {
+          "id": "bias",
+          "shape": [
+            8,
+            2,
+            1,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s",
+          "const": {
+            "weight": "w_down",
+            "exact": "bias"
+          }
+        },
+        {
+          "id": "offset",
+          "shape": [
+            1,
+            8,
+            1,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s"
+        },
+        {
+          "id": "y",
+          "shape": [
+            1,
+            8,
+            1,
+            1
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s"
+        },
+        {
+          "id": "window",
+          "shape": [
+            1,
+            4,
+            1,
+            8
+          ],
+          "dtype": "fp16",
+          "layout": "taps"
+        },
+        {
+          "id": "kernel",
+          "shape": [
+            1,
+            4,
+            1,
+            8
+          ],
+          "dtype": "fp16",
+          "layout": "taps",
+          "const": {
+            "weight": "w_conv",
+            "perm": [
+              1,
+              0,
+              2
+            ]
+          }
+        },
+        {
+          "id": "taps",
+          "shape": [
+            1,
+            4,
+            1,
+            8
+          ],
+          "dtype": "fp16",
+          "layout": "taps"
+        },
+        {
+          "id": "conv",
+          "shape": [
+            1,
+            1,
+            1,
+            8
+          ],
+          "dtype": "fp16",
+          "layout": "bc1s"
+        }
+      ],
+      "ops": [
+        {
+          "id": "op0",
+          "kind": "ne.grouped_conv1x1",
+          "operands": [
+            "x",
+            "codes"
+          ],
+          "results": [
+            "groups"
+          ],
+          "attrs": {
+            "groups": 2
+          },
+          "provenance": {
+            "params": [
+              "layers.0.mlp.down_proj.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
+        },
+        {
+          "id": "op1",
+          "kind": "ne.reshape",
+          "operands": [
+            "groups"
+          ],
+          "results": [
+            "groups4"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              2,
+              8,
+              1
+            ]
+          },
+          "provenance": {
+            "params": [
+              "layers.0.mlp.down_proj.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
+        },
+        {
+          "id": "op2",
+          "kind": "ne.reduce_sum",
+          "operands": [
+            "groups4"
+          ],
+          "results": [
+            "main"
+          ],
+          "attrs": {
+            "axes": [
+              1
+            ],
+            "keep_dims": true
+          },
+          "provenance": {
+            "params": [
+              "layers.0.mlp.down_proj.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
+        },
+        {
+          "id": "op3",
+          "kind": "ne.reshape",
+          "operands": [
+            "main"
+          ],
+          "results": [
+            "main_rows"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              8,
+              1,
+              1
+            ]
+          },
+          "provenance": {
+            "params": [
+              "layers.0.mlp.down_proj.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
+        },
+        {
+          "id": "op4",
+          "kind": "ne.reshape",
+          "operands": [
+            "x"
+          ],
+          "results": [
+            "x4"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              2,
+              64,
+              1
+            ]
+          },
+          "provenance": {
+            "params": [
+              "layers.0.mlp.down_proj.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
+        },
+        {
+          "id": "op5",
+          "kind": "ne.reduce_sum",
+          "operands": [
+            "x4"
+          ],
+          "results": [
+            "sums"
+          ],
+          "attrs": {
+            "axes": [
+              2
+            ],
+            "keep_dims": true
+          },
+          "provenance": {
+            "params": [
+              "layers.0.mlp.down_proj.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
+        },
+        {
+          "id": "op6",
+          "kind": "ne.conv1x1",
+          "operands": [
+            "sums",
+            "bias"
+          ],
+          "results": [
+            "offset"
+          ],
+          "attrs": {},
+          "provenance": {
+            "params": [
+              "layers.0.mlp.down_proj.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
+        },
+        {
+          "id": "op7",
+          "kind": "ne.add",
+          "operands": [
+            "main_rows",
+            "offset"
+          ],
+          "results": [
+            "y"
+          ],
+          "attrs": {},
+          "provenance": {
+            "params": [
+              "layers.0.mlp.down_proj.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
+        },
+        {
+          "id": "op8",
+          "kind": "ne.mul",
+          "operands": [
+            "window",
+            "kernel"
+          ],
+          "results": [
+            "taps"
+          ],
+          "attrs": {},
+          "provenance": {
+            "params": [
+              "layers.0.linear_attn.conv1d.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
+        },
+        {
+          "id": "op9",
+          "kind": "ne.reduce_sum",
+          "operands": [
+            "taps"
+          ],
+          "results": [
+            "conv"
+          ],
+          "attrs": {
+            "axes": [
+              1
+            ],
+            "keep_dims": true
+          },
+          "provenance": {
+            "params": [
+              "layers.0.linear_attn.conv1d.weight"
+            ],
+            "passes": [
+              "P2",
+              "P5",
+              "P6"
+            ]
+          }
+        }
+      ],
+      "regions": [
+        {
+          "device": "ne",
+          "ops": [
+            "op0",
+            "op1",
+            "op2",
+            "op3",
+            "op4",
+            "op5",
+            "op6",
+            "op7",
+            "op8",
+            "op9"
+          ]
+        }
+      ]
+    }
+  ]
+}

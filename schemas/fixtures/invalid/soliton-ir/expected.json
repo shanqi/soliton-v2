@@ -18,5 +18,9 @@
   "unknown-stage.json": {
     "path": "/stage",
     "keyword": "enum"
+  },
+  "weight-view-unknown.json": {
+    "path": "/functions/0/values/1/const/exact",
+    "keyword": "enum"
   }
 }
