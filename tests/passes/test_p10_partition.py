@@ -95,9 +95,12 @@ def test_segments_follow_the_schedule_and_hold_only_device_work(traced, entry):
 
 def test_host_inputs_of_one_kind_are_numbered(traced):
     """A bfloat16 model's prefill reads two row masks: P3's in bfloat16 for the rows, P8b's in float32 for the gates."""
-    seg = partition.run(lowered(traced["prefill/bf16"][0])).function("segment")
-    roles = [p.role for p in seg.args if p.state is None]
-    assert len(roles) == len(set(roles)) and {"row_mask", "row_mask.1"} <= set(roles), roles
+    after = partition.run(lowered(traced["prefill/bf16"][0]))
+    roles = [p.role for p in after.function("segment").args if p.state is None]
+    assert len(roles) == len(set(roles)) and {"row_mask", "row_mask_1"} <= set(roles), roles
+    schema = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json")
+                        .read_text())
+    jsonschema.validate(ir.to_dict(after), schema)                     # roles are names: no dots
 
 
 def test_two_periods_per_segment_make_one_call(traced):

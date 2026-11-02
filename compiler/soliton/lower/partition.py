@@ -148,7 +148,7 @@ def segment(group, name):
     roles = Counter()
     for key, vid in inputs.items():                   # a second input of one kind (another dtype, say) is numbered
         role = _role(group, key)
-        args.append(ir.Port(vid, role if not roles[role] else f"{role}.{roles[role]}"))
+        args.append(ir.Port(vid, role if not roles[role] else f"{role}_{roles[role]}"))
         roles[role] += 1
         arg_src.append(("host", key))
     results.insert(0, ir.Port(hidden, "hidden_out"))

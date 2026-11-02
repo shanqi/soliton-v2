@@ -1,5 +1,6 @@
 """The compiler's `soliton` subcommands, registered under the `soliton.commands` entry points (compiler/pyproject.toml):
-`soliton author` and `soliton trace` (stages 1 and 2 of 02-workflow.md) and `soliton models`."""
+`soliton author`, `soliton trace` and `soliton lower` (stages 1–3 of 02-workflow.md; lower's IR half so far) and
+`soliton models`."""
 import argparse
 import os
 import pathlib
@@ -109,6 +110,31 @@ def trace(args):
         print(f"soliton trace: {e}", file=sys.stderr)
         return 1
     print(f"wrote {args.work / 'traced'}")
+    return 0
+
+
+def add_lower(subparsers):
+    p = subparsers.add_parser("lower", help="lower the traced modules into lowered/: the passes, the partition into "
+                                            "segments, head shards and step programs, and the device's precision")
+    p.add_argument("work", type=pathlib.Path, help="the conversion's workspace directory")
+    p.add_argument("--mode", choices=["exact", "fp16"], default="exact", help="the fidelity mode of the weights")
+    p.add_argument("--head-shards", type=int, default=8, help="vocabulary shards of the LM head (default 8)")
+    p.add_argument("--periods", type=int, default=1, help="schedule periods per segment function (default 1)")
+    p.set_defaults(handler=lower)
+
+
+def lower(args):
+    from soliton.lower import stage
+
+    if args.head_shards < 1 or args.periods < 1:
+        print("soliton lower: --head-shards and --periods take a positive number", file=sys.stderr)
+        return 2
+    try:
+        stage.lower(args.work, args.mode, args.head_shards, args.periods)
+    except (OSError, ValueError, LookupError) as e:
+        print(f"soliton lower: {e}", file=sys.stderr)
+        return 1
+    print(f"wrote {args.work / 'lowered'}")
     return 0
 
 
