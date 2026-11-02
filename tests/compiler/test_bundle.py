@@ -32,9 +32,12 @@ def run(*argv):
     return args.handler(args)
 
 
-def workspace(root, *shapes, check=True, **config):
+def workspace(root, *shapes, check=True, files=None, **config):
+    """A tiny checkpoint (with `files` added before authoring) authored, traced and lowered in root/w."""
     (root / "tiny").mkdir(parents=True)
     checkpoint = write_tiny(root / "tiny", mx.bfloat16, **config)
+    for name, text in (files or {}).items():
+        (checkpoint / name).write_text(text)
     work = root / "w"
     assert run("author", checkpoint, "-w", work) == 0
     assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s)),
@@ -236,3 +239,31 @@ def test_the_harness_digests_a_package_as_the_bundle_writer_does(lowered):
     work, _ = lowered
     compiled = work / "lowered" / "coreml" / "compiled" / "sb00.mlmodelc"
     assert placement.tree_digest(compiled) == bundle.tree_digest(compiled)
+
+
+
+def test_sampling_defaults_come_from_the_authored_generation_config(lowered, tmp_path, capsys):
+    """generation_config.json gives the manifest's sampling defaults when it was authored; one added, changed or
+    removed since is refused. The sample step names no method: the session's sampler applies."""
+    work, checkpoint = lowered
+    added = checkpoint / "generation_config.json"
+    added.write_text(json.dumps({"temperature": 1.5}))
+    try:
+        assert package(work, tmp_path / "a.soliton", residency(work)) == 1
+        assert "was added after the workspace was authored" in capsys.readouterr().err
+    finally:
+        added.unlink()
+    config = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "do_sample": True}
+    work, checkpoint = workspace(tmp_path / "g", "decode=1,128", "head=1",
+                                 files={"generation_config.json": json.dumps(config)})
+    assert package(work, tmp_path / "g.soliton", residency(work)) == 0
+    manifest = json.loads((tmp_path / "g.soliton" / "manifest.json").read_text())
+    assert manifest["sampling_defaults"] == {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+    sample = manifest["components"][0]["step_programs"]["decode_t128"][-1]
+    assert sample == {"op": "host.sample", "in": "logits", "out": "next_token"}
+    (checkpoint / "generation_config.json").write_text(json.dumps({**config, "temperature": 1.5}))
+    assert package(work, tmp_path / "g.soliton", residency(work)) == 1
+    assert "not the file the workspace was authored from" in capsys.readouterr().err
+    (checkpoint / "generation_config.json").unlink()
+    assert package(work, tmp_path / "g.soliton", residency(work)) == 1
+    assert "was removed after the workspace was authored" in capsys.readouterr().err

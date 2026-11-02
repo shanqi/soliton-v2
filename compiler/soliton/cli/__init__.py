@@ -227,14 +227,6 @@ def device():
     return {"model": model or None, "machine": platform.machine(), "os_build": build or None}
 
 
-def sampling_defaults(directory):
-    """The checkpoint's sampling defaults (generation_config.json's temperature, top_p and top_k), or None."""
-    path = pathlib.Path(directory) / "generation_config.json"
-    config = json.loads(path.read_text()) if path.is_file() else {}
-    found = {k: config[k] for k in ("temperature", "top_p", "top_k") if config.get(k) is not None}
-    return found or None
-
-
 def package(args):
     from soliton import authoring, bundle
 
@@ -245,7 +237,7 @@ def package(args):
         if family.embedding is None:
             raise ValueError(f"the {family.name} model package names no embedding parameter")
         bundle.write(args.work, args.out, store, family.embedding, json.loads(args.residency.read_text()),
-                     toolchain(), device(), sampling_defaults(store.directory), allow_degraded=args.allow_degraded)
+                     toolchain(), device(), allow_degraded=args.allow_degraded)
     except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton package: {e}", file=sys.stderr)
         return 1

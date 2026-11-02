@@ -5,15 +5,17 @@ bundle directory.
   across volumes, so a bundle beside its workspace takes no second copy of the weights); `host/embedding/` the
   embedding table as the checkpoint stores it (an affine weight's codes, scales and biases, byte for byte);
   `tokenizer/` the checkpoint's tokenizer files and chat template; `provenance/` the authored source and spec, the
-  toolchain and the device; `reports/` the planned residency and each weight's encoding. The host data must still be
-  the authored checkpoint's (the digests `authored/source.json` records).
+  toolchain and the device; `reports/` the planned residency and each weight's encoding; the manifest's sampling
+  defaults come from the checkpoint's `generation_config.json`. All of it must still be the authored checkpoint's
+  (the digests `authored/source.json` records).
 - The manifest's step programs are the lowered step programs (ADR-033), one per entry point and KV capacity
   (`decode_t8192`, `prefill_t8192`), each host op with its attributes (ADR-034), each call a `predict` step whose
   bindings are its ports: a value's binding is its id within its program (prefixed with the program's name), a
   persistent state's its state name (`<name>[<layer>]`, the state entry listing the names), the session's inputs
   `tokens`, `position` and `lengths`. A decode program is the embedding lookup, the stack's program, the head's and
-  sampling; a prefill program stops after the stack, so a prompt's last token goes through decode. Decode and head
-  functions load eagerly, prefill functions on demand (ADR-031).
+  sampling (the session's sampler, the manifest's defaults, greedy without them); a prefill program stops after the
+  stack, so a prompt's last token goes through decode. Decode and head functions load eagerly, prefill functions on
+  demand (ADR-031).
 - A bundle is `degraded` when a function is not planned wholly on the Neural Engine (stage 3's residency oracle) or
   stage 2's replay checks did not run, each reason named; the writer refuses to write one unless allowed. The planned
   residency must be the residency of these packages (each compiled package's digest).
@@ -96,6 +98,21 @@ def _authored(source, path):
     if want is None or want.removeprefix("sha256:") != file_digest(path):
         raise BundleError(f"{path} is not the file the workspace was authored from: re-run soliton author, trace and "
                           "lower")
+
+
+def _sampling(source, directory):
+    """The authored checkpoint's sampling defaults (generation_config.json's temperature, top_p and top_k), or None;
+    a generation config added, changed or removed since authoring is refused."""
+    path = pathlib.Path(directory) / "generation_config.json"
+    recorded = path.name in source.get("files", {})
+    if not recorded and not path.exists():
+        return None
+    if not recorded or not path.exists():
+        raise BundleError(f"{path} was {'added' if path.exists() else 'removed'} after the workspace was authored: "
+                          "re-run soliton author, trace and lower")
+    _authored(source, path)
+    config = json.loads(path.read_text())
+    return {k: config[k] for k in ("temperature", "top_p", "top_k") if config.get(k) is not None} or None
 
 
 def _embedding(store, parameter, directory, source):
@@ -255,13 +272,12 @@ def _destination(out):
     return out
 
 
-def write(work, out, store, embedding, residency, toolchain, device=None, sampling=None, allow_degraded=False,
-          log=print):
+def write(work, out, store, embedding, residency, toolchain, device=None, allow_degraded=False, log=print):
     """The bundle of workspace `work` at `out` (a `.soliton` directory): `store` is the checkpoint's weight store (the
-    embedding table and tokenizer come from its directory), `embedding` the parameter the runtime's lookup reads,
-    `residency` a residency file as `soliton placement --plan-all` writes it for these packages, `toolchain` and
-    `device` what provenance records, `sampling` the model's sampling defaults. A degraded bundle is refused unless
-    `allow_degraded`. Returns the manifest."""
+    embedding table, tokenizer and sampling defaults come from its directory), `embedding` the parameter the runtime's
+    lookup reads, `residency` a residency file as `soliton placement --plan-all` writes it for these packages,
+    `toolchain` and `device` what provenance records. A degraded bundle is refused unless `allow_degraded`. Returns
+    the manifest."""
     work, out = pathlib.Path(work), _destination(out)
     coreml = work / "lowered" / "coreml"
     if not (coreml / "functions.json").is_file():
@@ -307,6 +323,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, sampli
                     entry["states"] = io_in(desc["states"])
                 functions.append(entry)
         host_bytes, fmt = _embedding(store, embedding, partial / "host" / "embedding", source)
+        sampling = _sampling(source, store.directory)
         tokenizer = partial / "tokenizer"
         tokenizer.mkdir()
         for name in dict.fromkeys([*source.get("host", {}).get("tokenizer", []), source["host"]["chat_template"]]):
@@ -338,7 +355,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, sampli
             if entry == "decode" and head is not None:
                 steps += _steps(head[1], "head", index["calls"][head[0]], index,
                                 _binder(head[1].functions[0], f"{name}.head", hidden="h_out"))
-                steps.append({"op": "host.sample", "in": "logits", "out": "next_token", "attrs": {"method": "greedy"}})
+                steps.append({"op": "host.sample", "in": "logits", "out": "next_token"})
             programs[name] = steps
         rope = next((s["attrs"] for steps in programs.values() for s in steps if s["op"] == "host.rope_tables"), None)
         component = spec["components"][0]
