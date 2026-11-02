@@ -15,13 +15,16 @@ SHAPES = {"decode": 1, "prefill": 16}
 
 @pytest.fixture(scope="session")
 def traced(tmp_path_factory):
-    """{entry: (module, weights)} for the tiny fp32 checkpoint: "decode", "prefill" and "head", and the same entry
-    points of a head_dim 256 checkpoint as "decode/hd256", "prefill/hd256" (its prefill attention is decomposed)."""
+    """{entry: (module, weights)} for the tiny fp32 checkpoint: "decode", "prefill" and "head"; the same entry points
+    of a head_dim 256 checkpoint as "decode/hd256", "prefill/hd256" (its prefill attention is decomposed) and of a
+    bfloat16 one, as the real checkpoints are stored, as "decode/bf16", "prefill/bf16", "head/bf16". Each module's
+    store is out["store" + suffix]."""
     out = {}
-    for head_dim, suffix in ((64, ""), (256, "/hd256")):
-        d = write_tiny(tmp_path_factory.mktemp(f"tiny{head_dim}"), mx.float32, head_dim=head_dim)
+    for head_dim, dtype, suffix in ((64, mx.float32, ""), (256, mx.float32, "/hd256"), (64, mx.bfloat16, "/bf16")):
+        d = write_tiny(tmp_path_factory.mktemp(f"tiny{head_dim}"), dtype, head_dim=head_dim)
         model = load_model(d, lazy=True)[0]
         spec, store = authoring.author(d), ir.WeightStore(d)
+        out["store" + suffix] = store
         with FAMILY.patched():
             types = FAMILY.tracing.types(model)
             for entry, S in SHAPES.items():
