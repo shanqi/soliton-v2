@@ -6,13 +6,31 @@ reference implementation.
 Dtype policy: floating-point values are computed in float32; a cast to fp16 or bf16 (or an op's fp16 or bf16 output
 dtype attr) rounds to that precision and the value stays float32, so the rounding is visible but the arithmetic does
 not change. Integer and boolean values keep their dtype. Every argument and constant is checked against its declared
-shape as it enters, and every result as it is produced."""
+shape as it enters, and every result as it is produced. With rounding="declared", every float argument, constant and
+result is also rounded to its declared dtype, fp16 with its subnormals flushed to zero as the Neural Engine flushes
+them: an emulation of a device that stores every value in its declared precision (05-ir-and-passes.md, the chosen-dtype
+mode)."""
 import numpy as np
 
 from . import lowered, semantic  # noqa: F401  (they register their ops)
 from .reference import NUMPY_DTYPES, OPS, cast, dequantize_affine
 
-__all__ = ["OPS", "InterpError", "cast", "dequantize_affine", "instance_weights", "run"]
+COMPRESSED = frozenset({"int4", "uint4", "int8", "uint8"})      # a compressed kernel decodes to fp16 on the device
+
+__all__ = ["OPS", "InterpError", "cast", "dequantize_affine", "declared", "instance_weights", "run"]
+
+FP16_MIN_NORMAL = 2.0 ** -14
+
+
+def declared(array, dtype):
+    """array in its declared float dtype: fp16 with subnormals flushed to zero, bf16 rounded; others unchanged."""
+    array = np.asarray(array)
+    if dtype == "fp16":
+        array = cast(array, "fp16")
+        return np.where(np.abs(array) < FP16_MIN_NORMAL, np.float32(0), array).astype(np.float32)
+    if dtype == "bf16":
+        return cast(array, "bf16")
+    return array
 
 
 class InterpError(RuntimeError):
@@ -100,13 +118,14 @@ def instance_weights(module, name, instance, weights):
     return {**weights, **{w: weights[bound] for w, bound in rebinding.items()}}
 
 
-def run(module, name, inputs, weights=None, composites="reference", symbols=None, instance=None):
+def run(module, name, inputs, weights=None, composites="reference", symbols=None, instance=None, rounding=None):
     """Execute function `name` of `module`; returns {result value id: array}.
 
     inputs maps argument value ids to arrays; weights maps weight ids to arrays, or to (codes, scales, biases) for MLX
     affine weights. Composite ops run their reference function (`composites="reference"`) or their own reference
     implementation (`"op"`). With `instance`, a template function runs with that instance's weights. A step
-    program's `host.predict` runs the function it names, for its instance."""
+    program's `host.predict` runs the function it names, for its instance. `rounding="declared"` rounds every float
+    value to its declared dtype (the module docstring)."""
     f = module.function(name)
     values = f.value_map()
     symbols = {} if symbols is None else symbols
@@ -118,17 +137,21 @@ def run(module, name, inputs, weights=None, composites="reference", symbols=None
         array = np.asarray(inputs[port.value])
         _check_shape(values[port.value], array, symbols, f"{name} argument")
         env[port.value] = array.astype(np.float32) if np.issubdtype(array.dtype, np.floating) else array
+    if rounding == "declared":
+        for vid in env:
+            if not isinstance(env[vid], tuple) and np.issubdtype(np.asarray(env[vid]).dtype, np.floating):
+                env[vid] = declared(env[vid], values[vid].dtype if values[vid].dtype not in COMPRESSED else "fp16")
     for op in f.ops:
         args = [env[v] for v in op.operands]
         if op.composite is not None and composites == "reference":
             ref = module.function(op.composite["reference"])
             out = run(module, ref.name, {p.value: a for p, a in zip(ref.args, args, strict=True)}, weights,
-                      composites, dict(symbols))
+                      composites, dict(symbols), rounding=rounding)
             results = [out[p.value] for p in ref.results]
         elif op.kind == "host.predict":                 # a step program's call (ADR-033)
             callee = module.function(op.attrs["function"])
             out = run(module, callee.name, {p.value: a for p, a in zip(callee.args, args, strict=True)}, weights,
-                      composites, {}, op.attrs.get("instance"))
+                      composites, {}, op.attrs.get("instance"), rounding)
             results = [out[p.value] for p in callee.results]
         elif op.kind in OPS:
             results = OPS[op.kind](args, op.attrs)
@@ -139,5 +162,7 @@ def run(module, name, inputs, weights=None, composites="reference", symbols=None
         for vid, array in zip(op.results, results, strict=True):
             array = np.asarray(array)
             _check_shape(values[vid], array, symbols, f"{name} op {op.id}")
+            if rounding == "declared" and np.issubdtype(array.dtype, np.floating):
+                array = declared(array, values[vid].dtype)
             env[vid] = array
     return {port.value: env[port.value] for port in f.results}
