@@ -15,15 +15,17 @@ Prefill (S > 1): the conv runs in BC1S over [the window's last K − 1 ; the row
 at the real length, which the host's one-hot selection picks. The recurrence is the chunk-parallel (WY) form over the
 S rows: with γ_t the product of the decays up to row t, the state after the chunk is γ_S·S + Σ_s (γ_S/γ_s)·u_s·k_sᵀ and
 y_t = γ_t·S·q_t + Σ_{s ≤ t} (γ_t/γ_s)(q_t·k_s)·u_s, where the deltas u solve (I + A)·U = β ⊙ (V − γ ⊙ S·K) with
-A[t, s] = β_t·(γ_t/γ_s)·(k_t·k_s) for s < t. The solve is M0's blocked forward substitution (`block` × `block` diagonal
-blocks inverted row by row, never the product form, EXP-0012). M0 solved for V and K and applied the state after;
-taking the state's recall S·k into the right-hand side instead lets every product with the state run per key head on
-the mmGy layout, so no transpose moves the state, and the key-head products q·k and k·k repeat to the value heads.
+A[t, s] = β_t·(γ_t/γ_s)·(k_t·k_s) for s < t. The solve is M0's blocked forward substitution (diagonal blocks of the
+largest size up to `block` that divides S, inverted row by row; never the product form, EXP-0012). M0 solved for V and
+K and applied the state after; taking the state's recall S·k into the right-hand side instead lets every product with
+the state run per key head on the mmGy layout, so no transpose moves the state, and the key-head products q·k and k·k
+repeat to the value heads.
 Padded rows (right padding, from the length on) take β = 0 and log g = 0 from the host's row mask, so they leave the
 state unchanged, as mlx-lm's mask keeps it.
 
-The gates β = sigmoid(b) and g = exp(−exp(A_log)·softplus(a + dt_bias)) are computed in float32, as mlx-lm computes
-them, with the composed sigmoid, SiLU and softplus of activations.py (EXP-0012). EXP-0012's rules hold: a next state is
+The gates β = sigmoid(b) and g = exp(−exp(A_log)·softplus(a + dt_bias)) are computed in float32, as mlx-lm's recurrence
+is (it takes sigmoid and softplus in the input dtype), with the composed sigmoid, SiLU and softplus of activations.py
+(EXP-0012). EXP-0012's rules hold: a next state is
 read by nothing but its write, and the step reads from the value written (prefill recomputes its last conv row and its
 last output from the written states: the last real row's, the same value when the chunk is full); every read of an old
 state is an ancestor of its write; matmuls are rank 4 on equal batch axes (constants are tiled per head). The one
@@ -94,10 +96,11 @@ class DeltaNet:
                 lambda x: self.const(x, origin))
 
     def only_state_reads(self, op, state):
-        """Whether op's next state is read by nothing but the result that writes `state` back: the pass replaces
-        that value with its realization."""
+        """Whether `state` is read by op alone and op's next state by nothing but the result that writes it back: the
+        pass replaces both values with their realizations."""
         nxt, name = op.results[1], next(p.state for p in self.f.args if p.value == state)
-        return not self.g.readers.get(nxt) and [p.state for p in self.f.results if p.value == nxt] == [name]
+        return self.g.readers.get(state) == [op] and not self.g.readers.get(nxt) and \
+            [p.state for p in self.f.results if p.value == nxt] == [name]
 
     def as_state(self, vid, state, origin, layout):
         """vid in the state's dtype: the value written back, from which the step also reads (a new state needs a
@@ -128,7 +131,7 @@ class DeltaNet:
         return self.one("ne.transpose", [flat], {"perm": [0, 2, 1]}, origin, into=std)
 
     def fp32(self, vid, origin):
-        """vid in float32, as mlx-lm computes the gates."""
+        """vid in float32, as mlx-lm's recurrence computes."""
         return vid if self.values[vid].dtype == "fp32" else \
             self.one("soliton.cast", [vid], {"dtype": "fp32"}, origin, self.values[vid].layout)
 
@@ -153,9 +156,12 @@ class DeltaNet:
         return self.one("ne.mul", [self.filled((1, heads, 1, 1), lambda i: 1, origin), m], {}, origin, HEADS)
 
     def row_mask(self, lengths, s, origin):
-        """The host's (1, 1, 1, S) float32 row mask: 1 for the real rows, 0 for the padding."""
+        """The host's (1, 1, 1, S) float32 row mask: 1 for the real rows, 0 for the padding (P3's, when it made one in
+        float32)."""
         if (lengths, s) not in self.masks:
-            self.masks[lengths, s] = self.one("host.row_mask", [lengths], {"chunk": s, "dtype": "fp32"}, origin)
+            made = next((op.results[0] for op in self.f.ops if op.kind == "host.row_mask" and op.operands == [lengths]
+                         and op.attrs.get("chunk") == s and op.attrs.get("dtype") == "fp32"), None)
+            self.masks[lengths, s] = made or self.one("host.row_mask", [lengths], {"chunk": s, "dtype": "fp32"}, origin)
         return self.masks[lengths, s]
 
     def conv(self, op):
@@ -201,11 +207,11 @@ class DeltaNet:
         kernel = self.weight_as(w, (1, c, taps, 1), layout=ROWS)                          # the stored (C, K, 1)
         rows = self.one("ne.reduce_sum", [self.one("ne.mul", [inputs, kernel], {}, op, ROWS)],
                         {"axes": [2], "keep_dims": True}, op, ROWS)                       # row t from its K inputs
-        lengths = picked.operands[0]
-        if lengths not in self.selects:
-            self.selects[lengths] = self.one("host.conv_select", [lengths], {**picked.attrs, "taps": taps}, op)
+        key = (picked.operands[0], k_minus, s, picked.attrs.get("dtype"))
+        if key not in self.selects:
+            self.selects[key] = self.one("host.conv_select", [picked.operands[0]], {**picked.attrs, "taps": taps}, op)
         flat = self.one("ne.reshape", [win], {"shape": [1, 1, c, k_minus + s]}, op, ROWS)
-        chosen = self.one("ne.matmul", [self.selects[lengths], flat], {"transpose_x": True, "transpose_y": True}, op,
+        chosen = self.one("ne.matmul", [self.selects[key], flat], {"transpose_x": True, "transpose_y": True}, op,
                           TAPS)                                                           # (1, 1, K, C)
         written = self.as_state(self.one("ne.reshape", [chosen], {"shape": [1, taps, 1, c]}, op, TAPS), state, op,
                                 TAPS)
@@ -237,7 +243,7 @@ class DeltaNet:
         hv, dv = self.values[v].shape[2:]
         r = hv // hk
         st = self.state_arg(state, (1, hk, dk, r * dv), self.values[state].dtype, MMGY)
-        a, b = self.fp32(a, op), self.fp32(b, op)                     # mlx-lm computes the gates in float32
+        a, b = self.fp32(a, op), self.fp32(b, op)                     # the recurrence is float32 in mlx-lm
         q4 = self.one("ne.reshape", [q], {"shape": [1, hk, dk, 1]}, op, MMGY)
         k_row = self.one("ne.reshape", [k], {"shape": [1, hk, 1, dk]}, op, MMGY)
         v_row = self.one("ne.reshape", [v], {"shape": [1, hk, 1, r * dv]}, op, MMGY)
@@ -277,9 +283,9 @@ class DeltaNet:
         q, k, v, a, b, a_log, dt_bias, state, *mask = op.operands
         _, s, hk, dk = self.values[q].shape
         hv, dv = self.values[v].shape[2:]
-        r, block = hv // hk, min(self.block, s)
+        r, block = hv // hk, max(b for b in range(1, min(self.block, s) + 1) if s % b == 0)   # it divides the chunk
         lengths = next((p.value for p in self.f.args if p.role == "lengths"), None)
-        if s % block or not (self.g.weight(a_log) and self.g.weight(dt_bias)) or \
+        if not (self.g.weight(a_log) and self.g.weight(dt_bias)) or \
                 (mask and (lengths is None or not is_row_mask(self.g, mask[0], lengths, s))):
             return False
         one = self.one
@@ -391,8 +397,8 @@ class DeltaNet:
 
 
 def run(module, block=BLOCK):
-    """P8b over every function of the module but the composites' reference functions, prefill's solve in `block` ×
-    `block` diagonal blocks; every block's DeltaNet states take their realized shapes, and reference functions no
+    """P8b over every function of the module but the composites' reference functions, prefill's solve in diagonal
+    blocks of up to `block` rows; every block's DeltaNet states take their realized shapes, and reference functions no
     composite names any more go."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
     functions, changed = [], {}
