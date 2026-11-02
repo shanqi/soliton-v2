@@ -43,6 +43,17 @@ def test_the_27b_spec():
     assert text.dims["rotary_dims"] == 64 and text.dims["linear_value_heads"] == 48
 
 
+def test_the_0_8b_spec():
+    """The ladder's second rung (EXP-0037): six periods of three DeltaNet layers and one attention layer, DeltaNet heads
+    1:1 (16 key, 16 value), two KV heads of 256."""
+    text = build_spec(real("qwen3.5-0.8b-4bit"), Checkpoint()).component("text")
+    assert text.block_schedule == {"pattern": ["linear", "linear", "linear", "full"], "repeat": 6}
+    assert {s.kind: s.shape_per_layer for s in text.states} == {"kv": [1, 2, "T", 256], "conv": [1, 3, 6144],
+                                                                "recurrent": [1, 16, 128, 128]}
+    assert text.states[0].layers == list(range(3, 24, 4))
+    assert text.dims["rotary_dims"] == 64 and text.dims["linear_value_heads"] == text.dims["linear_key_heads"] == 16
+
+
 def test_the_spec_declares_what_mlx_lm_builds():
     config = tiny()
     spec = build_spec(config, Checkpoint()).component("text")
