@@ -56,6 +56,7 @@ class Lowering:
         self.f, self.values = f, {v.id: v for v in f.values}
         self.ops, self.bc, self.pending, self.n = [], {}, set(), 0
         self.shards, self.logits = head_shards, {p.value for p in f.results if p.role == "logits"}
+        self.did_shard = False
 
     # -- values and ops
     def new(self, shape, dtype, layout, hint):
@@ -119,12 +120,19 @@ class Lowering:
                                    self.one("ne.conv1x1", [sums, bias], {}, op)], {}, op)
 
     def sharded(self, x, w, op):
-        """The head's projection as `shards` projections over row ranges of its weight, concatenated over channels;
-        P10 makes each one a function (09-partitioning.md, the LM head's shards)."""
-        rows, cols = self.values[w].shape
+        """The head's projection as `shards` projections over row ranges of its weight (within any rows it already
+        takes), concatenated over channels; P10 makes each one a function (09-partitioning.md, the LM head's shards)."""
+        v = self.values[w]
+        rows, cols = v.shape
+        if "perm" in v.const:
+            raise ValueError(f"{op.id}: the logits' weight {w} is declared transposed; its rows cannot be sharded")
+        if self.shards > rows:
+            raise ValueError(f"{op.id}: {self.shards} head shards for {rows} rows of logits")
+        base = v.const.get("rows", [0, rows])[0]
         bounds = [rows * i // self.shards for i in range(self.shards + 1)]
-        parts = [self.project(x, self.weight_as(w, (hi - lo, cols), rows=[lo, hi]), op)
+        parts = [self.project(x, self.weight_as(w, (hi - lo, cols), rows=[base + lo, base + hi]), op)
                  for lo, hi in zip(bounds, bounds[1:], strict=False)]
+        self.did_shard = True
         return self.one("ne.concat", parts, {"axis": 1}, op)
 
     def projects(self, op, weights):
@@ -367,6 +375,11 @@ class Lowering:
             else:
                 self.standard([p.value])
                 results.append(p)
+        if self.shards > 1 and self.logits and not self.did_shard:
+            made = {r: op.kind for op in f.ops for r in op.results}
+            sources = ", ".join(sorted({made.get(v, "an argument") for v in self.logits}))
+            raise ValueError(f"{f.name}: {self.shards} head shards were asked for, but no projection P6 lowers makes "
+                             f"the logits (they come from {sources}); ask for one shard")
         lowered = ir.Function(f.name, f.entry, args, results, f.states, list(self.values.values()), self.ops,
                               f.regions)
         return substitute(lowered, lowered.ops, {})

@@ -11,6 +11,10 @@
     "path": "/functions/0/args/1/state",
     "keyword": "pattern"
   },
+  "state-scale-not-positive.json": {
+    "path": "/states/1/scale",
+    "keyword": "exclusiveMinimum"
+  },
   "unknown-dtype.json": {
     "path": "/functions/0/values/0/dtype",
     "keyword": "enum"

@@ -48,7 +48,7 @@ def _check_shape(value, array, symbols, where):
             raise InterpError(f"{where}: {value.id} has shape {list(array.shape)}, declared {list(value.shape)}")
 
 
-def _exact(value, data, fmt, where):
+def _exact(value, data, fmt, where, rounding=None):
     """One part of an MLX affine weight's `exact` decomposition (08-weights.md), in float32: with signed codes
     q' = q − 2^(bits − 1), `codes` is the grouped conv's kernel (I/G · O, G, 1, 1), row g·O + r holding the codes of
     row r's group g times their scale s[r, g]; `bias` is the (O, I/G, 1, 1) kernel b[r, g] + 2^(bits − 1)·s[r, g] that
@@ -63,11 +63,13 @@ def _exact(value, data, fmt, where):
     o, ng = scales.shape
     if value.const["exact"] == "bias":
         return (biases + half * scales).reshape(o, ng, 1, 1)
+    if rounding == "declared":                          # the device's scales are fp16, its kernel their product
+        scales = declared(scales, "fp16")
     signed = dequantize_affine(codes, np.ones_like(scales), np.full_like(scales, -half), bits, g)    # q − 2^(bits−1)
     return (signed.reshape(o, ng, g).transpose(1, 0, 2) * scales.T[:, :, None]).reshape(ng * o, g, 1, 1)
 
 
-def _constant(value, weights, symbols, where, formats=None):
+def _constant(value, weights, symbols, where, formats=None, rounding=None):
     """A constant's data: inline data in its declared dtype, or the weight it is bound to (an MLX affine weight is
     (codes, scales, biases), its codes declared as uint32). A dense weight may be declared in its consumer's layout
     of the stored array: transposed by the constant's `perm`, if it has one, then with unit axes added or removed,
@@ -86,7 +88,7 @@ def _constant(value, weights, symbols, where, formats=None):
         lo, hi = value.const["rows"]
         data = tuple(np.asarray(d)[lo:hi] for d in data) if isinstance(data, tuple) else np.asarray(data)[lo:hi]
     if "exact" in value.const:
-        array = _exact(value, data, (formats or {}).get(value.weight), where)
+        array = _exact(value, data, (formats or {}).get(value.weight), where, rounding)
         _check_shape(value, array, symbols, where)
         return array
     if not isinstance(data, tuple) and value.dtype != "uint32":
@@ -132,7 +134,8 @@ def run(module, name, inputs, weights=None, composites="reference", symbols=None
     if instance is not None:
         weights = instance_weights(module, name, instance, weights or {})
     formats = {w.id: w.source_format for w in module.weights}
-    env = {v.id: _constant(v, weights, symbols, f"{name} constant", formats) for v in f.values if v.const is not None}
+    env = {v.id: _constant(v, weights, symbols, f"{name} constant", formats, rounding) for v in f.values
+           if v.const is not None}
     for port in f.args:
         array = np.asarray(inputs[port.value])
         _check_shape(values[port.value], array, symbols, f"{name} argument")

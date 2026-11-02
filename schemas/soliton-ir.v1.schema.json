@@ -97,7 +97,11 @@
         "shape": {"$ref": "#/$defs/shape"},
         "dtype": {"$ref": "#/$defs/dtype"},
         "capacity": {"enum": ["bucketed", "fixed"]},
-        "update": {"enum": ["positional", "overwrite"]}
+        "update": {"enum": ["positional", "overwrite"]},
+        "scale": {
+          "description": "The buffer holds scale times the model's state (P4's v-scale, ADR-026); absent, 1.",
+          "type": "number", "exclusiveMinimum": 0
+        }
       }
     },
     "template": {

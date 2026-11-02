@@ -2,6 +2,7 @@
 values dropped, and a module's templates and weights kept consistent with the weight constants its functions still
 read. Passes build new functions; they never edit the ones they were given."""
 import copy
+import dataclasses
 
 from soliton import ir
 
@@ -135,5 +136,4 @@ def restated(module, changed):
     if missing:
         raise ValueError(f"no state declarations for {', '.join(missing)}: a template's instances name blocks whose "
                          "states the module does not declare")
-    return [ir.StateDecl(s.name, s.kind, shapes.get(s.name, tuple(s.shape)), s.dtype, s.capacity, s.update)
-            for s in module.states]
+    return [dataclasses.replace(s, shape=shapes.get(s.name, tuple(s.shape))) for s in module.states]
