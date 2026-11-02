@@ -10,9 +10,10 @@ periods and the step program that runs them.
   whose operands name the same values in every block (integer arguments by role, inline constants, such host results)
   is computed once per step and handed to every segment that reads it; one that reads a block's own state is computed
   for that block. A host op that reads device values (the KV store), or another such op's results, runs after the
-  calls, and a segment returns the device values in its place. Refused, each with the reason: an `mlx.*` op over host
-  values alone (work a host op should do, P3), a host op that reads the hidden rows, a device op that reads an integer,
-  and a float argument that is neither the hidden nor a state.
+  calls, and a segment returns the device values in its place. A segment takes a block's state only when its device
+  ops read it or it returns it as is. Refused, each with the reason: an `mlx.*` op over host values alone (work a host
+  op should do, P3), a host op that reads the hidden rows, a device op that reads an integer (a host value or a
+  state), and a float argument that is neither the hidden nor a state.
 - The step program is a function of the module's entry kind: the stack's arguments (hidden, the position and lengths
   the host reads, every block's states) and results (hidden and every next state), its ops the host work before the
   calls, one `host.predict` call per segment in order, then the host work after them, so the calls are consecutive.
@@ -87,13 +88,17 @@ class Block:
                 self.post.append(op)
                 after.update(op.results)
         self.pre = [op for op in self.host if op not in self.post]
+        states = {p.value for p in self.f.args if p.state is not None}
         for op in self.device:
             if any(o in after for o in op.operands):
                 raise ValueError(f"{where}: host work between its device ops (op {op.id} reads it); a segment "
                                  "cannot hold it")
-            if any(o in self.held and self.values[o].dtype in INTEGERS for o in op.operands):
+            if any((o in self.held or o in states) and self.values[o].dtype in INTEGERS for o in op.operands):
                 raise ValueError(f"{where}: device op {op.id} ({op.kind}) reads an integer; the Neural Engine takes "
                                  "float inputs that host ops make")
+        # the arguments a segment takes: what its device ops read and what it returns as is (a state only host work
+        # reads stays in the program)
+        self.on_device = {o for op in self.device for o in op.operands} | {p.value for p in self.f.results}
         self.needs = list(dict.fromkeys(o for op in self.device for o in op.operands if o in self.held))
         self.exports = list(dict.fromkeys(o for op in self.post for o in op.operands if o in made))
 
@@ -157,7 +162,7 @@ def segment(group, name):
                     args.append(ir.Port(hidden, "hidden"))
                     arg_src.append(("hidden",))
                 m[p.value] = hidden
-            elif p.value not in b.held:
+            elif p.value not in b.held and p.value in b.on_device:
                 args.append(ir.Port(value(p.value), p.role, b.state(p.state)))
                 arg_src.append(("state", j, p.role))
         for o in b.needs:

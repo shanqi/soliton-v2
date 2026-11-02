@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from soliton import interp, ir
-from soliton.lower import PIPELINE, canonicalize, hoist, layout, partition, raising, stage
+from soliton.lower import PIPELINE, canonicalize, hoist, layout, partition, precision, raising, stage
 from soliton.lower import weights as P5
 
 
@@ -335,6 +335,8 @@ def test_an_integer_state_stays_each_blocks_own():
     after = partition.run(before)
     program = after.function("decode")
     assert [p.state for p in program.args if p.role == "kv_k"] == ["kv_k[0]", "kv_k[1]"]
+    segment = after.function("segment")                 # no device op reads the cache: it stays in the program
+    assert [p.role for p in segment.args] == ["hidden"] and ir.verify(precision.run(after)) == []
     stores = [op for op in program.ops if op.kind == "host.kv_store"]
     assert len({op.operands[0] for op in stores}) == 2
     rng = np.random.default_rng(6)
@@ -346,6 +348,16 @@ def test_an_integer_state_stays_each_blocks_own():
             want = data[p.state].copy()
             want[..., 2] = 1
             np.testing.assert_array_equal(got[p.value], want, err_msg=p.state)
+
+
+def test_a_device_op_that_reads_an_integer_state_is_refused():
+    values = [ir.Value("h", (1, 4, 1, 1), "fp32", "bc1s"), ir.Value("kv", (1, 4, 1, 1), "int8", "bc1s"),
+              ir.Value("out", (1, 4, 1, 1), "fp32", "bc1s")]
+    f = _block(values, [ir.Op("op0", "ne.mul", ["h", "kv"], ["out"])],
+               [ir.Port("h", "hidden"), ir.Port("kv", "kv_k", "kv_k[0]")], [ir.Port("out", "hidden_out")], ["kv_k[0]"])
+    states = [ir.StateDecl(f"kv_k[{L}]", "kv", (1, 4, 1, 1), "int8", "bucketed", "positional") for L in (0, 1)]
+    with pytest.raises(ValueError, match="device op op0 .ne.mul. reads an integer"):
+        partition.run(_stack(f, states=states))
 
 
 @pytest.mark.parametrize("case", ["mlx_host_work", "host_reads_hidden", "device_reads_an_integer_result"])
@@ -388,3 +400,24 @@ def test_entry_points_that_disagree_on_a_shared_state_are_refused(traced):
     prefill.states = [dataclasses.replace(s, scale=1.0) for s in prefill.states]
     with pytest.raises(ValueError, match="disagree on the states they share"):
         stage.shared_states({"decode": decode, "prefill": prefill})
+
+
+def test_kv_buffers_agree_within_a_capacity_and_the_others_across_all(traced):
+    """A bucketed state's shape may differ between KV capacities; its dtype and scale may not, nor a fixed state's
+    shape."""
+    decode, prefill = lowered(traced["decode"][0]), lowered(traced["prefill"][0])
+    trace = {**decode.metadata["trace"], "capacity": 2 * decode.metadata["trace"]["capacity"]}
+    wide = dataclasses.replace(decode, metadata={**decode.metadata, "trace": trace})
+
+    def widened(**change):
+        return [dataclasses.replace(s, shape=s.shape[:-1] + (2 * s.shape[-1],), **change) if s.capacity == "bucketed"
+                else s for s in decode.states]
+
+    wide.states = widened()
+    assert {s.capacity for s in wide.states} == {"bucketed", "fixed"}
+    stage.shared_states({"decode": decode, "prefill": prefill, "wide": wide})
+    for states in (widened(dtype="bf16"), widened(scale=2.0),
+                   [dataclasses.replace(s, shape=(*s.shape, 1)) if s.capacity == "fixed" else s for s in widened()]):
+        wide.states = states
+        with pytest.raises(ValueError, match="disagree on the states they share"):
+            stage.shared_states({"decode": decode, "prefill": prefill, "wide": wide})

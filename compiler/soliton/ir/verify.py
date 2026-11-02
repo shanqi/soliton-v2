@@ -1,8 +1,8 @@
 """Invariants of a module (05-ir-and-passes.md, "Verifier invariants"): verify() returns the problems as messages,
 check() raises on any. Every op's results must agree with its type rule (typerules.py), and a composite's signature
 with its reference function's. The Neural Engine rules apply to ops in `ne` regions, once partitioning has assigned
-them; the state rules of EXP-0012 apply to lowered functions. The limit on states per function and the last-axis
-warning need the device profile and run in P12."""
+them, and to the ports of a function that runs there whole; the state rules of EXP-0012 apply to lowered functions.
+The limit on states per function and the last-axis warning need the device profile and run in P12."""
 import numpy as np
 
 from .module import DEVICES, DTYPES, ENTRIES, NAMESPACES, STAGES, STATE_KINDS
@@ -108,6 +108,15 @@ def _regions(f, values, problems):
             problems.append(f"{where}: op {op.id} is in no region")
         elif owner[op.id] == "ne":
             _ne_op(op, values, where, problems)
+    if f.regions and all(r.device == "ne" for r in f.regions):    # its ports are the Neural Engine's too
+        touched = {v for op in f.ops for v in (*op.operands, *op.results)}
+        for kind, ports in (("argument", f.args), ("result", f.results)):
+            for p in ports:
+                v = values.get(p.value)
+                if v is not None and p.value not in touched and (v.dtype not in NE_VALUES or
+                                                                 len(v.shape) > NE_MAX_RANK):
+                    problems.append(f"{where}: {kind} {p.role} ({p.value}) is {v.dtype} of rank {len(v.shape)} on "
+                                    f"the Neural Engine (fp16 only, rank at most {NE_MAX_RANK})")
 
 
 def _types(op, values, functions, where, problems):
