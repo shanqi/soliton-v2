@@ -3,6 +3,7 @@
 The fixtures are trimmed exports of a real `soliton placement --probe` run on the reference Mac (first 40
 calls; other processes' labels and names replaced). A full traced run needs Instruments and is not run here.
 """
+import argparse
 import json
 import pathlib
 import subprocess
@@ -154,6 +155,40 @@ def test_plan_rows_without_a_cost_are_kept(tmp_path, monkeypatch):
     rows = placement.planned_rows(tmp_path / "model.mlmodelc")
     assert [r["op"] for r in rows] == ["conv", "reshape"] and rows[1]["cost"] is None
     assert coreml.planned_residency(rows) == {"neural_engine": 1.0}
+
+
+def test_plan_all_plans_every_function_a_back_end_wrote(tmp_path, monkeypatch, capsys):
+    """`soliton placement --plan-all`: each function of functions.json planned from its compiled package, the
+    residency file `soliton package` reads; --out is required."""
+    from soliton_harness import hardware, placement
+
+    (tmp_path / "functions.json").write_text(json.dumps({"packages": {
+        "sb00": {"compiled": "compiled/sb00.mlmodelc", "functions": {"decode_t8": {}, "prefill_t8": {}}},
+        "head_00": {"compiled": "compiled/head_00.mlmodelc", "functions": {"head": {}}}}}))
+    seen = []
+
+    def fake_command(*argv):
+        model, function = pathlib.Path(argv[argv.index("--model") + 1]).name, argv[argv.index("--function") + 1]
+        seen.append((model, function))
+        pathlib.Path(argv[argv.index("--out") + 1]).write_text(json.dumps(
+            [{"op": "ios18.conv", "preferred": "cpu" if function == "head" else "ne", "supported": ["cpu", "ne"],
+              "cost": 1.0}]))
+        return ""
+
+    monkeypatch.setattr(hardware, "command", fake_command)
+    monkeypatch.setattr(hardware, "driver_path", lambda: pathlib.Path("driver"))
+    parser = argparse.ArgumentParser()
+    placement.add_command(parser.add_subparsers())
+    args = parser.parse_args(["placement", "--plan-all", str(tmp_path), "--out", str(tmp_path / "residency.json")])
+    assert args.handler(args) == 0
+    assert json.loads((tmp_path / "residency.json").read_text()) == {
+        "head_00": {"head": {"cpu": 1.0}}, "sb00": {"decode_t8": {"neural_engine": 1.0},
+                                                   "prefill_t8": {"neural_engine": 1.0}}}
+    assert sorted(seen) == [("head_00.mlmodelc", "head"), ("sb00.mlmodelc", "decode_t8"),
+                            ("sb00.mlmodelc", "prefill_t8")]
+    assert "2 of 3 functions planned wholly on the Neural Engine" in capsys.readouterr().out
+    args = parser.parse_args(["placement", "--plan-all", str(tmp_path)])
+    assert args.handler(args) == 2
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")

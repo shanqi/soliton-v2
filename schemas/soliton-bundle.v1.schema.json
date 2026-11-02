@@ -144,7 +144,8 @@
         "shape_per_layer": {"$ref": "#/$defs/shape"},
         "dtype": {"$ref": "#/$defs/dtype"},
         "update": {"const": "overwrite"},
-        "decay": {"enum": ["plain", "scaled"]}
+        "decay": {"enum": ["plain", "scaled"]},
+        "scale": {"type": "number", "exclusiveMinimum": 0}
       }
     },
     "function": {
@@ -157,6 +158,7 @@
         "display_name": {"type": "string", "pattern": "^soliton-[0-9a-f]{8}-[a-z][a-z0-9_]*-[a-z][a-z0-9_]*-[a-z][a-z0-9_]*$"},
         "load": {"enum": ["eager", "on_demand"]},
         "inputs": {"type": "array", "items": {"$ref": "#/$defs/io"}},
+        "states": {"type": "array", "items": {"$ref": "#/$defs/io"}},
         "outputs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/io"}},
         "planned_residency": {
           "type": "object",
@@ -219,7 +221,9 @@
       "properties": {
         "op": {"const": "host.rope_tables"},
         "partial_dims": {"type": "integer", "minimum": 1},
-        "out": {"$ref": "#/$defs/bindings"}
+        "in": {"$ref": "#/$defs/bindings"},
+        "out": {"$ref": "#/$defs/bindings"},
+        "attrs": {"$ref": "#/$defs/attrs"}
       }
     },
     "step_make_mask": {
@@ -229,7 +233,9 @@
       "properties": {
         "op": {"const": "host.make_mask"},
         "kind": {"enum": ["decode", "prefill", "verify"]},
-        "out": {"$ref": "#/$defs/bindings"}
+        "in": {"$ref": "#/$defs/bindings"},
+        "out": {"$ref": "#/$defs/bindings"},
+        "attrs": {"$ref": "#/$defs/attrs"}
       }
     },
     "step_kv_store": {
@@ -239,7 +245,9 @@
       "properties": {
         "op": {"const": "host.kv_store"},
         "pattern": {"enum": ["readonly_io", "state_blend"]},
-        "in": {"$ref": "#/$defs/bindings"}
+        "in": {"$ref": "#/$defs/bindings"},
+        "out": {"$ref": "#/$defs/bindings"},
+        "attrs": {"$ref": "#/$defs/attrs"}
       }
     },
     "step_io": {
@@ -249,7 +257,8 @@
       "properties": {
         "op": {"type": "string"},
         "in": {"$ref": "#/$defs/bindings"},
-        "out": {"$ref": "#/$defs/bindings"}
+        "out": {"$ref": "#/$defs/bindings"},
+        "attrs": {"$ref": "#/$defs/attrs"}
       }
     },
     "pipeline": {
@@ -278,6 +287,10 @@
           }
         }
       }
+    },
+    "attrs": {
+      "type": "object",
+      "description": "The lowered step program's attributes for this host op, verbatim (ADR-034): the runtime implements the op as the compiler's interpreter does."
     },
     "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},

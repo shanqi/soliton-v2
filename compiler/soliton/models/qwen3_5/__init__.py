@@ -4,7 +4,7 @@ from soliton.authoring import Family, register
 
 from . import trace
 from .guards import GUARDS, config_levels
-from .host import host_files
+from .host import EMBEDDING, host_files
 from .overrides import MARKERS, OVERRIDES
 from .spec import build_spec
 
@@ -17,6 +17,6 @@ SUPPORT = [
 ]
 
 FAMILY = register(Family("qwen3_5", ("qwen3_5",), "mlx_lm.models.qwen3_5", build_spec, GUARDS, config_levels,
-                         OVERRIDES, MARKERS, host_files, SUPPORT, trace))
+                         OVERRIDES, MARKERS, host_files, SUPPORT, trace, embedding=EMBEDDING))
 
 __all__ = ["FAMILY", "SUPPORT", "build_spec", "host_files"]

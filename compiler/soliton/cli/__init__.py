@@ -1,11 +1,15 @@
 """The compiler's `soliton` subcommands, registered under the `soliton.commands` entry points (compiler/pyproject.toml):
-`soliton author`, `soliton trace` and `soliton lower` (stages 1–3 of 02-workflow.md) and `soliton models`."""
+`soliton author`, `soliton trace`, `soliton lower` and `soliton package` (the stages of 02-workflow.md), `soliton
+inspect` and `soliton verify` (a bundle), and `soliton models`."""
 import argparse
 import dataclasses
+import importlib.metadata
 import json
 import os
 import pathlib
+import platform
 import re
+import subprocess
 import sys
 
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -188,6 +192,126 @@ def lower(args):
         return 1
     print(f"wrote {args.work / 'lowered'}")
     return 0
+
+
+def add_package(subparsers):
+    p = subparsers.add_parser("package", help="write the workspace's bundle: manifest, packages, host data, tokenizer, "
+                                              "provenance and reports")
+    p.add_argument("work", type=pathlib.Path, help="the conversion's workspace directory")
+    p.add_argument("-o", "--out", type=pathlib.Path, required=True, help="the bundle directory to write (….soliton)")
+    p.add_argument("--residency", type=pathlib.Path, required=True,
+                   help="every function's planned residency, as `soliton placement --plan-all` writes it")
+    p.add_argument("--checkpoint", help="the checkpoint the workspace was authored from (default: the source "
+                                        "authored/spec.json names)")
+    p.set_defaults(handler=package)
+
+
+def toolchain():
+    """The versions a bundle's provenance records."""
+    found = {}
+    for name in ("soliton", "mlx", "mlx-lm", "coremltools", "numpy"):
+        try:
+            found[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            found[name] = None
+    return {**found, "python": platform.python_version(), "macos": platform.mac_ver()[0]}
+
+
+def device():
+    """The machine a bundle was converted on."""
+    model = subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True).stdout.strip()
+    build = subprocess.run(["sw_vers", "-buildVersion"], capture_output=True, text=True).stdout.strip()
+    return {"model": model or None, "machine": platform.machine(), "os_build": build or None}
+
+
+def sampling_defaults(directory):
+    """The checkpoint's sampling defaults (generation_config.json's temperature, top_p and top_k), or None."""
+    path = pathlib.Path(directory) / "generation_config.json"
+    config = json.loads(path.read_text()) if path.is_file() else {}
+    found = {k: config[k] for k in ("temperature", "top_p", "top_k") if config.get(k) is not None}
+    return found or None
+
+
+def package(args):
+    from soliton import authoring, bundle
+
+    try:
+        store = weight_store(args.work, args.checkpoint)
+        family = next(f for f in authoring.families()
+                      if f.name == json.loads((args.work / "authored" / "spec.json").read_text())["family"])
+        if family.embedding is None:
+            raise ValueError(f"the {family.name} model package names no embedding parameter")
+        bundle.write(args.work, args.out, store, family.embedding, json.loads(args.residency.read_text()),
+                     toolchain(), device(), sampling_defaults(store.directory))
+    except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
+        print(f"soliton package: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def add_inspect(subparsers):
+    p = subparsers.add_parser("inspect", help="summarize a bundle: model, functions, states, step programs")
+    p.add_argument("bundle", type=pathlib.Path, help="a bundle directory (….soliton)")
+    p.set_defaults(handler=inspect)
+
+
+def inspect(args):
+    try:
+        m = json.loads((args.bundle / "manifest.json").read_text())
+    except (OSError, ValueError) as e:
+        print(f"soliton inspect: {e}", file=sys.stderr)
+        return 1
+    print(f"{m['model']['source']} ({m['model']['family']}, revision {m['model']['revision']}): {m['status']}, "
+          f"{m['fidelity']['mode']}, {m['backend']['kind']} for macOS {m['backend']['min_os'].get('macOS')}")
+    f = m["footprint"]
+    print(f"footprint: weights {f['weights_bytes'] / 1e9:.2f} GB, host {f['host_bytes'] / 1e9:.2f} GB, states "
+          f"{f['fixed_state_bytes'] / 1e6:.1f} MB fixed + {f['state_bytes_per_token']} B per token")
+    for c in m["components"]:
+        loads = {}
+        for fn in c["functions"]:
+            loads.setdefault(fn["load"], []).append(fn)
+        wholly = sum(fn["planned_residency"] == {"neural_engine": 1.0} for fn in c["functions"])
+        counts = ", ".join(f"{len(v)} {k}" for k, v in loads.items())
+        print(f"component {c['name']}: {len(c['functions'])} functions ({counts}; {wholly} planned wholly on the "
+              "Neural Engine)")
+        for s in c["states"]:
+            print(f"  state {s['kind']}: layers {s['layers']}, {s['shape_per_layer']} {s['dtype']}")
+        for name, steps in c["step_programs"].items():
+            ops = {}
+            for step in steps:
+                ops[step["op"]] = ops.get(step["op"], 0) + 1
+            print(f"  step program {name}: {len(steps)} steps ({', '.join(f'{k} × {v}' for k, v in ops.items())})")
+    print(f"content hash {m['content_hash']}")
+    return 0
+
+
+def add_verify(subparsers):
+    p = subparsers.add_parser("verify", help="check a bundle: its manifest against the schema, its content hash and "
+                                             "the paths it names")
+    p.add_argument("bundle", type=pathlib.Path, help="a bundle directory (….soliton)")
+    p.set_defaults(handler=verify)
+
+
+def verify(args):
+    import jsonschema
+
+    from soliton import bundle
+
+    schema = pathlib.Path(__file__).resolve().parents[3] / "schemas" / "soliton-bundle.v1.schema.json"
+    try:
+        manifest = json.loads((args.bundle / "manifest.json").read_text())
+        problems = [f"manifest: {e.message} (at /{'/'.join(map(str, e.absolute_path))})" for e in
+                    jsonschema.Draft202012Validator(json.loads(schema.read_text())).iter_errors(manifest)]
+        problems += bundle.verify(args.bundle)
+    except (OSError, ValueError, KeyError) as e:
+        print(f"soliton verify: {e}", file=sys.stderr)
+        return 1
+    for problem in problems:
+        print(f"soliton verify: {problem}", file=sys.stderr)
+    if not problems:
+        print(f"{args.bundle}: the manifest matches its schema and every path it names exists; the content hash "
+              f"matches ({manifest['content_hash']})")
+    return 1 if problems else 0
 
 
 def add_models(subparsers):

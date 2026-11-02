@@ -15,6 +15,7 @@ dependencies = [
     "coremltools==9.0",
     "numpy>=2.5,<2.6",
     "safetensors>=0.8,<0.9",
+    "jsonschema>=4.26,<5",
 ]
 
 [project.optional-dependencies]
@@ -25,6 +26,9 @@ dev = ["pytest>=9.2,<10", "jsonschema>=4.26,<5", "pyyaml>=6.0,<7", "ruff==0.17.3
 author = "soliton.cli:add_author"
 trace = "soliton.cli:add_trace"
 lower = "soliton.cli:add_lower"
+package = "soliton.cli:add_package"
+inspect = "soliton.cli:add_inspect"
+verify = "soliton.cli:add_verify"
 models = "soliton.cli:add_models"
 
 [tool.setuptools.packages.find]

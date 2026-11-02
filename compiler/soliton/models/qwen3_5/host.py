@@ -1,10 +1,12 @@
-"""Host stages of the qwen3_5 family: the tokenizer and chat-template files a checkpoint brings. The embedding lookup
-and sampling are the runtime's host ops; the spec lists all four stages."""
+"""Host stages of the qwen3_5 family: the tokenizer and chat-template files a checkpoint brings, and the token
+embedding the runtime's lookup reads. The embedding lookup and sampling are the runtime's host ops; the spec lists all
+four stages."""
 import json
 import pathlib
 
 TOKENIZER = ("tokenizer.json", "tokenizer_config.json")
 CHAT_TEMPLATE = "chat_template.jinja"
+EMBEDDING = "language_model.model.embed_tokens.weight"   # mlx-lm's parameter path; the LM head's too when tied
 
 
 def host_files(directory):

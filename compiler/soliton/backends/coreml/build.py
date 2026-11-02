@@ -3,12 +3,12 @@ multifunction package per segment instance, `sb<NN>.mlpackage`, with that instan
 (`decode_t8192`, `prefill_t8192`: the entry point and its KV capacity), and one per head shard, `head_<NN>.mlpackage`
 (`head`); each compiled to `compiled/<package>.mlmodelc`, a path that stays put across launches, as Core ML's
 specialization cache, keyed by path, needs; and `functions.json`: each module's calls in its step program's order, and
-each package's functions with the IR function and instance that run them and the model's port names (its inputs,
-outputs and Core ML states, apart)."""
+each package's functions with the IR function and instance that run them and the model's port names: its inputs,
+outputs and Core ML states apart, and every argument's and result's name in the function's order."""
 import json
 import pathlib
 
-from .emit import EmitError, ports
+from .emit import EmitError, names, output_names, ports
 from .package import compile_package, package
 
 FORMAT = "soliton-coreml-functions"
@@ -71,7 +71,9 @@ def build(modules, out, bind, precision="fp16", states="mlstate", log=print):
             module = modules[file]
             weights.update(bind(module, needed(module, fn, instance)))
             entries[fname] = module
-            described[fname] = {"module": file, "function": fn, "instance": instance, **ports(module, fn, states)}
+            f = module.function(fn)
+            described[fname] = {"module": file, "function": fn, "instance": instance, **ports(module, fn, states),
+                                "args": names(f.args), "results": output_names(f)}
         path = package(entries, fn, weights, out / f"{pkg}.mlpackage", instance, precision, states)
         compile_package(path, out / "compiled" / f"{pkg}.mlmodelc")
         index["packages"][pkg] = {"package": f"{pkg}.mlpackage", "compiled": f"compiled/{pkg}.mlmodelc",

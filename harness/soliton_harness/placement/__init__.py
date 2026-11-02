@@ -80,6 +80,23 @@ def planned_rows(compiled, function=None, units="cpuAndNeuralEngine"):
                  cost=row.get("cost")) for row in rows]
 
 
+def plan_directory(directory, units="cpuAndNeuralEngine", log=print):
+    """Every function's planned residency in a back end's output (`lowered/coreml/`: its `functions.json` and the
+    compiled packages it names), {package: {function: {device: share}}}, which `soliton package` records in the
+    bundle; nothing runs."""
+    from ..probes import coreml
+
+    directory = pathlib.Path(directory)
+    index = json.loads((directory / "functions.json").read_text(encoding="utf-8"))
+    out = {}
+    for package, info in sorted(index["packages"].items()):
+        for function in info["functions"]:
+            share = coreml.planned_residency(planned_rows(directory / info["compiled"], function, units))
+            out.setdefault(package, {})[function] = share
+            log(f"{package} {function}: {share}")
+    return out
+
+
 def traced_run(driver, compiled, name, units, iterations, folder, function=None):
     """Record one signposted run and attribute its trace; returns (observation, trace path)."""
     trace_path, calls_path = folder / f"{units}.trace", folder / f"{units}-calls.json"
@@ -136,7 +153,7 @@ def hello(fingerprint, digest):
 
 def add_command(subparsers):
     """Register `soliton placement (<model.mlpackage> | --probe) [--function F] [--levels plan,trace]
-    [--iterations N]`."""
+    [--iterations N]`, and `soliton placement --plan-all <lowered/coreml> --out <residency.json>`."""
     parser = subparsers.add_parser("placement", help="verify where a model's functions run")
     parser.add_argument("model", nargs="?", type=pathlib.Path, help="a Core ML model package (.mlpackage)")
     parser.add_argument("--probe", action="store_true", help="verify EXP-0013's probe model")
@@ -145,10 +162,28 @@ def add_command(subparsers):
     parser.add_argument("--iterations", type=int, default=1000, help="predictions per traced run (default: 1000)")
     parser.add_argument("--store", type=pathlib.Path, default=pathlib.Path("harness/results"),
                         help="root of the results store (default: harness/results)")
+    parser.add_argument("--plan-all", type=pathlib.Path, metavar="DIR",
+                        help="plan every function of a back end's output (lowered/coreml) and write their residency "
+                             "to --out, for soliton package")
+    parser.add_argument("--out", type=pathlib.Path, help="the residency file --plan-all writes")
     parser.set_defaults(handler=run_command)
 
 
 def run_command(args):
+    if args.plan_all is not None:
+        if args.out is None:
+            print("error: --plan-all takes --out, the residency file to write")
+            return 2
+        try:
+            residency = plan_directory(args.plan_all)
+        except (OSError, ValueError, KeyError, hardware.HardwareError) as exc:
+            print(f"error: {exc}")
+            return 1
+        args.out.write_text(json.dumps(residency, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        shares = [share for functions in residency.values() for share in functions.values()]
+        wholly = sum(share == {"neural_engine": 1.0} for share in shares)
+        print(f"{wholly} of {len(shares)} functions planned wholly on the Neural Engine; wrote {args.out}")
+        return 0
     levels = args.levels.split(",")
     if (args.model is None) == (not args.probe) or set(levels) - set(LEVELS) or args.iterations < 1:
         print("error: give a model package or --probe, levels from plan,trace, and --iterations of at least 1")

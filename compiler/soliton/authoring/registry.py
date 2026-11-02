@@ -28,8 +28,9 @@ class Family:
     """A model package. `build_spec(config, checkpoint)` gives the ModelSpec's components, entry points, states and
     stages; `config_levels(config)` lists the config's levels with the keys each consumes and ignores;
     `host_files(directory)` names the tokenizer and chat-template files (FileNotFoundError when one is missing);
-    `tracing` is the package's trace plan (soliton.trace.TracePlan). The guards, overrides and composite markers are
-    the package's declarations."""
+    `tracing` is the package's trace plan (soliton.trace.TracePlan); `embedding` is the checkpoint parameter the
+    runtime's embedding lookup reads, which a bundle carries as host data. The guards, overrides and composite markers
+    are the package's declarations."""
     name: str
     model_types: tuple
     mlx_module: str
@@ -41,6 +42,7 @@ class Family:
     host_files: Callable | None = None
     support: list = field(default_factory=list)
     tracing: object | None = None
+    embedding: str | None = None
 
     def all_guards(self):
         return [*self.guards, keys_guard(self.config_levels)]

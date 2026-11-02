@@ -22,7 +22,7 @@ FIX = "remove the import, or change the rule in tools/check_imports.py and the a
 # Python trees: directory -> (package, Soliton packages it may import, third-party packages it may import).
 TREES = {
     "compiler": ("soliton", {"soliton", "soliton_runtime"},
-                 {"mlx", "mlx_lm", "coremltools", "numpy", "safetensors"}),
+                 {"mlx", "mlx_lm", "coremltools", "numpy", "safetensors", "jsonschema"}),
     "runtime/python": ("soliton_runtime", {"soliton_runtime"}, {"numpy", "coremltools"}),
     "harness": ("soliton_harness", {"soliton_harness", "soliton_runtime"},
                 {"mlx", "mlx_lm", "huggingface_hub", "coremltools", "numpy", "jsonschema", "pandas", "lm_eval"}),
