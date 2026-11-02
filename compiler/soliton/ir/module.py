@@ -16,7 +16,8 @@ STATE_KINDS = frozenset({"kv", "conv", "recurrent"})
 @dataclass
 class Value:
     """An SSA value. A dimension is an int or a symbol such as "T", fixed per bucket. A constant is bound to a
-    weight of the module (`const={"weight": id}`) or given in place (`const={"inline": data}`)."""
+    weight of the module (`const={"weight": id}`, optionally `"perm"`: the stored array transposed, so the constant
+    is built in its consumer's layout) or given in place (`const={"inline": data}`)."""
     id: str
     shape: tuple
     dtype: str

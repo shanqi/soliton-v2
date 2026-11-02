@@ -98,3 +98,14 @@ def test_new_state_shapes_follow_each_template_s_own_blocks():
     module = ir.Module("lowered", {}, [], [], states, templates)
     shapes = {s.name: s.shape for s in restated(module, {"block_a": {"conv[0]": (1, 4, 1, 8)}})}
     assert shapes == {"conv[0]": (1, 4, 1, 8), "conv[1]": (1, 3, 8), "conv[2]": (1, 4, 1, 8)}
+
+
+
+def test_a_derived_state_name_must_be_declared():
+    from soliton.lower.rewrite import restated
+
+    states = [ir.StateDecl("conv[0]", "conv", (1, 3, 8), "fp32", "fixed", "overwrite")]
+    templates = [ir.Template("a", "sha256:" + "0" * 64, "block_a", [], [ir.Instance("layer0", {}),
+                                                                       ir.Instance("layer5", {})])]
+    with pytest.raises(ValueError, match="no state declarations for conv\\[5\\]"):
+        restated(ir.Module("lowered", {}, [], [], states, templates), {"block_a": {"conv[0]": (1, 4, 1, 8)}})

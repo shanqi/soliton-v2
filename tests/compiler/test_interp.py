@@ -609,3 +609,19 @@ def test_a_dense_weight_may_add_or_drop_unit_axes_only():
                                rtol=1e-6)
     with pytest.raises(interp.InterpError, match="declared"):
         interp.run(module, "f", {"x": x}, {"w": normal(6, 4)})
+
+
+
+def test_a_weight_constant_may_be_a_permutation_of_the_stored_array():
+    """The conv kernel (C, K, 1) declared as its consumer's (1, K, 1, C), the stored array transposed."""
+    f = ir.Function("f", "block", [ir.Port("x")], [ir.Port("y")], [],
+                    [ir.Value("x", (1, 4, 1, 6), "fp32"),
+                     ir.Value("w", (1, 4, 1, 6), "fp32", const={"weight": "w", "perm": [1, 0, 2]}),
+                     ir.Value("y", (1, 4, 1, 6), "fp32")], [ir.Op("op0", "ne.mul", ["x", "w"], ["y"])])
+    module = ir.Module("lowered", {}, [f])
+    x, w = normal(1, 4, 1, 6), normal(6, 4, 1)
+    expected = x * w.transpose(1, 0, 2).reshape(1, 4, 1, 6)
+    np.testing.assert_array_equal(interp.run(module, "f", {"x": x}, {"w": w})["y"], expected)
+    f.values[1].const = {"weight": "w", "perm": [1, 0]}
+    with pytest.raises(interp.InterpError, match="does not permute"):
+        interp.run(module, "f", {"x": x}, {"w": w})

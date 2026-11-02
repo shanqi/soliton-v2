@@ -162,7 +162,13 @@
               "type": "object",
               "additionalProperties": false,
               "required": ["weight"],
-              "properties": {"weight": {"$ref": "#/$defs/ref"}}
+              "properties": {
+                "weight": {"$ref": "#/$defs/ref"},
+                "perm": {
+                  "description": "The constant is the stored array transposed by perm (then with unit axes added or removed to the declared shape), built that way when the module is packaged: a constant is built in its consumer's layout.",
+                  "type": "array", "items": {"type": "integer", "minimum": 0}
+                }
+              }
             },
             {
               "type": "object",

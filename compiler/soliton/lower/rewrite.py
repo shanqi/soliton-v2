@@ -131,5 +131,9 @@ def restated(module, changed):
             base = state.split("[")[0]
             for j in blocks:
                 shapes[state if j is None else f"{base}[{j}]"] = tuple(shape)
+    missing = sorted(set(shapes) - {s.name for s in module.states})
+    if missing:
+        raise ValueError(f"no state declarations for {', '.join(missing)}: a template's instances name blocks whose "
+                         "states the module does not declare")
     return [ir.StateDecl(s.name, s.kind, shapes.get(s.name, tuple(s.shape)), s.dtype, s.capacity, s.update)
             for s in module.states]

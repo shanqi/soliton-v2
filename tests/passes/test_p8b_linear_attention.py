@@ -37,8 +37,11 @@ def from_mmgy(state, hv, dv):
     return state.reshape(1, hk, dk, hv // hk, dv).transpose(0, 1, 3, 4, 2).reshape(1, hv, dv, dk)
 
 
-@pytest.mark.parametrize("entry, tolerance", [("decode", 2e-5), ("decode/hd256", 2e-5), ("decode/bf16", 1e-2)])
-def test_the_decode_formulation_matches_on_its_realized_states(traced, entry, tolerance):
+@pytest.mark.parametrize("entry", ["decode", "decode/bf16", "decode/gdn"])
+def test_the_decode_formulation_matches_on_its_realized_states(traced, entry):
+    """Within 1e-6 of each result's largest value: the tiny model (3 value heads per key head, dk = dv), in bfloat16,
+    and with one value head per key head and dv < dk."""
+    tolerance = 1e-6
     module, _ = traced[entry]
     before = lowered(module)
     after = linear_attention.run(before)
@@ -60,7 +63,7 @@ def test_the_decode_formulation_matches_on_its_realized_states(traced, entry, to
         for p, q in zip(f.results, g.results, strict=True):
             a, b = mine[p.value], theirs[q.value]
             b = b[:, 1:, 0, :] if q.role == "conv_out" else from_mmgy(b, hv, dv) if q.role == "recurrent_out" else b
-            np.testing.assert_allclose(b, a, rtol=tolerance, atol=tolerance * max(1.0, float(np.abs(a).max())),
+            np.testing.assert_allclose(b, a, rtol=0, atol=tolerance * float(np.abs(a).max()),
                                        err_msg=f"{inst.name} {p.role}")
 
 
@@ -73,6 +76,20 @@ def test_decode_holds_no_composite_and_its_states_their_realized_shapes(traced):
     assert not any(fn.entry == "reference" for fn in after.functions)
     shapes = {s.name.split("[")[0]: s.shape for s in after.states}
     assert shapes["conv"] == (1, 4, 1, 2 * 2 * 32 + 6 * 32) and shapes["recurrent"] == (1, 2, 32, 3 * 32)
+
+
+def test_the_lowered_module_is_valid_soliton_ir(traced):
+    """It validates against the format's schema, the conv kernel's permuted weight constant included."""
+    import json
+    import pathlib
+
+    import jsonschema
+
+    schema = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json")
+                        .read_text())
+    after = linear_attention.run(lowered(traced["decode"][0]))
+    assert any("perm" in (v.const or {}) for v in after.function("block_linear").values)
+    jsonschema.validate(ir.to_dict(after), schema)
 
 
 def test_prefill_is_left_for_the_chunked_form(traced):

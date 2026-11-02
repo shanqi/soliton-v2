@@ -8,11 +8,14 @@ block holds two states, each realized for the Neural Engine and overwritten whol
   head j serves its r value heads, so the decay, the delta rule and the readout are two rank-4 matmuls and a
   reduction: Sg = S'·g, δ = (v − k·Sg)·β, S'' = Sg + kᵀ·δ, y = Σ_d S''·q.
 
-The gates β = sigmoid(b) and g = exp(−exp(A_log)·softplus(a + dt_bias)) are computed per value head and expanded to
-(1, hk, 1, r·dv). Their fp16-accurate composed forms are P4's (EXP-0012). Prefill's chunked form is to come; prefill
-functions are left as they are. The check is fp32 tolerance, the states compared through their realizations."""
+The gates β = sigmoid(b) and g = exp(−exp(A_log)·softplus(a + dt_bias)) are computed in float32, as mlx-lm computes
+them, per value head and expanded to (1, hk, 1, r·dv), with the composed sigmoid, SiLU and softplus of
+activations.py (EXP-0012). A next state is read by nothing but its write; the step reads from the value written.
+Prefill's chunked form is to come; prefill functions are left as they are. The check is fp32 tolerance, the states
+compared through their realizations."""
 from soliton import ir
 
+from . import activations
 from .rewrite import Graph, consistent, restated, stamp, substitute
 
 PASS = "P8b"
@@ -56,23 +59,40 @@ class Decode:
             self.args[std] = self.new(shape, dtype, layout, std)
         return self.args[std]
 
+    def emitter(self, origin, layout="std"):
+        """(emit, const) for the composed activations."""
+        return (lambda kind, operands, attrs: self.one(kind, operands, attrs, origin, layout),
+                lambda x: self.const(x, origin))
+
+    def only_state_reads(self, op, state):
+        """Whether op's next state is read by nothing but the result that writes `state` back: the pass replaces
+        that value with its realization."""
+        nxt, name = op.results[1], next(p.state for p in self.f.args if p.value == state)
+        return not self.g.readers.get(nxt) and [p.state for p in self.f.results if p.value == nxt] == [name]
+
+    def as_state(self, vid, state, origin, layout):
+        """vid in the state's dtype: the value written back, from which the step also reads (a new state needs a
+        consumer besides its write, EXP-0012)."""
+        want = self.values[state].dtype
+        return vid if self.values[vid].dtype == want else self.one("soliton.cast", [vid], {"dtype": want}, origin,
+                                                                   layout)
+
     def conv(self, op):
         """causal_conv1d at S = 1 over the 4-tap window state."""
         x, window, w = op.operands
         _, s, c = self.values[x].shape
         _, k_minus, _ = self.values[window].shape
         taps = k_minus + 1
-        if s != 1 or not self.is_state(window):
+        if s != 1 or not self.is_state(window) or not self.only_state_reads(op, window):
             return False
         state = self.state_arg(window, (1, taps, 1, c), self.values[window].dtype, TAPS)
         row = self.one("ne.reshape", [x], {"shape": [1, 1, 1, c]}, op)
         kept = self.one("ne.slice", [state], {"begin": [0, 1, 0, 0], "end": [1, taps, 1, c]}, op, TAPS)
-        win = self.one("ne.concat", [kept, row], {"axis": 1}, op, TAPS)
-        kernel = self.weight_as(w, (1, c, taps, 1))
-        kernel = self.one("ne.transpose", [kernel], {"perm": [0, 2, 3, 1]}, op, TAPS)   # folded at emission
+        win = self.as_state(self.one("ne.concat", [kept, row], {"axis": 1}, op, TAPS), state, op, TAPS)
+        kernel = self.weight_as(w, (1, taps, 1, c), perm=[1, 0, 2])          # the stored (C, K, 1), transposed
         total = self.one("ne.reduce_sum", [self.one("ne.mul", [win, kernel], {}, op, TAPS)],
                          {"axes": [1], "keep_dims": True}, op)
-        act = self.one("ne.silu", [total], {}, op) if op.attrs.get("activation") == "silu" else total
+        act = activations.silu(*self.emitter(op), total) if op.attrs.get("activation") == "silu" else total
         self.one("ne.reshape", [act], {"shape": [1, 1, c]}, op, into=op.results[0])
         self.results[op.results[1]] = win
         return True
@@ -82,11 +102,14 @@ class Decode:
         q, k, v, a, b, a_log, dt_bias, state, *mask = op.operands
         _, s, hk, dk = self.values[q].shape
         hv, dv = self.values[v].shape[2:]
-        if s != 1 or mask or not self.is_state(state):
+        if s != 1 or mask or not self.is_state(state) or not self.only_state_reads(op, state) or \
+                op.attrs.get("state_layout", "B,Hv,Dv,Dk") != "B,Hv,Dv,Dk":
             return False
         r = hv // hk
         dtype = self.values[state].dtype
         st = self.state_arg(state, (1, hk, dk, r * dv), dtype, MMGY)
+        a, b = (t if self.values[t].dtype == "fp32" else self.one("soliton.cast", [t], {"dtype": "fp32"}, op)
+                for t in (a, b))                                # mlx-lm computes the gates in float32
         q4 = self.one("ne.reshape", [q], {"shape": [1, hk, dk, 1]}, op, MMGY)
         k_row = self.one("ne.reshape", [k], {"shape": [1, hk, 1, dk]}, op, MMGY)
         v_row = self.one("ne.reshape", [v], {"shape": [1, hk, 1, r * dv]}, op, MMGY)
@@ -96,11 +119,8 @@ class Decode:
             heads = self.one("ne.reshape", [gate], {"shape": [1, hk, r, 1]}, op, MMGY)
             wide = self.one("ne.mul", [heads, ones], {}, op, MMGY)
             return self.one("ne.reshape", [wide], {"shape": [1, hk, 1, r * dv]}, op, MMGY)
-        beta = expanded(self.one("ne.sigmoid", [b], {}, op))
-        shifted = self.one("ne.add", [a, dt_bias], {}, op)
-        softplus = self.one("ne.log", [self.one("ne.add", [self.one("ne.exp", [shifted], {}, op),
-                                                           self.const(1.0, op)], {}, op)],
-                            {}, op)
+        beta = expanded(activations.sigmoid(*self.emitter(op), b))
+        softplus = activations.softplus(*self.emitter(op), self.one("ne.add", [a, dt_bias], {}, op))
         rate = self.one("ne.mul", [softplus, self.one("ne.exp", [a_log], {}, op)], {}, op)
         decay = expanded(self.one("ne.exp", [self.one("ne.mul", [rate, self.const(-1.0, op)],
                                                       {}, op)], {}, op))
@@ -109,18 +129,20 @@ class Decode:
         delta = self.one("ne.mul", [self.one("ne.sub", [v_row, recalled], {}, op, MMGY), beta], {}, op, MMGY)
         updated = self.one("ne.add", [decayed, self.one("ne.matmul", [k_row, delta], {"transpose_x": True}, op,
                                                         MMGY)], {}, op, MMGY)
-        read = self.one("ne.reduce_sum", [self.one("ne.mul", [updated, q4], {}, op, MMGY)],
+        written = self.as_state(updated, state, op, MMGY)
+        read = self.one("ne.reduce_sum", [self.one("ne.mul", [written, q4], {}, op, MMGY)],
                         {"axes": [2], "keep_dims": True}, op, MMGY)
         self.one("ne.reshape", [read], {"shape": [1, 1, hv, dv]}, op, into=op.results[0])
-        if self.values[updated].dtype != self.values[op.results[1]].dtype:
-            updated = self.one("soliton.cast", [updated], {"dtype": self.values[op.results[1]].dtype}, op, MMGY)
-        self.results[op.results[1]] = updated
+        self.results[op.results[1]] = written
         return True
 
-    def weight_as(self, vid, shape):
+    def weight_as(self, vid, shape, perm=None):
+        """Weight constant vid declared in its consumer's layout: the stored array transposed by `perm`, then with
+        unit axes added to `shape` (packaging builds it so; no run-time op moves it)."""
         v = self.values[vid]
         self.n += 1
-        out = ir.Value(f"{vid}.p8bw.{self.n}", tuple(shape), v.dtype, TAPS, v.role, v.const)
+        const = {**v.const, **({"perm": list(perm)} if perm else {})}
+        out = ir.Value(f"{vid}.p8bw.{self.n}", tuple(shape), v.dtype, TAPS, v.role, const)
         self.values[out.id] = out
         return out.id
 

@@ -11,8 +11,8 @@ Both per-head standard layouts map to one BC1S value, so the transposes between 
 and per-head values is a channel reshape, a split on the last axis a channel or head-dimension slice. Projections
 become 1×1 convs whose weights are declared (O, I, 1, 1) (fp16 weights; `exact` affine ones keep their op until the
 decomposition lands); norms reduce over channels or a head's dimension in M0's fp16-safe form; RoPE rotates a head's
-dimension with the host's (1, 1, dims, S) tables as they come. Constants are stated at full precision and are weak
-in the ne rules.
+dimension with the host's (1, 1, dims, S) tables as they come; sigmoid and SiLU take their composed forms
+(activations.py). Constants are stated at full precision and are weak in the ne rules.
 
 Ops a later pass lowers (attention P7, KV writes P8, the recurrence and the causal conv P8b) and anything this pass
 does not know keep their standard values, behind explicit bridges (`ne.transpose`, `ne.reshape`) that those passes
@@ -23,14 +23,16 @@ import math
 
 from soliton import ir
 
+from . import activations
 from .rewrite import consistent, stamp, substitute
 
 PASS = "P6"
 BC1S, HEADS = "bc1s", "bc1s_heads"
+MAX_PRESCALE = 64.0          # a norm's input may reach 65504 / 64 = 1023 before its prescale overflows fp16
 ROWS, HEADS_FIRST = "rows", "heads"
 BINARY = {"mlx.Add": "ne.add", "mlx.Subtract": "ne.sub", "mlx.Multiply": "ne.mul", "mlx.Divide": "ne.real_div",
           "mlx.Maximum": "ne.maximum", "mlx.Minimum": "ne.minimum", "soliton.residual_add": "ne.add"}
-UNARY = {"mlx.Sigmoid": "ne.sigmoid", "mlx.Exp": "ne.exp", "mlx.Log": "ne.log", "mlx.Sqrt": "ne.sqrt",
+UNARY = {"mlx.Sigmoid": "composed", "mlx.Exp": "ne.exp", "mlx.Log": "ne.log", "mlx.Sqrt": "ne.sqrt",
          "mlx.Rsqrt": "ne.rsqrt", "mlx.Tanh": "ne.tanh"}
 TO_BC = {(BC1S, ROWS): [0, 2, 1], (HEADS, ROWS): [0, 2, 3, 1], (HEADS, HEADS_FIRST): [0, 1, 3, 2]}
 TO_STD = {(BC1S, ROWS): [0, 2, 1], (HEADS, ROWS): [0, 3, 1, 2], (HEADS, HEADS_FIRST): [0, 1, 3, 2]}
@@ -77,6 +79,11 @@ class Lowering:
         v = ir.Value(f"{origin.id}.p6c.{self.n}", (), "fp32", const={"inline": float(x)})
         self.values[v.id] = v
         return v.id
+
+    def emitter(self, origin, layout):
+        """(emit, const) for the composed activations: ops in `layout`, full-precision constants."""
+        return (lambda kind, operands, attrs: self.one(kind, operands, attrs, origin, layout),
+                lambda x: self.const(x, origin))
 
     def weight_as(self, vid, shape):
         """Weight constant vid declared in `shape`, its consumer's layout of the stored array."""
@@ -150,7 +157,7 @@ class Lowering:
             if x is None:
                 return False
             gate, up, down = (self.weight_as(w, (*values[w].shape, 1, 1)) for w in ops[1:])
-            act = self.one("ne.silu", [self.one("ne.conv1x1", [x, gate], {}, op)], {}, op)
+            act = activations.silu(*self.emitter(op, BC1S), self.one("ne.conv1x1", [x, gate], {}, op))
             product = self.one("ne.mul", [act, self.one("ne.conv1x1", [x, up], {}, op)], {}, op)
             self.define(op.results[0], self.one("ne.conv1x1", [product, down], {}, op), BC1S)
             return True
@@ -179,7 +186,7 @@ class Lowering:
             d = values[ops[2]].shape[0]
             normed = self.one("ne.mul", [self.norm(y, 2, op.attrs["eps"], op, mean=True, layout=HEADS),
                                          self.weight_as(ops[2], (1, 1, d, 1))], {}, op, HEADS)
-            gate = self.one("ne.silu", [z], {}, op, HEADS)
+            gate = activations.silu(*self.emitter(op, HEADS), z)
             self.define(op.results[0], self.one("ne.mul", [normed, gate], {}, op, HEADS), HEADS, form)
             return True
         if k == "soliton.rotate":
@@ -222,7 +229,12 @@ class Lowering:
         constant stays a normal fp16 number: ε itself is subnormal in fp16, and squares of |x| > 256 overflow."""
         n = self.values[x].shape[axis]
         scale, extra = (math.sqrt(n), n * eps) if mean else (1.0, eps)
+        if extra <= 0:
+            raise ValueError(f"{op.id}: a norm without ε has no fp16-safe form (M0's form needs E = {extra} > 0)")
         k = 2.0 ** max(0, math.ceil(math.log2(math.sqrt(1e-4 / extra))))
+        if k > MAX_PRESCALE:
+            raise ValueError(f"{op.id}: ε = {eps} needs a prescale of {k:g}, which overflows fp16 for |x| > "
+                             f"{65504 / k:g}")
         c = k * math.sqrt(extra)
         xk = self.one("ne.mul", [x, self.const(k, op)], {}, op, layout) if k > 1 else x
         magnitude = self.one("ne.maximum", [xk, self.one("ne.mul", [xk, self.const(-1.0, op)], {}, op, layout)], {},
@@ -274,7 +286,9 @@ class Lowering:
                 return False
             operands.append(bc)
         target = BINARY.get(op.kind) or UNARY[op.kind]
-        self.define(op.results[0], self.one(target, operands, {}, op, kind), kind, form)
+        out = activations.sigmoid(*self.emitter(op, kind), operands[0]) if target == "composed" else \
+            self.one(target, operands, {}, op, kind)
+        self.define(op.results[0], out, kind, form)
         return True
 
     def reshape(self, op):
