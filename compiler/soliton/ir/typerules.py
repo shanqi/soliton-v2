@@ -170,11 +170,23 @@ COMPARE = ("Equal", "NotEqual", "Greater", "GreaterEqual", "Less", "LessEqual")
 UNARY = ("Negative", "Abs", "Square", "Exp", "Log", "Sqrt", "Rsqrt", "Sigmoid", "Sin", "Cos", "Tanh")
 
 
-@rule(*(f"mlx.{k}" for k in BINARY), "soliton.residual_add",
-      *(f"ne.{k}" for k in ("add", "sub", "mul", "real_div", "maximum", "minimum")))
+@rule(*(f"mlx.{k}" for k in BINARY), "soliton.residual_add")
 def binary(xs, attrs):
     a, b = arity(xs, 2)
     return [(broadcast(a.shape, b.shape), promote(a.dtype, b.dtype))]
+
+
+def weak(x):
+    """A scalar constant of the lowered tiers: like a Python scalar in MLX, it takes the other operand's dtype, so a
+    pass states its constants at full precision and P4 picks the device's."""
+    return not x.shape and getattr(x, "const", None) is not None and "inline" in x.const
+
+
+@rule(*(f"ne.{k}" for k in ("add", "sub", "mul", "real_div", "maximum", "minimum")))
+def ne_binary(xs, attrs):
+    a, b = arity(xs, 2)
+    dtypes = [x.dtype for x in (a, b) if not weak(x)] or [a.dtype, b.dtype]
+    return [(broadcast(a.shape, b.shape), promote(*dtypes))]
 
 
 @rule(*(f"mlx.{k}" for k in COMPARE))

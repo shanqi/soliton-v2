@@ -117,3 +117,19 @@ def subgraph(g, v, inputs):
     used = {o for op in ops for o in (*op.operands, *op.results)} | set(inputs)
     return ir.Function("index", "block", [ir.Port(i) for i in inputs], [ir.Port(v)], [],
                        [g.values[u] for u in sorted(used)], ops)
+
+
+def restated(module, changed):
+    """The module's StateDecls with new shapes: `changed` maps a function name to {state name: shape} for the states
+    its ports name. A template function's ports name its first instance's states, `<kind>[i]` for block i, so every
+    instance `layer<j>` of that template takes the shape for `<kind>[j]`."""
+    shapes = {}
+    for name, states in changed.items():
+        template = next((t for t in module.templates if t.function == name), None)
+        blocks = [i.name.removeprefix("layer") for i in template.instances] if template else [None]
+        for state, shape in states.items():
+            base = state.split("[")[0]
+            for j in blocks:
+                shapes[state if j is None else f"{base}[{j}]"] = tuple(shape)
+    return [ir.StateDecl(s.name, s.kind, shapes.get(s.name, tuple(s.shape)), s.dtype, s.capacity, s.update)
+            for s in module.states]

@@ -595,3 +595,17 @@ B = (1, 8, 1, 4)
 def test_neural_engine_ops_match_mlx(kind, attrs, fn, shapes):
     arrays = [rng.uniform(0.5, 2.0, s).astype(np.float32) for s in shapes]
     close(OPS[kind](arrays, attrs)[0], mlx_cpu(fn, *arrays), 2e-6)
+
+
+def test_a_dense_weight_may_add_or_drop_unit_axes_only():
+    """A constant may declare its consumer's layout of the stored array, (O, I) as (O, I, 1, 1); a same-size reshape
+    that moves elements, (I, O) data for an (O, I) constant, is refused."""
+    f = ir.Function("f", "block", [ir.Port("x")], [ir.Port("y")], [],
+                    [ir.Value("x", (1, 6, 1, 1), "fp32"), ir.Value("w", (4, 6, 1, 1), "fp32", const={"weight": "w"}),
+                     ir.Value("y", (1, 4, 1, 1), "fp32")], [ir.Op("op0", "ne.conv1x1", ["x", "w"], ["y"])])
+    module = ir.Module("lowered", {}, [f])
+    x, w = normal(1, 6, 1, 1), normal(4, 6)
+    np.testing.assert_allclose(interp.run(module, "f", {"x": x}, {"w": w})["y"][0, :, 0, 0], w @ x[0, :, 0, 0],
+                               rtol=1e-6)
+    with pytest.raises(interp.InterpError, match="declared"):
+        interp.run(module, "f", {"x": x}, {"w": normal(6, 4)})

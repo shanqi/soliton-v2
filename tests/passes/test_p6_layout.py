@@ -7,6 +7,7 @@ import pytest
 from equivalence import ENTRIES, random_inputs, runs
 
 from soliton import interp, ir
+from soliton.ir.verify import unsafe_constant
 from soliton.lower import canonicalize, hoist, layout, raising
 from soliton.lower import weights as P5
 
@@ -26,8 +27,10 @@ def from_port(array, value):
 
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry):
-    """fp32 tolerance; for bfloat16 rows, bfloat16 rounding: P6 casts a lowered value to its declared dtype where
-    the ne ops promoted it (RoPE's float32 tables), and the interpreter rounds at casts only."""
+    """Relative to each result's largest value: 5e-6 in float32. In bfloat16, 1e-4: a path through mlx-lm's cast back
+    to bfloat16 may flip a rounding where the float32 arithmetic differs by an ulp. The attention block takes 5e-3:
+    P6 casts RoPE's result (float32, from the float32 tables) back to its declared bfloat16, as MLX's RoPE rounds,
+    while the interpreter rounds at casts only."""
     module, _ = traced[entry]
     before = lowered(module)
     after = layout.run(before)
@@ -43,10 +46,20 @@ def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry):
                                           for p, q in zip(f.args, g.args, strict=True)}, weights, instance=instance)
         for p, q in zip(f.results, g.results, strict=True):
             a, b = mine[p.value], from_port(theirs[q.value], gv[q.value])
-            tolerance = 1e-2 if entry.endswith("bf16") else 1e-4
-            np.testing.assert_allclose(b, a, rtol=tolerance, atol=tolerance * max(1.0, float(np.abs(a).max())),
+            tolerance = (5e-3 if name == "block_full" else 1e-4) if entry.endswith("bf16") else 5e-6
+            np.testing.assert_allclose(b, a, rtol=0, atol=tolerance * float(np.abs(a).max()),
                                        err_msg=f"{name} {instance} {p.role}")
         assert all(fv[p.value].layout == "std" for p in f.args)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_every_inline_constant_is_safe_in_fp16(traced, entry):
+    """The verifier's rule for Neural Engine regions holds before P10 assigns them: the norms carry no ε below fp16's
+    smallest normal (M0's norm form)."""
+    after = layout.run(lowered(traced[entry][0]))
+    unsafe = [(f.name, v.id, v.const["inline"]) for f in after.functions if f.entry != "reference"
+              for v in f.values if v.const and "inline" in v.const and unsafe_constant(v)]
+    assert unsafe == []
 
 
 def test_the_dense_work_runs_in_ne_ops_over_bc1s(traced):

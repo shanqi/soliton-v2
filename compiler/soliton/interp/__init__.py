@@ -33,7 +33,7 @@ def _check_shape(value, array, symbols, where):
 def _constant(value, weights, symbols, where):
     """A constant's data: inline data in its declared dtype, or the weight it is bound to (an MLX affine weight is
     (codes, scales, biases), its codes declared as uint32). A dense weight may be declared in its consumer's layout
-    of the stored array, the same elements in the same order, as (O, I, 1, 1) for a conv's (O, I) matrix."""
+    of the stored array with unit axes added or removed, as (O, I, 1, 1) for a conv's (O, I) matrix."""
     if value.weight is None:
         array = cast(value.const["inline"], value.dtype if value.dtype in NUMPY_DTYPES or value.dtype == "bf16"
                      else "fp32")
@@ -45,8 +45,8 @@ def _constant(value, weights, symbols, where):
     if not isinstance(data, tuple) and value.dtype != "uint32":
         array = np.asarray(data)
         shape = tuple(value.shape)
-        if array.shape != shape and all(isinstance(d, int) for d in shape) and array.size == int(np.prod(shape)):
-            data = array.reshape(shape)       # a constant may declare its consumer's layout of the stored array
+        if array.shape != shape and [d for d in array.shape if d != 1] == [d for d in shape if d != 1]:
+            data = array.reshape(shape)       # its consumer's layout: the stored array with unit axes added or removed
     if isinstance(data, tuple) != (value.dtype == "uint32"):
         kind = "affine codes, scales and biases" if isinstance(data, tuple) else "a dense array"
         raise InterpError(f"{where}: weight {value.weight} is {kind}, but constant {value.id} is {value.dtype}")

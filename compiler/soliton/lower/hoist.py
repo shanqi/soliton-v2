@@ -113,13 +113,13 @@ class Hoister:
 
 
 def _is_row_mask(g, cond, lengths, rows):
-    """Whether cond (1, rows, 1) holds row < n for every real length n: run its subgraph for lengths around the
-    chunk's ends and below them; anything that fails to run declines."""
+    """Whether cond (1, rows, 1) holds row < n for every real length n: its subgraph run for every n from −1 to
+    rows + 1; anything that fails to run declines."""
     f = subgraph(g, cond, [lengths])
     if f is None or g.values[lengths].shape != (1,):
         return False
     module = ir.Module("traced", {}, [f])
-    for n in sorted({-1, 0, 1, rows // 2, rows - 1, rows, rows + 2}):
+    for n in range(-1, rows + 2):
         try:
             got = interp.run(module, f.name, {lengths: interp.cast([n], "int32")})[cond]
         except (interp.InterpError, ValueError, IndexError, KeyError):

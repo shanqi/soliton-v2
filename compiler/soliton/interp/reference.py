@@ -42,7 +42,9 @@ def reference(*kinds):
 # ---------------------------------------------------------------------------------------------- shared numerics
 def dequantize_affine(wq, scales, biases, bits, group_size):
     """MLX's affine format to float32 (O, I): codes packed LSB-first in uint32 words, w = code * scale + bias per
-    group of `group_size` inputs."""
+    group of `group_size` inputs. 3-, 5- and 6-bit codes cross word boundaries, which this decoder does not read."""
+    if 32 % bits:
+        raise ValueError(f"{bits}-bit MLX affine codes cross uint32 words; the reference decodes 2, 4 and 8 bits")
     per_word = 32 // bits
     shifts = np.arange(per_word, dtype=np.uint32) * bits
     codes = (np.asarray(wq, np.uint32)[..., None] >> shifts) & np.uint32((1 << bits) - 1)

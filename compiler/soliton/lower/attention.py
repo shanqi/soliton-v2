@@ -13,7 +13,7 @@ pass computes what the traced graph does on every real row and every cache colum
 builds from the position: padded rows' outputs and columns are not used (06-state.md)."""
 from soliton import ir
 
-from .rewrite import Graph, consistent, stamp, substitute
+from .rewrite import Graph, consistent, restated, stamp, substitute
 
 PASS = "P7"
 
@@ -38,9 +38,10 @@ class Attention:
                                      "passes": list(origin.provenance.get("passes", []))}), PASS))
         return out
 
-    def const(self, x, dtype, origin):
+    def const(self, x, origin):
+        """A scalar constant at full precision (weak in the ne rules)."""
         self.n += 1
-        v = ir.Value(f"{origin.id}.p7c.{self.n}", (), dtype, const={"inline": x})
+        v = ir.Value(f"{origin.id}.p7c.{self.n}", (), "fp32", const={"inline": float(x)})
         self.values[v.id] = v
         return v.id
 
@@ -50,6 +51,16 @@ class Attention:
         if op is not None and op.kind == "ne.transpose" and list(op.attrs["perm"]) == [0, 1, 3, 2]:
             return op.operands[0]
         return None
+
+    def is_state(self, vid):
+        return any(p.value == vid and p.state is not None for p in self.f.args)
+
+    def only_read_here(self, write, att):
+        """Whether the written cache is read by this attention and by its own state's result, and nothing else: the
+        pass drops the write and hands that result the host's stored buffer."""
+        state = next(p.state for p in self.f.args if p.value == write.operands[0])
+        ports = [p for p in self.f.results if p.value == write.results[0]]
+        return self.g.readers.get(write.results[0], []) == [att] and [p.state for p in ports] == [state]
 
     def cache(self, write):
         """The C1T cache argument replacing the standard cache that kv_write writes; returns (c1t, kvh, hd, T)."""
@@ -66,8 +77,11 @@ class Attention:
         q_std, k_cache_std, v_cache_std, mask = att.operands
         writes = [g.producer.get(k_cache_std), g.producer.get(v_cache_std)]
         if att.attrs.get("mask") != "array" or g.values[mask].shape[:2] != (1, 1) or any(
-                w is None or w.kind != "soliton.kv_write" or w.operands[2] != position for w in writes):
+                w is None or w.kind != "soliton.kv_write" or w.operands[2] != position or w.attrs.get("axis", 2) != 2
+                or not self.is_state(w.operands[0]) or not self.only_read_here(w, att) for w in writes):
             return False
+        if self.values[k_cache_std].shape != self.values[v_cache_std].shape:
+            return False                          # the regrouping reads V with K's head dimension
         q, k_new, v_new = self.bc_of(q_std), self.bc_of(writes[0].operands[1]), self.bc_of(writes[1].operands[1])
         if None in (q, k_new, v_new):
             return False
@@ -77,7 +91,7 @@ class Attention:
         grouped = self.one("ne.reshape", [q], {"shape": [kvh, rep, hd, s]}, origin, "bc1s_heads")
         grouped = self.one("ne.transpose", [grouped], {"perm": [0, 2, 1, 3]}, origin, "bc1s_heads")
         grouped = self.one("ne.reshape", [grouped], {"shape": [1, kvh, hd, rep * s]}, origin, "bc1s_heads")
-        grouped = self.one("ne.mul", [grouped, self.const(att.attrs["scale"], dtype, origin)], {}, origin,
+        grouped = self.one("ne.mul", [grouped, self.const(att.attrs["scale"], origin)], {}, origin,
                            "bc1s_heads")
         k_cache = self.one("ne.reshape", [kc], {"shape": [1, kvh, hd, t]}, origin, "bc1s_heads")
         v_cache = self.one("ne.reshape", [vc], {"shape": [1, kvh, hd, t]}, origin, "bc1s_heads")
@@ -141,7 +155,8 @@ class Attention:
                 args.append(ir.Port(added, "lengths"))
         results = [ir.Port(self.result_ports.get(p.value, p.value), p.role, p.state) for p in f.results]
         out = ir.Function(f.name, f.entry, args, results, f.states, list(self.values.values()), self.ops, f.regions)
-        decls = {p.state: self.values[p.value] for p in args if p.state is not None and p.value in self.ports.values()}
+        decls = {p.state: tuple(self.values[p.value].shape) for p in args
+                 if p.state is not None and p.value in self.ports.values()}
         return substitute(out, out.ops, {}), decls
 
 
@@ -149,15 +164,15 @@ def run(module):
     """P7 and the KV part of P8 over every function of the module; every block's KV states become C1T host buffers,
     the shape its template's function now declares."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
-    functions, shapes = [], {}
+    functions, changed = [], {}
     for f in module.functions:
         if f.name in references:
             functions.append(f)
             continue
-        g, changed = Attention(f).run()
+        g, states = Attention(f).run()
         functions.append(g)
-        shapes.update({name.split("[")[0]: tuple(v.shape) for name, v in (changed or {}).items()})
-    states = [ir.StateDecl(s.name, s.kind, shapes.get(s.name.split("[")[0], tuple(s.shape)), s.dtype, s.capacity,
-                           s.update) for s in module.states]
-    out = ir.Module(module.stage, module.metadata, module.functions, module.weights, states, module.templates)
+        if states:
+            changed[f.name] = states
+    out = ir.Module(module.stage, module.metadata, module.functions, module.weights, restated(module, changed),
+                    module.templates)
     return consistent(out, functions)

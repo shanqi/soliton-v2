@@ -6,8 +6,9 @@
   projections reading it drop their bits and group size.
 
 bind() gives the interpreter each weight's data in its encoding. `exact` keeps the affine weights as stored and
-rounds the others to fp16, which holds a bfloat16 value exactly unless it is below fp16's normal range; `fp16` also
-rounds the decoded projections. Both are judged by a budget."""
+rounds the others to fp16, which holds a bfloat16 value exactly unless it is below fp16's normal range or above its
+largest (65504); `fp16` also rounds the decoded projections. Both are judged by a budget. Only projections read an
+affine weight once fp16 makes it dense: anything else (an embedding table, say) is refused."""
 from soliton import ir, quant
 
 from .rewrite import consistent, stamp
@@ -47,9 +48,15 @@ def _dense(f, refs):
 
 
 def run(module, mode="exact"):
-    """P5 over the module for fidelity mode `mode`."""
+    """P5 over the module for fidelity mode `mode`; ValueError for a mode, or an MLX affine bit width (MLX also has 2,
+    3, 5 and 6 bits), the pass does not encode."""
     if mode not in MODES:
         raise ValueError(f"fidelity mode {mode!r} has no weights pass yet (M1 has {', '.join(MODES)})")
+    odd = sorted({w.source_format["bits"] for w in module.weights if w.source_format["kind"] == "affine"} -
+                 set(quant.AFFINE_BITS))
+    if odd:
+        raise ValueError(f"MLX affine weights of {', '.join(map(str, odd))} bits: the {mode} encoding takes "
+                         f"{' and '.join(map(str, quant.AFFINE_BITS))}")
     weights = [ir.WeightRef(w.id, w.path, w.shape, w.source_format, _target(w, mode), w.content_hash)
                for w in module.weights]
     refs = {w.id: w for w in weights}

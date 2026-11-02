@@ -75,3 +75,19 @@ def test_the_encoder_decodes_mlx_affine_as_the_interpreter_does():
     scales, biases = rng.uniform(0.01, 0.1, (6, 2)).astype(np.float32), rng.uniform(-1, 1, (6, 2)).astype(np.float32)
     np.testing.assert_array_equal(quant.affine_to_dense(codes, scales, biases, 4, 64),
                                   interp.dequantize_affine(codes, scales, biases, 4, 64))
+
+
+def test_bit_widths_the_encoders_do_not_take_are_refused(traced):
+    module, _ = traced["decode"]
+    before = lowered(module)
+    w = next(w for w in before.weights if w.source_format["kind"] == "affine")
+    odd = ir.Module(before.stage, before.metadata, before.functions,
+                    [ir.WeightRef(x.id, x.path, x.shape, {**x.source_format, "bits": 3} if x is w else x.source_format,
+                                  x.target_encoding, x.content_hash) for x in before.weights],
+                    before.states, before.templates)
+    with pytest.raises(ValueError, match="of 3 bits"):
+        P5.run(odd, "exact")
+    with pytest.raises(ValueError, match="3-bit"):
+        quant.affine_to_dense(np.zeros((2, 3), np.uint32), np.ones((2, 1)), np.zeros((2, 1)), 3, 32)
+    with pytest.raises(ValueError, match="3-bit"):
+        interp.dequantize_affine(np.zeros((2, 3), np.uint32), np.ones((2, 1)), np.zeros((2, 1)), 3, 32)

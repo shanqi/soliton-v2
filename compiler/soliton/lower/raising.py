@@ -230,13 +230,13 @@ def decomposed_attention(g, op):
 
 def _selects_by_lengths(g, index, lengths, rows, taps):
     """Whether `index` holds, for every real length n (each batch row's), rows clip(n, 0, rows) + 0 … taps − 2:
-    mlx-lm's next conv window of a padded chunk. Checked by running its subgraph for lengths around the chunk's
-    ends and below them; anything that fails to run declines."""
+    mlx-lm's next conv window of a padded chunk. Checked by running its subgraph for every n from −1 to rows + 2;
+    anything that fails to run declines."""
     f = subgraph(g, index, [lengths])
     if f is None:
         return False
     module, batch = ir.Module("traced", {}, [f]), g.values[lengths].shape[0]
-    for n in sorted({-1, 0, 1, rows // 2, rows - 1, rows, rows + 2}):
+    for n in range(-1, rows + 3):
         try:
             got = interp.run(module, "index", {lengths: interp.cast([n] * batch, "int32")})[index]
         except (interp.InterpError, ValueError, IndexError, KeyError):

@@ -39,7 +39,7 @@ def _duplicates(names):
     return dup
 
 
-def _unsafe_constant(v):
+def unsafe_constant(v):
     """Why an inline constant is unsafe on the Neural Engine, or None: non-finite values, values beyond fp16's range,
     or, in a small constant, nonzero values below fp16's smallest normal, which the Neural Engine flushes to zero or
     computes wrongly."""
@@ -77,7 +77,7 @@ def _ne_op(op, values, where, problems):
             elif v.dtype not in FLOATS:
                 problems.append(f"{what}: constant {vid} is {v.dtype} on the Neural Engine (float data or compressed "
                                 "weights only)")
-            elif "inline" in v.const and (why := _unsafe_constant(v)):
+            elif "inline" in v.const and (why := unsafe_constant(v)):
                 problems.append(f"{where}: constant {vid} read by op {op.id} on the Neural Engine {why}")
             continue
         if v.dtype not in NE_VALUES:

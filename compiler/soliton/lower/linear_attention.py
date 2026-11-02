@@ -13,7 +13,7 @@ The gates β = sigmoid(b) and g = exp(−exp(A_log)·softplus(a + dt_bias)) are 
 functions are left as they are. The check is fp32 tolerance, the states compared through their realizations."""
 from soliton import ir
 
-from .rewrite import Graph, consistent, stamp, substitute
+from .rewrite import Graph, consistent, restated, stamp, substitute
 
 PASS = "P8b"
 TAPS, MMGY = "taps", "mmgy"
@@ -43,7 +43,8 @@ class Decode:
                                      "passes": list(origin.provenance.get("passes", []))}), PASS))
         return out
 
-    def const(self, x, dtype, origin, shape=()):
+    def const(self, x, origin, shape=(), dtype="fp32"):
+        """A constant at full precision (a scalar one is weak in the ne rules)."""
         self.n += 1
         v = ir.Value(f"{origin.id}.p8bc.{self.n}", tuple(shape), dtype, const={"inline": x})
         self.values[v.id] = v
@@ -89,7 +90,7 @@ class Decode:
         q4 = self.one("ne.reshape", [q], {"shape": [1, hk, dk, 1]}, op, MMGY)
         k_row = self.one("ne.reshape", [k], {"shape": [1, hk, 1, dk]}, op, MMGY)
         v_row = self.one("ne.reshape", [v], {"shape": [1, hk, 1, r * dv]}, op, MMGY)
-        ones = self.const([[[[1.0] * dv]]], dtype, op, (1, 1, 1, dv))
+        ones = self.const([[[[1.0] * dv]]], op, (1, 1, 1, dv), dtype)
 
         def expanded(gate):                                    # (1, 1, hv) per value head -> (1, hk, 1, r·dv)
             heads = self.one("ne.reshape", [gate], {"shape": [1, hk, r, 1]}, op, MMGY)
@@ -98,10 +99,10 @@ class Decode:
         beta = expanded(self.one("ne.sigmoid", [b], {}, op))
         shifted = self.one("ne.add", [a, dt_bias], {}, op)
         softplus = self.one("ne.log", [self.one("ne.add", [self.one("ne.exp", [shifted], {}, op),
-                                                           self.const(1.0, self.values[shifted].dtype, op)], {}, op)],
+                                                           self.const(1.0, op)], {}, op)],
                             {}, op)
         rate = self.one("ne.mul", [softplus, self.one("ne.exp", [a_log], {}, op)], {}, op)
-        decay = expanded(self.one("ne.exp", [self.one("ne.mul", [rate, self.const(-1.0, self.values[rate].dtype, op)],
+        decay = expanded(self.one("ne.exp", [self.one("ne.mul", [rate, self.const(-1.0, op)],
                                                       {}, op)], {}, op))
         decayed = self.one("ne.mul", [st, decay], {}, op, MMGY)
         recalled = self.one("ne.matmul", [k_row, decayed], {}, op, MMGY)
@@ -138,26 +139,25 @@ class Decode:
         args = [ir.Port(self.args.get(p.value, p.value), p.role, p.state) for p in f.args]
         results = [ir.Port(self.results.get(p.value, p.value), p.role, p.state) for p in f.results]
         out = ir.Function(f.name, f.entry, args, results, f.states, list(self.values.values()), self.ops, f.regions)
-        shapes = {p.state.split("[")[0]: tuple(self.values[self.args[q.value]].shape)
-                  for p, q in zip(args, f.args, strict=True) if q.value in self.args}
-        return substitute(out, out.ops, {}), shapes
+        states = {q.state: tuple(self.values[self.args[q.value]].shape) for q in f.args if q.value in self.args}
+        return substitute(out, out.ops, {}), states
 
 
 def run(module):
     """P8b over every function of the module but the composites' reference functions; every block's DeltaNet states
-    take their realized shapes."""
+    take their realized shapes, and reference functions no composite names any more go."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
-    functions, shapes = [], {}
+    functions, changed = [], {}
     for f in module.functions:
         if f.name in references:
             functions.append(f)
             continue
-        g, changed = Decode(f).run()
+        g, states = Decode(f).run()
         functions.append(g)
-        shapes.update(changed)
-    states = [ir.StateDecl(s.name, s.kind, shapes.get(s.name.split("[")[0], tuple(s.shape)), s.dtype, s.capacity,
-                           s.update) for s in module.states]
-    out = ir.Module(module.stage, module.metadata, module.functions, module.weights, states, module.templates)
+        if states:
+            changed[f.name] = states
+    out = ir.Module(module.stage, module.metadata, module.functions, module.weights, restated(module, changed),
+                    module.templates)
     out = consistent(out, functions)
     used = {op.composite["reference"] for f in out.functions for op in f.ops if op.composite}
     out.functions = [f for f in out.functions if f.entry != "reference" or f.name in used]

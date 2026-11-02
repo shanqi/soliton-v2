@@ -5,11 +5,14 @@ affine one decoded to the dense matrix it stands for first."""
 import numpy as np
 
 ENCODINGS = ("fp16", "exact")
+AFFINE_BITS = (4, 8)              # the bit widths whose codes pack whole into uint32 words that Soliton reads
 
 
 def affine_to_dense(codes, scales, biases, bits, group_size):
     """MLX affine (codes packed least significant bits first in uint32 words; w = code · scale + bias per group of
-    `group_size` inputs) as the float32 (O, I) matrix it stands for."""
+    `group_size` inputs) as the float32 (O, I) matrix it stands for; ValueError for other bit widths."""
+    if bits not in AFFINE_BITS:
+        raise ValueError(f"{bits}-bit MLX affine codes: Soliton decodes {' and '.join(map(str, AFFINE_BITS))} bits")
     per_word = 32 // bits
     shifts = np.arange(per_word, dtype=np.uint32) * bits
     q = (np.asarray(codes, np.uint32)[..., None] >> shifts) & np.uint32((1 << bits) - 1)

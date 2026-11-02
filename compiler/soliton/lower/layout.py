@@ -10,14 +10,17 @@ BC1S values, converting each function's layout once, at its boundary.
 Both per-head standard layouts map to one BC1S value, so the transposes between them vanish; a reshape between rows
 and per-head values is a channel reshape, a split on the last axis a channel or head-dimension slice. Projections
 become 1×1 convs whose weights are declared (O, I, 1, 1) (fp16 weights; `exact` affine ones keep their op until the
-decomposition lands); norms reduce over channels or a head's dimension; RoPE rotates a head's dimension with the
-host's (1, 1, dims, S) tables as they come.
+decomposition lands); norms reduce over channels or a head's dimension in M0's fp16-safe form; RoPE rotates a head's
+dimension with the host's (1, 1, dims, S) tables as they come. Constants are stated at full precision and are weak
+in the ne rules.
 
 Ops a later pass lowers (attention P7, KV writes P8, the recurrence and the causal conv P8b) and anything this pass
 does not know keep their standard values, behind explicit bridges (`ne.transpose`, `ne.reshape`) that those passes
 absorb; a lowered op bridges a standard operand in when its layout is unambiguous (rows, or the form another operand
 gives). The hidden argument and result become `bc1s` ports; every other port keeps its layout. The check is fp32
-tolerance: the norms compute x · rsqrt(m) where the semantic ops compute x / √m."""
+tolerance (the norms scale before they square)."""
+import math
+
 from soliton import ir
 
 from .rewrite import consistent, stamp, substitute
@@ -68,9 +71,10 @@ class Lowering:
                                         if "primitive" in origin.provenance else {})}), PASS))
         return out
 
-    def const(self, x, dtype, origin):
+    def const(self, x, origin):
+        """A scalar constant at full precision (fp32): weak in the ne rules, so it keeps the other operand's dtype."""
         self.n += 1
-        v = ir.Value(f"{origin.id}.p6c.{self.n}", (), dtype, const={"inline": x})
+        v = ir.Value(f"{origin.id}.p6c.{self.n}", (), "fp32", const={"inline": float(x)})
         self.values[v.id] = v
         return v.id
 
@@ -164,7 +168,7 @@ class Lowering:
                 y = self.one("ne.mul", [y, self.weight_as(ops[1], (1, d, 1, 1) if kind == BC1S else (1, 1, d, 1))],
                              {}, op, kind)
             if k == "soliton.l2_norm" and op.attrs.get("scale", 1.0) != 1.0:
-                y = self.one("ne.mul", [y, self.const(op.attrs["scale"], values[ops[0]].dtype, op)], {}, op, kind)
+                y = self.one("ne.mul", [y, self.const(op.attrs["scale"], op)], {}, op, kind)
             self.define(op.results[0], y, kind, form or ROWS)
             return True
         if k == "soliton.gated_rms_norm":
@@ -212,11 +216,27 @@ class Lowering:
         return False
 
     def norm(self, x, axis, eps, op, mean, layout):
-        squares = self.one("ne.mul", [x, x], {}, op, layout)
-        total = self.one("ne.reduce_mean" if mean else "ne.reduce_sum", [squares], {"axes": [axis], "keep_dims": True},
-                         op, layout)
-        shifted = self.one("ne.add", [total, self.const(eps, self.values[x].dtype, op)], {}, op, layout)
-        return self.one("ne.mul", [x, self.one("ne.rsqrt", [shifted], {}, op, layout)], {}, op, layout)
+        """M0's fp16-safe norm (EXP-0017 `sblib.norm`): RMSNorm (`mean`) or the L2 norm along `axis` are both
+        A·x / √(Σx² + E) (A = √n and E = n·ε for RMSNorm, A = 1 and E = ε for L2). It is computed on x/m with E as an
+        extra element, m = max(max|K·x|, c) and c = K·√E ≥ 1e-2 (K a power of two), so every square and every
+        constant stays a normal fp16 number: ε itself is subnormal in fp16, and squares of |x| > 256 overflow."""
+        n = self.values[x].shape[axis]
+        scale, extra = (math.sqrt(n), n * eps) if mean else (1.0, eps)
+        k = 2.0 ** max(0, math.ceil(math.log2(math.sqrt(1e-4 / extra))))
+        c = k * math.sqrt(extra)
+        xk = self.one("ne.mul", [x, self.const(k, op)], {}, op, layout) if k > 1 else x
+        magnitude = self.one("ne.maximum", [xk, self.one("ne.mul", [xk, self.const(-1.0, op)], {}, op, layout)], {},
+                             op, layout)
+        top = self.one("ne.reduce_max", [magnitude], {"axes": [axis], "keep_dims": True}, op, layout)
+        inverse = self.one("ne.real_div", [self.const(1.0, op), self.one("ne.maximum", [top, self.const(c, op)], {},
+                                                                         op, layout)], {}, op, layout)
+        xs = self.one("ne.mul", [xk, inverse], {}, op, layout)
+        ci = self.one("ne.mul", [inverse, self.const(c, op)], {}, op, layout)
+        total = self.one("ne.add", [self.one("ne.reduce_sum", [self.one("ne.mul", [xs, xs], {}, op, layout)],
+                                             {"axes": [axis], "keep_dims": True}, op, layout),
+                                    self.one("ne.mul", [ci, ci], {}, op, layout)], {}, op, layout)
+        y = self.one("ne.mul", [xs, self.one("ne.rsqrt", [total], {}, op, layout)], {}, op, layout)
+        return self.one("ne.mul", [y, self.const(scale, op)], {}, op, layout) if scale != 1.0 else y
 
     def rotate(self, x, cos, sin, dims, op):
         """M0's rotate-half RoPE on axis 2 of (B, H, D, S), with the host's (1, 1, dims, S) tables."""
@@ -226,7 +246,7 @@ class Lowering:
         def part(lo, hi):
             return self.one("ne.slice", [x], {"begin": [0, 0, lo, 0], "end": [b, h, hi, s]}, op, HEADS)
         x1, x2 = part(0, half), part(half, dims)
-        minus = self.one("ne.mul", [x2, self.const(-1.0, self.values[x].dtype, op)], {}, op, HEADS)
+        minus = self.one("ne.mul", [x2, self.const(-1.0, op)], {}, op, HEADS)
         turned = self.one("ne.concat", [minus, x1], {"axis": 2}, op, HEADS)
         head = x if dims == d else self.one("ne.concat", [x1, x2], {"axis": 2}, op, HEADS)
         out = self.one("ne.add", [self.one("ne.mul", [head, cos], {}, op, HEADS),
