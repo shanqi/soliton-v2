@@ -9,8 +9,10 @@
 - Common subexpressions merge: equal ops over equal operands.
 - Dead ops and values go; a template keeps only the weight slots its function still reads.
 
-Every rewrite computes the same values, so the check is exact: the interpreter gives identical results before and
-after."""
+Every rewrite computes the same values in MLX's arithmetic, so the check is exact. One caveat: the interpreter holds a
+bfloat16- or fp16-declared value in float32 until a cast rounds it, so it sees a removed same-dtype cast, or a
+collapsed bf16 → fp32 → bf16 round trip of a value no cast produced, as a lost rounding. MLX traces neither, and
+every traced entry point (float32 and bfloat16) is exact under the pass."""
 import json
 
 from soliton import ir

@@ -1,10 +1,10 @@
-"""P6 `layout_bc1s`: within fp32 tolerance of the interpreter on the tiny model's entry points (after P1–P3 and P5 in
-fp16 mode), the hidden ports converted between layouts, and the blocks' dense work in Neural Engine ops over BC1S."""
+"""P6 `layout_bc1s`: within tolerance of the interpreter on the tiny model's entry points (after P1–P3 and P5 in fp16
+mode), the hidden ports converted between layouts, and the blocks' dense work in Neural Engine ops over BC1S."""
 from collections import Counter
 
 import numpy as np
 import pytest
-from equivalence import random_inputs, runs
+from equivalence import ENTRIES, random_inputs, runs
 
 from soliton import interp, ir
 from soliton.lower import canonicalize, hoist, layout, raising
@@ -24,13 +24,15 @@ def from_port(array, value):
     return np.transpose(array[:, :, 0, :], (0, 2, 1)) if value.layout == "bc1s" else array
 
 
-@pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/hd256", "prefill/hd256"])
-def test_bc1s_keeps_every_entry_point_within_fp32_tolerance(traced, entry):
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry):
+    """fp32 tolerance; for bfloat16 rows, bfloat16 rounding: P6 casts a lowered value to its declared dtype where
+    the ne ops promoted it (RoPE's float32 tables), and the interpreter rounds at casts only."""
     module, _ = traced[entry]
     before = lowered(module)
     after = layout.run(before)
     assert ir.verify(after) == [], ir.verify(after)[:5]
-    weights = P5.bind(before, traced["store/hd256" if "hd256" in entry else "store"])
+    weights = P5.bind(before, traced["store" + entry[entry.index("/"):] if "/" in entry else "store"])
     rng = np.random.default_rng(0)
     for name, instance in runs(before):
         f, g = before.function(name), after.function(name)
@@ -41,7 +43,8 @@ def test_bc1s_keeps_every_entry_point_within_fp32_tolerance(traced, entry):
                                           for p, q in zip(f.args, g.args, strict=True)}, weights, instance=instance)
         for p, q in zip(f.results, g.results, strict=True):
             a, b = mine[p.value], from_port(theirs[q.value], gv[q.value])
-            np.testing.assert_allclose(b, a, rtol=1e-4, atol=1e-4 * max(1.0, float(np.abs(a).max())),
+            tolerance = 1e-2 if entry.endswith("bf16") else 1e-4
+            np.testing.assert_allclose(b, a, rtol=tolerance, atol=tolerance * max(1.0, float(np.abs(a).max())),
                                        err_msg=f"{name} {instance} {p.role}")
         assert all(fv[p.value].layout == "std" for p in f.args)
 

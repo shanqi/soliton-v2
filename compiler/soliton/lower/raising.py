@@ -26,12 +26,22 @@ from soliton import interp, ir
 from .rewrite import Graph, consistent, stamp, subgraph, substitute
 
 PASS = "P2"
-SILU_INPUT = ("mlx.Multiply",)
 
 
-def _op(root, kind, operands, attrs, results=None):
+def _module(path):
+    return path.rsplit(".", 1)[0]
+
+
+def _op(root, kind, operands, attrs, results=None, parts=()):
+    """The raised op in root's place, its provenance naming every parameter its pattern's ops read; None when they
+    are not one module's (the projections of one MLP, say: modules under one parent)."""
+    params = list(dict.fromkeys(p for op in (*parts, root) for p in op.provenance.get("params", [])))
+    modules = {_module(p) for p in params}
+    if len(modules) > 1 and len({_module(m) for m in modules}) > 1:
+        return None
     return stamp(ir.Op(root.id, kind, list(operands), list(results or root.results), attrs,
-                       {**root.provenance, "primitive": root.provenance.get("primitive", root.kind)}), PASS)
+                       {**root.provenance, "params": params,
+                        "primitive": root.provenance.get("primitive", root.kind)}), PASS)
 
 
 def _silu_of(g, v):
@@ -61,7 +71,7 @@ def linear(g, op):
         t = g.made_by(op.operands[1], "mlx.Transpose")
         if t is not None and g.weight(t.operands[0]) and len(g.values[t.operands[0]].shape) == 2 and \
                 list(t.attrs["axes"]) == [1, 0]:
-            return _op(op, "soliton.linear", [op.operands[0], t.operands[0]], {})
+            return _op(op, "soliton.linear", [op.operands[0], t.operands[0]], {}, parts=[t])
     return None
 
 
@@ -93,7 +103,7 @@ def l2_norm(g, op):
         if norm is not None and scale is not None and len(norm.operands) == 2 and g.scalar(norm.operands[1]) == 1.0:
             d = g.values[norm.operands[0]].shape[-1]
             return _op(op, "soliton.l2_norm", [norm.operands[0]],
-                       {"eps": norm.attrs["eps"] * d, "scale": scale * math.sqrt(d)})
+                       {"eps": norm.attrs["eps"] * d, "scale": scale * math.sqrt(d)}, parts=[norm])
     return None
 
 
@@ -110,16 +120,14 @@ def glu_mlp(g, op):
                 gate.operands[0] != up.operands[0] or gate.attrs != up.attrs or gate.attrs != op.attrs:
             continue
         return _op(op, "soliton.glu_mlp", [gate.operands[0], gate.operands[1], up.operands[1], op.operands[1]],
-                   {**op.attrs, "activation": "silu"})
+                   {**op.attrs, "activation": "silu"}, parts=[gate, up])
     return None
 
 
 def gated_rms_norm(g, op):
-    """mlx-lm's RMSNormGated: silu(z) · rms_norm(y, w), computed in float32 and cast back to y's dtype."""
-    root, dtype = op, g.values[op.results[0]].dtype
-    if op.kind == "mlx.AsType":
-        op = g.made_by(op.operands[0], "mlx.Multiply")
-    if op is None or op.kind != "mlx.Multiply":
+    """mlx-lm's RMSNormGated: silu(z) · rms_norm(y, w), computed in float32 (the dtype is recorded). mlx-lm's cast
+    back to y's dtype stays its own op, so the raised op rounds nothing the traced one did not."""
+    if op.kind != "mlx.Multiply":
         return None
     for a, b in (op.operands, op.operands[::-1]):
         z = _silu_of(g, a)
@@ -128,9 +136,10 @@ def gated_rms_norm(g, op):
             continue
         y, w = norm.operands
         z = _through_cast(g, z, "fp32")
-        if g.values[y].dtype != dtype or tuple(g.values[z].shape) != tuple(g.values[y].shape):
+        if tuple(g.values[z].shape) != tuple(g.values[y].shape):
             continue
-        return _op(root, "soliton.gated_rms_norm", [y, z, w], {"eps": norm.attrs["eps"]})
+        return _op(op, "soliton.gated_rms_norm", [y, z, w],
+                   {"eps": norm.attrs["eps"], "dtype": g.values[op.results[0]].dtype}, parts=[norm])
     return None
 
 
@@ -146,14 +155,18 @@ def attention(g, op):
 
 
 def _grouped(g, v):
-    """The (B, H, L, ·) source of a GQA-grouped (B, Hk, H / Hk, L, ·) value, or v itself when it is not grouped."""
+    """(the (B, H, L, ·) source, the Unflatten's (Hk, H / Hk)) of a GQA-grouped (B, Hk, H / Hk, L, ·) value, or
+    (v, None) when it is not grouped."""
     op = g.made_by(v, "mlx.Unflatten")
-    return op.operands[0] if op is not None and op.attrs["axis"] == 1 else v
+    if op is not None and op.attrs["axis"] == 1:
+        return op.operands[0], tuple(op.attrs["shape"])
+    return v, None
 
 
-def _kv_source(g, v, keys):
-    """The (B, Hk, S, D) cache that MLX's attention fallback reads through ExpandDims, then (for keys) a transpose of
-    the last two axes, then a broadcast over the group; None when v is not read that way."""
+def _kv_source(g, v, keys, groups):
+    """The (B, Hk, S, D) cache that MLX's attention fallback reads through ExpandDims(2) (required when the queries
+    are grouped into `groups` = (Hk, H / Hk), so that query head h reads KV head h // (H / Hk)), then for keys a
+    transpose of the last two axes, then a broadcast over the group; None when v is not read that way."""
     b = g.made_by(v, "mlx.Broadcast")
     v = b.operands[0] if b is not None else v
     if keys:
@@ -167,58 +180,67 @@ def _kv_source(g, v, keys):
         if list(e.attrs["axes"]) != [2]:
             return None
         v = e.operands[0]
+    elif groups is not None:
+        return None
+    if groups is not None and g.values[v].shape[1] != groups[0]:
+        return None
     return v
 
 
 def decomposed_attention(g, op):
-    """MLX's attention fallback (head_dim 256 at prefill): q·scale, grouped by KV head; scores q·kᵀ; the mask added;
-    a softmax over the keys; times v; the groups flattened back into heads."""
+    """MLX's attention fallback (head_dim 256 at prefill): q·scale, grouped by KV head; scores q·kᵀ; an additive mask
+    added; a softmax over the keys; times v; the groups flattened back into heads."""
     if op.kind != "mlx.Flatten" or (op.attrs["start_axis"], op.attrs["end_axis"]) != (1, 2):
         return None
     pv = g.made_by(op.operands[0], "mlx.Matmul")
     softmax = g.made_by(pv.operands[0], "mlx.Softmax") if pv is not None else None
     if softmax is None or softmax.attrs.get("axes") != [-1]:
         return None
-    scores, mask = softmax.operands[0], None
+    scores, mask, mask_groups = softmax.operands[0], None, None
     add = g.made_by(scores, "mlx.Add")
     if add is not None:
         for s, m in (add.operands, add.operands[::-1]):
             if g.made_by(s, "mlx.Matmul") is not None:
-                scores, mask = s, _grouped(g, m)
+                scores, (mask, mask_groups) = s, _grouped(g, m)
                 break
         else:
             return None
         b = g.made_by(mask, "mlx.Broadcast")
         mask = b.operands[0] if b is not None else mask
+        if g.values[mask].dtype not in ("fp32", "fp16", "bf16"):
+            return None
     qk = g.made_by(scores, "mlx.Matmul")
-    scaled = g.made_by(_grouped(g, qk.operands[0]), "mlx.Multiply") if qk is not None else None
-    if scaled is None:
+    if qk is None:
+        return None
+    grouped, groups = _grouped(g, qk.operands[0])
+    scaled = g.made_by(grouped, "mlx.Multiply")
+    if scaled is None or (groups is not None and groups[0] * groups[1] != g.values[grouped].shape[1]) or \
+            (mask_groups is not None and mask_groups != groups):
         return None
     found = [(g.scalar(c), q) for c, q in (scaled.operands, scaled.operands[::-1]) if g.scalar(c) is not None]
     if not found:
         return None
     scale, q = found[0]
-    k, v = _kv_source(g, qk.operands[1], True), _kv_source(g, pv.operands[1], False)
+    k, v = _kv_source(g, qk.operands[1], True, groups), _kv_source(g, pv.operands[1], False, groups)
     if k is None or v is None or any(len(g.values[t].shape) != 4 for t in (q, k, v)):
         return None
     attrs = {"scale": scale, "mask": "array" if mask is not None else "none"}
-    candidate = _op(op, "soliton.attention", [q, k, v, *([mask] if mask is not None else [])], attrs)
-    try:
-        inferred = ir.infer(candidate.kind, [g.values[o] for o in candidate.operands], attrs)
-    except ir.TypeRuleError:
-        return None
-    return candidate if inferred == [(tuple(g.values[op.results[0]].shape), g.values[op.results[0]].dtype)] else None
+    return _op(op, "soliton.attention", [q, k, v, *([mask] if mask is not None else [])], attrs)
 
 
 def _selects_by_lengths(g, index, lengths, rows, taps):
-    """Whether `index` holds, for every real length n, rows clip(n, 0, rows) + 0 … taps − 2: mlx-lm's next conv window
-    of a padded chunk. Checked by running its subgraph for lengths around the chunk's ends."""
+    """Whether `index` holds, for every real length n (each batch row's), rows clip(n, 0, rows) + 0 … taps − 2:
+    mlx-lm's next conv window of a padded chunk. Checked by running its subgraph for lengths around the chunk's
+    ends and below them; anything that fails to run declines."""
     f = subgraph(g, index, [lengths])
     if f is None:
         return False
-    module = ir.Module("traced", {}, [f])
-    for n in sorted({0, 1, rows // 2, rows - 1, rows, rows + 2}):
-        got = interp.run(module, "index", {lengths: interp.cast([n], "int32")})[index]
+    module, batch = ir.Module("traced", {}, [f]), g.values[lengths].shape[0]
+    for n in sorted({-1, 0, 1, rows // 2, rows - 1, rows, rows + 2}):
+        try:
+            got = interp.run(module, "index", {lengths: interp.cast([n] * batch, "int32")})[index]
+        except (interp.InterpError, ValueError, IndexError, KeyError):
+            return False
         want = min(max(n, 0), rows) + interp.cast(list(range(taps - 1)), "int32")
         if got.ndim != 3 or not (got == want[None, :, None]).all():
             return False
@@ -241,6 +263,7 @@ def causal_conv1d(g, op):
     cat = g.made_by(conv.operands[0], "mlx.Concatenate")
     w = g.values[conv.operands[1]]
     if cat is None or cat.attrs["axis"] != 1 or len(cat.operands) != 2 or conv.attrs["groups"] != w.shape[0] or \
+            w.shape[2] != 1 or conv.attrs.get("flip") or \
             [conv.attrs[k] for k in ("strides", "padding_lo", "padding_hi", "kernel_dilation")] != [[1], [0], [0], [1]]:
         return None
     window, x = cat.operands
@@ -265,8 +288,8 @@ def causal_conv1d(g, op):
     if any(g.f.ops.index(r) < g.f.ops.index(op) for r in g.readers.get(nxt.results[0], [])):
         return None
     raised = _op(op, "soliton.causal_conv1d", [x, window, conv.operands[1], *extra], {"activation": "silu"},
-                 [op.results[0], nxt.results[0]])
-    return raised, nxt
+                 [op.results[0], nxt.results[0]], parts=[conv, cat, nxt])
+    return (raised, nxt) if raised is not None else None
 
 
 def residual_add(g, op):
@@ -295,15 +318,25 @@ def sweep(f, patterns):
             continue
         for pattern in patterns:
             raised = pattern(g, op)
-            if isinstance(raised, tuple):
-                raised, gone = raised
+            raised, gone = raised if isinstance(raised, tuple) else (raised, None)
+            if raised is None or not _types_hold(g, raised):
+                continue
+            if gone is not None:
                 dropped.add(gone.id)
                 ops = [o for o in ops if o.id != gone.id]
-            if raised is not None:
-                op = raised
-                break
+            op = raised
+            break
         ops.append(op)
     return substitute(f, ops, {})
+
+
+def _types_hold(g, op):
+    """Whether the raised op's type rule gives exactly the values it takes over."""
+    try:
+        inferred = ir.infer(op.kind, [g.values[o] for o in op.operands], op.attrs)
+    except ir.TypeRuleError:
+        return False
+    return inferred == [(tuple(g.values[r].shape), g.values[r].dtype) for r in op.results]
 
 
 def raise_function(f):
@@ -315,4 +348,6 @@ def raise_function(f):
 def run(module):
     """P2 over every function of the module but the composites' reference functions, which stay their traces."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
-    return consistent(module, [f if f.name in references else raise_function(f) for f in module.functions])
+    out = consistent(module, [f if f.name in references else raise_function(f) for f in module.functions])
+    out.stage = "raised"
+    return out

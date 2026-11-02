@@ -483,12 +483,13 @@ def embedding(xs, attrs):
 
 @rule("soliton.gated_rms_norm")
 def gated_rms_norm(xs, attrs):
+    """x, the gate z and the weight: the result in attrs dtype (mlx-lm computes it in float32), else x's."""
     x, z, w = arity(xs, 3)
     need(matches(x.shape, z.shape), f"the gate {list(z.shape)} differs from the input {list(x.shape)}")
     required(attrs, "eps")
     rank_of(w, 1)
     same(w.shape[0], x.shape[-1], "norm weight against the input")
-    return [(x.shape, x.dtype)]
+    return [(x.shape, attrs.get("dtype", x.dtype))]
 
 
 @rule("soliton.attention")

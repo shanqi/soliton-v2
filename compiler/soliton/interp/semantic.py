@@ -61,7 +61,7 @@ def l2_norm(args, attrs):
 @reference("soliton.gated_rms_norm")
 def gated_rms_norm(args, attrs):
     x, z, w = args
-    return [rms_norm([x, w], attrs)[0] * silu(z)]
+    return [cast(rms_norm([x, w], attrs)[0] * silu(z), attrs.get("dtype"))]
 
 
 @reference("soliton.rope")

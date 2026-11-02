@@ -2,13 +2,13 @@
 function written for it."""
 import numpy as np
 import pytest
-from equivalence import Builder, assert_equivalent
+from equivalence import ENTRIES, Builder, assert_equivalent
 
 from soliton import interp, ir
 from soliton.lower import canonicalize
 
 
-@pytest.mark.parametrize("entry", ["decode", "prefill", "head"])
+@pytest.mark.parametrize("entry", ENTRIES)
 def test_canonicalize_is_exact_on_every_traced_entry_point(traced, entry):
     module, weights = traced[entry]
     after = canonicalize.run(module)
@@ -89,3 +89,8 @@ def test_a_widening_cast_pair_collapses_and_a_narrowing_one_stays():
     assert second.attrs["dtype"] == "bf16" and second.operands == [g.args[0].value]
     assert third.kind == "mlx.AsType" and producer[third.operands[0]].attrs["dtype"] == "fp16"
     assert "P1" in first.provenance["passes"]
+    x = np.random.default_rng(1).standard_normal((4, 8)).astype(np.float32)
+    f = module.function("f")
+    mine, theirs = interp.run(module, "f", {f.args[0].value: x}), interp.run(after, "f", {g.args[0].value: x})
+    for p, q in zip(f.results, g.results, strict=True):
+        np.testing.assert_array_equal(mine[p.value], theirs[q.value])

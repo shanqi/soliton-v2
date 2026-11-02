@@ -28,13 +28,14 @@ def causal(S, T, p):
     return np.where(keep, 0.0, -np.inf).astype(np.float32)[None, None]
 
 
-@pytest.mark.parametrize("entry", ["decode", "prefill", "decode/hd256", "prefill/hd256"])
+@pytest.mark.parametrize("entry", ["decode", "prefill", "decode/hd256", "prefill/hd256", "decode/bf16",
+                                   "prefill/bf16"])
 def test_readonly_io_attention_matches_on_real_rows_and_kept_columns(traced, entry):
     module, _ = traced[entry]
     before = lowered(module)
     after = attention.run(before)
     assert ir.verify(after) == [], ir.verify(after)[:5]
-    weights = P5.bind(before, traced["store/hd256" if "hd256" in entry else "store"])
+    weights = P5.bind(before, traced["store" + entry[entry.index("/"):] if "/" in entry else "store"])
     rng = np.random.default_rng(0)
     template = next(t for t in before.templates if t.function == "block_full")
     f, g = before.function("block_full"), after.function("block_full")

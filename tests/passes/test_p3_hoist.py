@@ -3,7 +3,7 @@ conv window and mlx-lm's row masking moved into host ops."""
 from collections import Counter
 
 import pytest
-from equivalence import assert_equivalent
+from equivalence import ENTRIES, assert_equivalent
 
 from soliton.lower import canonicalize, hoist, raising
 
@@ -12,7 +12,7 @@ def lowered(module):
     return raising.run(canonicalize.run(module))
 
 
-@pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/hd256", "prefill/hd256"])
+@pytest.mark.parametrize("entry", ENTRIES)
 def test_hoisting_is_exact_on_every_traced_entry_point(traced, entry):
     module, weights = traced[entry]
     before = lowered(module)

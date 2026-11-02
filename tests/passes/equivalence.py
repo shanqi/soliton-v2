@@ -5,6 +5,8 @@ import numpy as np
 
 from soliton import interp, ir
 
+ENTRIES = ["decode", "prefill", "head", "decode/hd256", "prefill/hd256", "decode/bf16", "prefill/bf16", "head/bf16"]
+
 
 class Builder:
     """Values and ops of one function; op() declares its results from the type rules."""
@@ -17,17 +19,27 @@ class Builder:
         self.values.append(v)
         return v.id
 
-    def op(self, kind, *operands, **attrs):
+    def op(self, kind, *operands, params=(), **attrs):
         values = {v.id: v for v in self.values}
         results = [self.value(shape, dtype) for shape, dtype in ir.infer(kind, [values[o] for o in operands], attrs)]
         self.ops.append(ir.Op(f"op{len(self.ops)}", kind, list(operands), results, attrs,
-                              {"primitive": kind.removeprefix("mlx."), "params": [], "passes": []}))
+                              {"primitive": kind.removeprefix("mlx."), "params": list(params), "passes": []}))
         return results[0] if len(results) == 1 else results
 
-    def module(self, args, results):
-        f = ir.Function("f", "block", [ir.Port(a, "hidden") for a in args], [ir.Port(r) for r in results], [],
-                        self.values, self.ops)
-        return ir.Module("traced", {}, [f])
+    def weight(self, path, shape, dtype="fp32"):
+        """A weight constant bound to `path` (the module's WeightRefs come with module())."""
+        self.paths = getattr(self, "paths", {})
+        vid = self.value(shape, dtype, const={"weight": path})
+        self.paths[path] = (tuple(shape), dtype)
+        return vid
+
+    def module(self, args, results, roles=None):
+        roles = roles or ["hidden"] * len(args)
+        f = ir.Function("f", "block", [ir.Port(a, r) for a, r in zip(args, roles, strict=True)],
+                        [ir.Port(r) for r in results], [], self.values, self.ops)
+        refs = [ir.WeightRef(path, path, shape, {"kind": "fp32"}, None, "sha256:" + "0" * 64)
+                for path, (shape, _) in getattr(self, "paths", {}).items()]
+        return ir.Module("traced", {}, [f], refs)
 
 
 def random_inputs(f, rng):

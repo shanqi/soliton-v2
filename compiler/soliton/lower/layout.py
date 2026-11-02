@@ -102,7 +102,13 @@ class Lowering:
         return out
 
     def define(self, vid, bc, kind, form=ROWS):
-        """vid, a standard value, is computed as bc; a reader that needs vid itself gets a bridge back."""
+        """vid, a standard value, is computed as bc (cast to vid's dtype where the ne ops' promotion gave another, as
+        float32 RoPE tables do to bfloat16 rows: P4 sets the device's dtypes); a reader that needs vid itself gets a
+        bridge back."""
+        want = self.values[vid].dtype
+        if self.values[bc].dtype != want:
+            bc = self.one("soliton.cast", [bc], {"dtype": want},
+                          ir.Op(f"{vid}.cast", "", [], [], {}, {"params": [], "passes": []}), kind)
         self.bc[vid] = (bc, kind, form)
         self.pending.add(vid)
 
@@ -297,4 +303,6 @@ class Lowering:
 def run(module):
     """P6 over every function of the module but the composites' reference functions."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
-    return consistent(module, [f if f.name in references else Lowering(f).run() for f in module.functions])
+    out = consistent(module, [f if f.name in references else Lowering(f).run() for f in module.functions])
+    out.stage = "lowered"
+    return out

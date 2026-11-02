@@ -15,13 +15,13 @@ def lowered(module):
     return attention.run(layout.run(P5.run(hoist.run(raising.run(canonicalize.run(module))), "fp16")))
 
 
-@pytest.mark.parametrize("entry", ["decode", "prefill", "head", "prefill/hd256"])
+@pytest.mark.parametrize("entry", ["decode", "prefill", "head", "prefill/hd256", "decode/bf16", "prefill/bf16"])
 def test_the_clean_up_is_exact(traced, entry):
     module, _ = traced[entry]
     before = lowered(module)
     after = peephole.run(before)
     assert ir.verify(after) == []
-    weights = P5.bind(before, traced["store/hd256" if "hd256" in entry else "store"])
+    weights = P5.bind(before, traced["store" + entry[entry.index("/"):] if "/" in entry else "store"])
     rng = np.random.default_rng(0)
     for f in before.functions:
         if f.entry == "reference":
@@ -30,7 +30,7 @@ def test_the_clean_up_is_exact(traced, entry):
         template = next((t for t in before.templates if t.function == f.name), None)
         values = f.value_map()
         inputs = {p.value: (rng.standard_normal(values[p.value].shape) * 0.5).astype(np.float32)
-                  if values[p.value].dtype.startswith("fp") else np.array(
+                  if values[p.value].dtype in ("fp32", "fp16", "bf16") else np.array(
                       [5] if values[p.value].shape else 5, np.int32) for p in f.args}
         inst = template.instances[0].name if template else None
         mine = interp.run(before, f.name, inputs, weights, instance=inst)

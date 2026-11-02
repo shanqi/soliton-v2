@@ -9,7 +9,8 @@ program, so the interpreter checks this pass on the function's own inputs.
 | `soliton.causal_conv1d(x, window, w, lengths)` | the conv with `host.conv_select(lengths)` over [window ; x] |
 | `Select(rows < lengths, x, 0)` (mlx-lm's padded rows) | `x · host.row_mask(lengths)` |
 
-The tables keep the activations' dtype (P4 chooses the device's), and a function's q and k share them. The row
+The tables are float32, as RoPE computes its angles (P4 chooses the device's precision), and a function's q and k
+share them. The row
 mask's pattern is checked by running its index arithmetic for lengths around the chunk's ends, as P2's conv window
 is. The composite's own mask stays: P8b lowers the recurrence with the row mask. The check is exact."""
 from soliton import interp, ir
@@ -52,12 +53,12 @@ class Hoister:
         if op.attrs.get("traditional") or self.g.values[offset].shape not in ((), (1,)):
             return op
         S, dims = v.shape[-2], op.attrs["dims"]
-        attrs = {"dims": dims, "base": op.attrs["base"], "scale": op.attrs.get("scale", 1.0), "dtype": v.dtype}
+        attrs = {"dims": dims, "base": op.attrs["base"], "scale": op.attrs.get("scale", 1.0), "dtype": "fp32"}
         key = (offset, S, *attrs.values())
         if key not in self.tables:
             positions = self.positions_of(offset, S, op.id)
             base = f"{op.id}:rope"
-            cos, sin = (self.value(f"{base}.{t}", (1, 1, dims, S), v.dtype) for t in ("cos", "sin"))
+            cos, sin = (self.value(f"{base}.{t}", (1, 1, dims, S), "fp32") for t in ("cos", "sin"))
             self.emit(f"{base}.tables", "host.rope_tables", [positions], [cos, sin], attrs, op.id)
             self.tables[key] = (cos, sin)
         cos, sin = self.tables[key]
@@ -113,13 +114,16 @@ class Hoister:
 
 def _is_row_mask(g, cond, lengths, rows):
     """Whether cond (1, rows, 1) holds row < n for every real length n: run its subgraph for lengths around the
-    chunk's ends."""
+    chunk's ends and below them; anything that fails to run declines."""
     f = subgraph(g, cond, [lengths])
-    if f is None:
+    if f is None or g.values[lengths].shape != (1,):
         return False
     module = ir.Module("traced", {}, [f])
-    for n in sorted({0, 1, rows // 2, rows - 1, rows}):
-        got = interp.run(module, f.name, {lengths: interp.cast([n], "int32")})[cond]
+    for n in sorted({-1, 0, 1, rows // 2, rows - 1, rows, rows + 2}):
+        try:
+            got = interp.run(module, f.name, {lengths: interp.cast([n], "int32")})[cond]
+        except (interp.InterpError, ValueError, IndexError, KeyError):
+            return False
         if got.shape != (1, rows, 1) or not (got[0, :, 0] == (interp.cast(list(range(rows)), "int32") < n)).all():
             return False
     return True
