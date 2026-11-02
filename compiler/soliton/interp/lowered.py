@@ -146,12 +146,15 @@ def row_mask(args, attrs):
 
 @reference("host.conv_select")
 def conv_select(args, attrs):
-    """The one-hot (1, 1, K - 1 + S, K - 1) that picks the next conv window from [old window ; chunk rows]: the
-    K - 1 rows ending at the real length, as mlx-lm's lengths-based conv-state write."""
+    """The one-hot (1, 1, K - 1 + S, taps) that picks the next conv window from [old window ; chunk rows]: the taps
+    rows ending at the real length, as mlx-lm's lengths-based conv-state write (taps K - 1, the default) or as the
+    4-tap window (taps K, whose first row is none when no row is real)."""
     w, s = attrs["window"], attrs["chunk"]
+    taps = attrs.get("taps", w)
     end = min(max(_int(args[0]), 0), s)
-    out = np.zeros((w + s, w), np.float32)
-    out[end + np.arange(w), np.arange(w)] = 1
+    rows = end + w - taps + np.arange(taps)
+    out = np.zeros((w + s, taps), np.float32)
+    out[rows[rows >= 0], np.arange(taps)[rows >= 0]] = 1
     return [_out(out[None, None], attrs)]
 
 

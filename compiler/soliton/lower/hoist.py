@@ -85,7 +85,7 @@ class Hoister:
         lengths = next((p.value for p in self.g.f.args if p.role == "lengths"), None)
         shape = self.g.values[cond].shape
         if lengths is None or self.g.scalar(zero) != 0.0 or len(shape) != 3 or shape[0] != 1 or shape[2] != 1 or \
-                not _is_row_mask(self.g, cond, lengths, shape[1]):
+                not is_row_mask(self.g, cond, lengths, shape[1]):
             return op
         S, dtype = shape[1], self.g.values[x].dtype
         if (lengths, S, dtype) not in self.row_masks:
@@ -112,9 +112,9 @@ class Hoister:
                           self.ops, {})
 
 
-def _is_row_mask(g, cond, lengths, rows):
-    """Whether cond (1, rows, 1) holds row < n for every real length n: its subgraph run for every n from −1 to
-    rows + 1; anything that fails to run declines."""
+def is_row_mask(g, cond, lengths, rows):
+    """Whether cond, (1, rows, 1) or (1, rows), holds row < n for every real length n: its subgraph run for every n
+    from −1 to rows + 1; anything that fails to run declines."""
     f = subgraph(g, cond, [lengths])
     if f is None or g.values[lengths].shape != (1,):
         return False
@@ -124,7 +124,8 @@ def _is_row_mask(g, cond, lengths, rows):
             got = interp.run(module, f.name, {lengths: interp.cast([n], "int32")})[cond]
         except (interp.InterpError, ValueError, IndexError, KeyError):
             return False
-        if got.shape != (1, rows, 1) or not (got[0, :, 0] == (interp.cast(list(range(rows)), "int32") < n)).all():
+        if got.shape not in ((1, rows, 1), (1, rows)) or \
+                not (got.reshape(-1) == (interp.cast(list(range(rows)), "int32") < n)).all():
             return False
     return True
 

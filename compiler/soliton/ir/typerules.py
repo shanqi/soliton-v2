@@ -724,11 +724,14 @@ def row_mask(xs, attrs):
 
 @rule("host.conv_select")
 def conv_select(xs, attrs):
-    """The one-hot selection (1, 1, K - 1 + S, K - 1) of the next conv window from [old window ; chunk rows]."""
+    """The one-hot selection (1, 1, K - 1 + S, taps) of the next conv window from [old window ; chunk rows]: the
+    window's K - 1 rows, or with attrs taps the K rows of the 4-tap window."""
     (length,) = arity(xs, 1)
     scalar(length, "the length")
     w, s = attrs["window"], attrs["chunk"]
-    return [((1, 1, w + s, w), attrs.get("dtype", "fp16"))]
+    taps = attrs.get("taps", w)
+    need(taps in (w, w + 1), f"selects {taps} rows for a window of {w}")
+    return [((1, 1, w + s, taps), attrs.get("dtype", "fp16"))]
 
 
 @rule("host.kv_store")

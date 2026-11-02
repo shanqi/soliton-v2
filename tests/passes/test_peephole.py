@@ -56,3 +56,31 @@ def test_a_transpose_of_unit_axes_is_a_reshape(shape, perm, keeps_order):
     y = b.op("ne.transpose", x, perm=perm)
     after = peephole.run(b.module([x], [y]))
     assert [op.kind for op in after.function("f").ops] == (["ne.reshape"] if keeps_order else ["ne.transpose"])
+
+
+@pytest.mark.parametrize("casts", [["bf16"], ["fp32", "bf16"], ["bf16", "fp32"]])
+def test_casts_between_moves_go_first_and_the_moves_cancel(casts):
+    """A transpose out, the model's casts and the transpose back: the casts stay, in their order (bf16 rounding
+    included), and no move is left."""
+    b = Builder()
+    x = b.value((1, 6, 4, 5))
+    y = b.op("ne.transpose", x, perm=[0, 3, 1, 2])
+    for dtype in casts:
+        y = b.op("mlx.AsType", y, dtype=dtype)
+    y = b.op("ne.transpose", y, perm=[0, 2, 3, 1])
+    before = b.module([x], [y])
+    after = peephole.run(before)
+    assert ir.verify(after) == []
+    f = after.function("f")
+    assert [op.kind for op in f.ops] == ["mlx.AsType"] * len(casts), [op.kind for op in f.ops]
+    assert [op.attrs["dtype"] for op in f.ops] == casts
+    data = {x: np.random.default_rng(1).standard_normal((1, 6, 4, 5)).astype(np.float32)}
+    np.testing.assert_array_equal(interp.run(after, "f", data)[y], interp.run(before, "f", data)[y])
+
+
+def test_a_cast_beside_one_reshape_is_left_alone():
+    b = Builder()
+    x = b.value((1, 6, 1, 5))
+    y = b.op("ne.reshape", b.op("mlx.AsType", x, dtype="bf16"), shape=[1, 6, 5])
+    after = peephole.run(b.module([x], [y]))
+    assert [op.kind for op in after.function("f").ops] == ["mlx.AsType", "ne.reshape"]

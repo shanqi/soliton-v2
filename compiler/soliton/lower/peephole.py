@@ -1,7 +1,9 @@
 """Layout clean-up after the lowering passes (05-ir-and-passes.md: zero transposes inside regions): a chain of
 transposes and reshapes (`ne.*` or `mlx.*`) whose net effect keeps the elements in order is one `ne.reshape`, and
 one that ends where it started is nothing. P6, P7 and P8b leave such chains where a value crosses from one layout to
-another and back (a bridge out for an op a later pass owned, and in again for its readers).
+another and back (a bridge out for an op a later pass owned, and in again for its readers). Casts in a chain (the
+model's own `AsType`, or a pass's `soliton.cast`) move no element, so they go first, in their order, and the moves
+collapse after them.
 
 A chain is tracked as a strided view of its source: (size, stride) per axis over the source's elements in order. A
 transpose permutes the axes; a reshape splits axes, or merges adjacent ones when the view is contiguous across them;
@@ -13,6 +15,7 @@ from .rewrite import consistent, stamp, substitute
 
 PASS = "P6"
 MOVES = {"ne.transpose", "mlx.Transpose", "ne.reshape", "mlx.Reshape"}
+CASTS = {"mlx.AsType", "soliton.cast"}
 
 
 def _contiguous(shape):
@@ -67,12 +70,20 @@ def _in_order(values, chain):
     shape = tuple(values[chain[0].operands[0]].shape)
     view = [(n, st) for n, st in zip(shape, _contiguous(shape), strict=True)]
     for step in chain:
+        if step.kind in CASTS:
+            continue
         view = _reshape(view, values[step.results[0]].shape) if step.kind in ("ne.reshape", "mlx.Reshape") else \
             _step(view, step)
         if view is None:
             return False
     live = [(n, st) for n, st in view if n != 1]
     return [st for _, st in live] == _contiguous([n for n, _ in live])
+
+
+def _gains(chain):
+    """Whether collapsing the chain removes a move: it holds a transpose, or more than one move."""
+    moves = [step for step in chain if step.kind in MOVES]
+    return len(moves) > 1 or any("ranspose" in step.kind for step in moves)
 
 
 def run_function(f):
@@ -82,27 +93,38 @@ def run_function(f):
     for op in f.ops:
         for o in op.operands:
             readers.setdefault(o, []).append(op)
-    replaced, ops = {}, []
+    replaced, ops, added = {}, [], []
     for op in f.ops:
-        if op.kind not in MOVES or len(op.operands) != 1:
+        if op.kind not in MOVES | CASTS or len(op.operands) != 1:
             ops.append(op)
             continue
-        chain, source = [op], op.operands[0]          # the moves back to the first value read elsewhere too
-        while source in producer and producer[source].kind in MOVES and len(readers.get(source, [])) == 1:
+        chain, source = [op], op.operands[0]          # the moves and casts back to the first value read elsewhere too
+        while source in producer and producer[source].kind in MOVES | CASTS and len(readers.get(source, [])) == 1:
             chain.insert(0, producer[source])
             source = producer[source].operands[0]
-        start = next((i for i in range(len(chain)) if (len(chain) - i > 1 or "ranspose" in chain[i].kind)
-                      and _in_order(values, chain[i:])), None)
+        start = next((i for i in range(len(chain)) if _gains(chain[i:]) and _in_order(values, chain[i:])), None)
         if start is None:
             ops.append(op)
             continue
         source, out = chain[start].operands[0], values[op.results[0]]
-        if tuple(out.shape) == tuple(values[source].shape) and values[source].dtype == out.dtype:
+        casts = [step for step in chain[start:] if step.kind in CASTS]
+        shape, layout = tuple(values[source].shape), values[source].layout
+        reshape = tuple(out.shape) != shape
+        for k, step in enumerate(casts):              # on the source's shape, in the chain's order
+            last = k == len(casts) - 1 and not reshape
+            result = op.results[0] if last else f"{op.id}.cast{k}"
+            if not last:
+                added.append(ir.Value(result, shape, step.attrs["dtype"], layout))
+            ops.append(stamp(ir.Op(op.id if last else f"{op.id}.cast{k}", step.kind, [source], [result], step.attrs,
+                                   step.provenance), PASS))
+            source = result
+        if reshape:
+            ops.append(stamp(ir.Op(op.id, "ne.reshape", [source], op.results, {"shape": list(out.shape)},
+                                   op.provenance), PASS))
+        elif not casts:
             replaced[op.results[0]] = source
-            continue
-        ops.append(stamp(ir.Op(op.id, "ne.reshape", [source], op.results, {"shape": list(out.shape)},
-                               op.provenance), PASS))
-    return substitute(f, ops, replaced)
+    return substitute(ir.Function(f.name, f.entry, f.args, f.results, f.states, [*f.values, *added], f.ops,
+                                  f.regions), ops, replaced)
 
 
 def run(module):
