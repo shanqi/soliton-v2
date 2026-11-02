@@ -86,3 +86,18 @@ def test_prefill_then_decode_through_the_lowered_programs(traced, variant, n, mo
         a = rows(a)
         err = float(np.abs(a - b).max() / np.abs(a).max())
         assert err <= budget, f"step {i}: {err:.2e}"
+
+
+def test_ops_the_passes_leave_are_refused_with_the_parameters_they_read(traced):
+    """An unquantized LM head traces as Flatten, a rank-2 linear and Unflatten, which P6 does not lower yet: refused
+    before partitioning, naming the parameter, rather than with a partition or verifier message."""
+    with pytest.raises(ValueError, match=r"passes left ops no device runs: .*soliton.linear .*lm_head.weight"):
+        stage.lower_module(traced["head/densehead"][0], "fp16")
+
+
+def test_a_module_traced_on_the_cpu_is_refused(traced):
+    module = traced["decode"][0]
+    cpu = type(module)(module.stage, {**module.metadata, "trace": {**module.metadata["trace"], "device": "cpu"}},
+                       module.functions, module.weights, module.states, module.templates)
+    with pytest.raises(ValueError, match="traced on the CPU"):
+        stage.lower_module(cpu, "exact")
