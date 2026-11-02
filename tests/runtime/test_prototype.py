@@ -143,65 +143,163 @@ def test_core_ml_runs_the_bundle_within_fp16s_error(tiny, prefill):
 
 
 def test_a_session_holds_one_entry_points_functions_at_a_time(tiny):
-    """While the prefill runs, no decode function or head shard is loaded, and while decode runs no prefill function:
-    each function wires its own copy of its weights, and the 27B's two entry points do not fit together (EXP-0036);
-    each entry point's functions load again after the other's ran."""
+    """While a prefill function runs it is the only function loaded, and while decode runs no prefill function is:
+    each function wires its own copy of its weights, and the 27B's two entry points do not fit together, nor its 16
+    prefill functions beside anything else (EXP-0036); decode's functions load again after a prefill."""
     path, _, _ = tiny
     runtime = prototype.Runtime(path, "cpu_only")
-    loaded = []
+    loaded, model = [], runtime.model
 
-    class Watched(prototype.Session):
-        def predict(self, step, bindings):
-            out = super().predict(step, bindings)
-            loaded.append((step["function"], set(self.runtime.models)))
-            return out
+    def watched(key):
+        out = model(key)
+        loaded.append((key, set(runtime.models)))
+        return out
 
-    session = Watched(runtime)
+    runtime.model = watched
+    session = prototype.Session(runtime)
     session.generate(PROMPT, 2)
     session.prefill(PROMPT[:3])
     session.decode(PROMPT[3])
     prefill = {k for k in runtime.functions if runtime.functions[k]["load"] == "on_demand"}
     assert prefill and {f for f, _ in loaded} == set(runtime.functions)
     for function, models in loaded:
-        assert models <= prefill if function in prefill else not models & prefill, (function, models)
-    assert [f in prefill for f, _ in loaded] == [True] * 2 + [False] * 10 + [True] + [False] * 5
+        assert models == {function} if function in prefill else not models & prefill, (function, models)
+    calls = [f for f, _ in loaded if f in prefill]
+    assert len(calls) >= 3 and not any(f in prefill for f in runtime.models)
+
+
+def test_core_ml_carries_the_states_from_prefill_into_decode(tiny):
+    """After the chunked prefill on Core ML's CPU, every conv and recurrent state the session holds and every KV cache
+    is within 1e-1 of the interpreter's in float32, relative to its largest value; again after decode steps, which hold
+    the states in MLStates their own function made from the values read out of the prefill's. Measured: states within
+    1.7e-2, the KV caches 4.9e-2, where the interpreter with every value rounded to its declared fp16 is 2.9e-2 off; a
+    lost or misplaced state is off by its whole size. (The logits at this size barely see a lost recurrent state, so
+    this checks the states themselves.)"""
+    path, work, _ = tiny
+    runtime = prototype.Runtime(path, "cpu_only")
+    core, ref = prototype.Session(runtime), InterpretedSession(runtime, work)
+
+    def compare():
+        got = {b: v for b, v in core.persistent.items() if b.startswith("kv_")}
+        for (_, bindings), (maker, state) in core.mlstates.items():     # read out at a release, or an MLState
+            names = [s["name"] for s in runtime.functions[maker]["states"]]
+            values = state if isinstance(state, dict) else {n: state.read_state(n) for n in names}
+            got |= {b: values[n] for n, b in zip(names, bindings, strict=True)}
+        assert got.keys() == ref.persistent.keys()
+        for b, v in got.items():
+            want = np.asarray(ref.persistent[b], np.float32).reshape(-1)
+            err = np.abs(np.asarray(v, np.float32).reshape(-1) - want).max() / np.abs(want).max()
+            assert err < 1e-1, (b, err)
+        return {maker for maker, _ in core.mlstates.values()}
+
+    for session in (core, ref):
+        session.prefill(PROMPT[:-1])
+    assert compare() == {"sb00.prefill_t128"}
+    for token in (PROMPT[-1], 7, 9):
+        for session in (core, ref):
+            session.decode(token)
+    assert compare() == {"sb00.decode_t128"}
 
 
 def test_generation_stops_and_the_kv_capacity_bounds_a_session(tiny):
+    """Generation stops at a stop token; a decode step or a prefill that would pass the KV capacity is refused before
+    any call runs, so the states still match the position."""
     path, _, _ = tiny
     runtime = prototype.Runtime(path, "cpu_only")
     tokens, _ = prototype.Session(runtime).generate(PROMPT, 4)
     assert prototype.Session(runtime).generate(PROMPT, 4, stop={tokens[1]})[0] == tokens[:2]
-    session = prototype.Session(runtime)
+    calls = []
+
+    class Counted(prototype.Session):
+        def predict(self, step, bindings):
+            calls.append(step["function"])
+            return super().predict(step, bindings)
+
+    session = Counted(runtime)
     session.position = 127
     session.decode(5)
-    with pytest.raises(BundleError, match="overflows it"):
+    made = len(calls)
+    with pytest.raises(BundleError, match="would overflow"):
         session.decode(5)
+    with pytest.raises(BundleError, match="would overflow"):
+        Counted(runtime).prefill(list(range(2, 131)))
+    assert len(calls) == made and session.position == 128
     with pytest.raises(BundleError, match="empty prompt"):
         prototype.Session(runtime).generate([], 1)
 
 
-def test_soliton_run_prints_the_greedy_continuation(tiny, tmp_path, capsys):
+def test_the_sampler_draws_from_the_tokens_it_keeps():
+    """`top_k` 1, a tiny `top_p` or temperature 0 is greedy; otherwise draws follow the probabilities, over
+    `temperature`, of the tokens `top_k` and `top_p` keep."""
+    logits = np.random.default_rng(0).standard_normal((4, 50)).astype(np.float32)
+    for sample in (prototype.sampler(top_k=1), prototype.sampler(top_p=1e-6), prototype.sampler(temperature=0)):
+        assert (sample(logits) == prototype.greedy(logits)).all()
+    row = np.log(np.array([[0.5, 0.3, 0.15, 0.05]], np.float32))
+    for kwargs, want in (({}, [0.5, 0.3, 0.15, 0.05]), ({"top_p": 0.7}, [0.625, 0.375, 0, 0]),
+                         ({"top_k": 3}, np.array([0.5, 0.3, 0.15, 0]) / 0.95),
+                         ({"temperature": 0.5}, np.array([0.25, 0.09, 0.0225, 0.0025]) / 0.365)):
+        draw = prototype.sampler(seed=1, **kwargs)
+        counts = np.bincount([int(draw(row)[0]) for _ in range(4000)], minlength=4) / 4000
+        np.testing.assert_allclose(counts, want, atol=0.03, err_msg=str(kwargs))
+
+
+def test_soliton_run(tiny, tmp_path, capsys):
+    """`soliton run` prints the greedy continuation without its stop token, and at the KV capacity what it generated;
+    it samples, or wraps the prompt in the chat template, on request; it refuses an empty prompt, one longer than the
+    capacity and a path that is not a bundle, before loading anything."""
     path, _, _ = tiny
     tokenizer = load_tokenizer(path / "tokenizer")
-    want, _ = prototype.Session(prototype.Runtime(path, "cpu_only")).generate(PROMPT, 4,
-                                                                               stop=set(tokenizer.eos_token_ids))
-    capsys.readouterr()
-    assert run("run", path, "--prompt", " ".join(f"w{t}" for t in PROMPT), "--units", "cpu_only",
-               "--max-tokens", 4) == 0
-    out = capsys.readouterr()
-    assert out.out == tokenizer.decode(want) + "\n"
-    assert f"[{len(PROMPT)} prompt tokens, {len(want)} generated;" in out.err
-    assert run("run", path, "--prompt", "w5", "--max-tokens", 0) == 2
+    stop = set(tokenizer.eos_token_ids)
+
+    def cli(*argv):
+        capsys.readouterr()
+        return run("run", path, "--units", "cpu_only", *argv), capsys.readouterr()
+
+    def words(tokens):
+        return " ".join(f"w{t}" for t in tokens)
+
+    want, _ = prototype.Session(prototype.Runtime(path, "cpu_only")).generate(PROMPT, 4, stop=stop)
+    want = want[:-1] if want[-1] in stop else want
+    code, out = cli("--prompt", words(PROMPT), "--max-tokens", 4)
+    assert code == 0 and out.out == tokenizer.decode(want) + "\n", out
+    assert f"[{len(PROMPT)} prompt tokens, {len(want)} generated, ending at " in out.err
+    code, out = cli("--prompt", words((PROMPT * 2)[:126]), "--max-tokens", 8)
+    assert code == 0 and "3 generated, ending at the KV capacity (128 positions)" in out.err, out
+    for flag in ("--sample", "--chat"):
+        assert cli("--prompt", "w5 w6", "--max-tokens", 2, flag)[0] == 0
+    assert cli("--prompt", "", "--max-tokens", 2)[0] == 2
+    assert cli("--prompt", "w5", "--max-tokens", 0)[0] == 2
+    code, out = cli("--prompt", words((PROMPT * 2)[:129]))
+    assert code == 1 and "the prompt is 129 tokens" in out.err
     assert run("run", tmp_path / "none.soliton", "--prompt", "w5") == 1
 
 
-def test_a_runtime_refuses_a_bundle_with_a_host_op_it_lacks(tiny, tmp_path):
+def predict(component):
+    return next(s for s in component["step_programs"]["decode_t128"] if s["op"] == "predict")
+
+
+def step(component, op):
+    return next(s for s in component["step_programs"]["decode_t128"] if s["op"] == op)
+
+
+def state(component, kind):
+    return next(s for s in component["states"] if s["kind"] == kind)
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda c: c["step_programs"]["decode_t128"].insert(0, {"op": "host.decay_scale"}), "host op host.decay_scale"),
+    (lambda c: predict(c).update(repeat=2), "predict steps with repeat"),
+    (lambda c: state(c, "kv").update(pattern="state_blend"), "KV pattern state_blend"),
+    (lambda c: state(c, "recurrent").update(decay="scaled"), "scaled decay"),
+    (lambda c: step(c, "host.kv_store").update(pattern="state_blend"), "host.kv_store pattern state_blend"),
+    (lambda c: step(c, "host.logits_merge").update({"in": {"a": "h_out"}}), "named host-step bindings"),
+])
+def test_a_runtime_refuses_what_it_does_not_implement(tiny, tmp_path, change, message):
     path, _, _ = tiny
     copy = tmp_path / "copy.soliton"
     shutil.copytree(path, copy)
     manifest = json.loads((copy / "manifest.json").read_text())
-    manifest["components"][0]["step_programs"]["decode_t128"].insert(0, {"op": "host.decay_scale"})
+    change(manifest["components"][0])
     (copy / "manifest.json").write_text(json.dumps(manifest))
-    with pytest.raises(BundleError, match="no host op host.decay_scale"):
+    with pytest.raises(BundleError, match=message):
         prototype.Runtime(copy, "cpu_only")

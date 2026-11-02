@@ -1,5 +1,5 @@
 """The prototype runtime's host ops against the compiler's interpreter (ADR-034: the runtime implements each host op
-as the interpreter does), and the bundle reader's refusals and content hash."""
+as the interpreter does), and the bundle reader's refusals (its field tables the schema's) and content hash."""
 import json
 import pathlib
 import struct
@@ -117,10 +117,35 @@ def manifest(**change):
      "unknown op host.gather"),
     ({"pipelines": [{"name": "chat", "driver": "speculative"}]}, "unknown driver speculative"),
     ({"backend": {"kind": "coreml", "min_os": {"macOS": "99.0"}}}, "needs macOS 99.0"),
+    ({"components": [{"name": "text", "states": [{"kind": "kv", "window": 4}], "step_programs": {}}]},
+     "a kv state has unknown fields window"),
+    ({"components": [{"name": "text", "states": [], "step_programs": {"d": [{"op": "predict", "cache": 1}]}}]},
+     "a predict step with unknown fields cache"),
+    ({"components": [{"name": "text", "states": [], "step_programs": {"d": [{"op": "host.sample", "seed": 1}]}}]},
+     "a host.sample step with unknown fields seed"),
+    ({"pipelines": [{"name": "chat", "driver": "autoregressive", "speed": 2}]}, "pipeline chat: unknown fields speed"),
 ])
 def test_the_reader_refuses_what_it_does_not_know(change, message):
     assert bundle.refusals(manifest(), os_version="27.2") == []
     assert any(message in p for p in bundle.refusals(manifest(**change), os_version="27.2"))
+
+
+def test_the_readers_field_tables_are_the_schemas():
+    schema = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" /
+                         "soliton-bundle.v1.schema.json").read_text())
+    defs = schema["$defs"]
+    ops = {c["if"]["properties"]["op"].get("const"): c["then"]["$ref"].rsplit("/", 1)[1] for c in defs["step"]["allOf"]}
+    io = next(c for c in defs["step"]["allOf"] if "enum" in c["if"]["properties"]["op"])
+    for op in io["if"]["properties"]["op"]["enum"]:
+        ops[op] = io["then"]["$ref"].rsplit("/", 1)[1]
+    del ops[None]
+    assert set(ops) == bundle.STEP_OPS == set(defs["step"]["properties"]["op"]["enum"])
+    for op, ref in ops.items():
+        assert bundle.STEP_FIELDS[op] == set(defs[ref]["properties"]), op
+    for kind in bundle.STATE_KINDS:
+        assert bundle.STATE_FIELDS[kind] == set(defs[f"{kind}_state"]["properties"]), kind
+    assert bundle.STATE_KINDS == set(defs["state_kind"]["enum"])
+    assert bundle.PIPELINE_FIELDS == set(defs["pipeline"]["properties"])
 
 
 def test_the_reader_hashes_as_the_writer_does(tmp_path):

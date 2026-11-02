@@ -1,8 +1,9 @@
 """The bundle reader (12-bundle.md, 11-runtime.md's `Bundle`): a `.soliton` directory's manifest, refused when its
 format or version is not this reader's, a step program holds an op outside the vocabulary, a state has an unknown
-kind, a pipeline an unknown driver, or the backend's minimum macOS is newer than this one; and the bundle's content
-hash, computed as the bundle writer computes it (every file but `reports/bench/`, `reports/verification.json` and
-Finder's `.DS_Store`, each path and digest in path order, the manifest with its hash blanked)."""
+kind, a pipeline an unknown driver, a state, step or pipeline a field the schema does not define for it, or the
+backend's minimum macOS is newer than this one; and the bundle's content hash, computed as the bundle writer computes
+it (every file but `reports/bench/`, `reports/verification.json` and Finder's `.DS_Store`, each path and digest in path
+order, the manifest with its hash blanked)."""
 import hashlib
 import json
 import pathlib
@@ -10,9 +11,20 @@ import platform
 import re
 
 FORMAT, VERSION = "soliton-bundle", 1
-STEP_OPS = frozenset({"predict", "host.embedding_lookup", "host.rope_tables", "host.make_mask", "host.row_mask",
-                      "host.conv_select", "host.kv_store", "host.decay_scale", "host.logits_merge", "host.sample"})
-STATE_KINDS = frozenset({"kv", "conv", "recurrent"})
+# The fields schema v1 defines for each step op, state kind and pipeline; any other makes the reader refuse the bundle.
+STEP_FIELDS = {op: frozenset({"op", "in", "out", "attrs"}) for op in (
+    "host.embedding_lookup", "host.row_mask", "host.conv_select", "host.decay_scale", "host.logits_merge",
+    "host.sample")}
+STEP_FIELDS |= {"predict": frozenset({"op", "function", "in", "out", "repeat", "states"}),
+                "host.rope_tables": frozenset({"op", "partial_dims", "in", "out", "attrs"}),
+                "host.make_mask": frozenset({"op", "kind", "in", "out", "attrs"}),
+                "host.kv_store": frozenset({"op", "pattern", "in", "out", "attrs"})}
+STATE_FIELDS = {"kv": frozenset({"kind", "layers", "shape_per_layer", "dtype", "buckets", "pattern", "names"}),
+                "conv": frozenset({"kind", "layers", "shape_per_layer", "dtype", "update", "names"}),
+                "recurrent": frozenset({"kind", "layers", "shape_per_layer", "dtype", "update", "decay", "scale",
+                                        "names"})}
+PIPELINE_FIELDS = frozenset({"name", "driver", "components", "host"})
+STEP_OPS, STATE_KINDS = frozenset(STEP_FIELDS), frozenset(STATE_FIELDS)
 DRIVERS = frozenset({"autoregressive"})
 UNHASHED = ("reports/verification.json",)
 CHUNK = 1 << 24
@@ -61,14 +73,28 @@ def refusals(manifest, os_version=None):
     if needed and running and _version(running) < _version(needed):
         out.append(f"the bundle needs macOS {needed}; this is {running}")
     for c in manifest.get("components", []):
-        out += [f"component {c.get('name')}: unknown state kind {s.get('kind')}" for s in c.get("states", [])
-                if s.get("kind") not in STATE_KINDS]
-        out += [f"component {c.get('name')}: step program {name} has unknown op {step.get('op')}"
-                for name, steps in c.get("step_programs", {}).items() for step in steps
-                if step.get("op") not in STEP_OPS]
-    out += [f"pipeline {p.get('name')}: unknown driver {p.get('driver')}" for p in manifest.get("pipelines", [])
-            if p.get("driver") not in DRIVERS]
+        for s in c.get("states", []):
+            if s.get("kind") not in STATE_KINDS:
+                out.append(f"component {c.get('name')}: unknown state kind {s.get('kind')}")
+            elif extra := set(s) - STATE_FIELDS[s["kind"]]:
+                out.append(f"component {c.get('name')}: a {s['kind']} state has unknown fields {_list(extra)}")
+        for name, steps in c.get("step_programs", {}).items():
+            for step in steps:
+                if step.get("op") not in STEP_OPS:
+                    out.append(f"component {c.get('name')}: step program {name} has unknown op {step.get('op')}")
+                elif extra := set(step) - STEP_FIELDS[step["op"]]:
+                    out.append(f"component {c.get('name')}: step program {name} has a {step['op']} step with "
+                               f"unknown fields {_list(extra)}")
+    for p in manifest.get("pipelines", []):
+        if p.get("driver") not in DRIVERS:
+            out.append(f"pipeline {p.get('name')}: unknown driver {p.get('driver')}")
+        if extra := set(p) - PIPELINE_FIELDS:
+            out.append(f"pipeline {p.get('name')}: unknown fields {_list(extra)}")
     return out
+
+
+def _list(names):
+    return ", ".join(sorted(names))
 
 
 class Bundle:
@@ -87,4 +113,7 @@ class Bundle:
             raise BundleError(f"{self.path}: its files do not match its content hash")
 
     def component(self, name="text"):
-        return next(c for c in self.manifest["components"] if c["name"] == name)
+        found = [c for c in self.manifest["components"] if c["name"] == name]
+        if not found:
+            raise BundleError(f"{self.path}: no component {name}")
+        return found[0]

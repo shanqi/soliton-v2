@@ -1,21 +1,27 @@
 """The prototype runtime (step 1.7; 11-runtime.md): a bundle's step programs on coremltools, model-agnostic, for first
 tokens and parity runs.
 
-- A step program runs in order. A `predict` step calls a package's function on the bindings it names, the package's
-  Core ML states held in one MLState that its functions share; a host step runs its op on its attributes as the
-  compiler's interpreter does (the vocabulary below, each contract-tested against the interpreter's reference).
+- A step program runs in order. A `predict` step calls a package's function on the bindings it names, with one
+  MLState for the states it names, which the package's functions share; a host step runs its op on its attributes as
+  the compiler's interpreter does (the vocabulary below, each contract-tested against the interpreter's reference).
+  What the prototype does not implement (`repeat`, the `state_blend` pattern, scaled decay, named host bindings) is
+  refused at load.
 - A session holds the persistent states: the KV caches and any state a function takes as an input are host buffers,
   updated in place by the KV stores; the conv and recurrent states live in the MLStates. It prefills a prompt in
   chunks of its prefill program, then decodes token by token, never interleaving the two (EXP-0035).
-- The runtime holds one entry point's functions at a time: each function's weights are wired apart from its package
-  siblings', and the 27B's decode and prefill functions do not fit in 24 GB together (EXP-0036). A step program's run
-  first releases every loaded function it does not call; the eager functions (decode) load at start, the others when
-  first called, and each set loads again once the other has run.
+- Each function wires its own copy of its weights, apart from its package siblings', and on a 24 GB machine the
+  27B's two entry points do not fit together, nor its 16 prefill functions beside anything else (EXP-0036). So a step
+  program's run first releases every loaded function it does not call: the eager functions (decode) load at start and
+  again after a prefill, and a function that loads on demand (prefill) loads for each call and is released after it.
+  Before a function is released, every session on the runtime reads out the states in the MLStates it made; the next
+  function to use them writes them into a new MLState of its own.
+- A session's position never passes its KV capacity: a prefill or decode step that would is refused before it runs.
 - The embedding table is memory-mapped and dequantized one row at a time."""
 import gc
 import json
 import pathlib
 import struct
+import weakref
 
 import coremltools as ct
 import numpy as np
@@ -185,13 +191,11 @@ class Runtime:
     def __init__(self, path, units="cpu_and_ne", component="text"):
         self.bundle = Bundle(path)
         self.component = self.bundle.component(component)
-        unknown = {s["op"] for steps in self.component["step_programs"].values() for s in steps} - set(HOST) - \
-            {"predict"}
-        if unknown:
-            raise BundleError(f"the prototype runtime has no host op {', '.join(sorted(unknown))}")
+        if problems := unsupported(self.component):
+            raise BundleError(f"the prototype runtime cannot run {path}: {'; '.join(problems)}")
         self.functions = {f"{pathlib.PurePosixPath(f['package']).stem}.{f['name']}": f
                           for f in self.component["functions"]}
-        self.units, self.models = UNITS[units], {}
+        self.units, self.models, self.sessions = UNITS[units], {}, weakref.WeakSet()
         pipeline = next(p for p in self.bundle.manifest["pipelines"] if component in p["components"])
         self.table = EmbeddingTable(self.bundle.path / pipeline["host"]["embedding"])
         for key, f in self.functions.items():
@@ -208,12 +212,40 @@ class Runtime:
         return self.models[key]
 
     def hold(self, keys):
-        """Release every loaded function but `keys`, giving back the memory its weights wired."""
-        released = [k for k in self.models if k not in keys]
-        for key in released:
-            del self.models[key]
+        """Release every loaded function but `keys`, giving back the memory its weights wired; each session first
+        reads out the states in the MLStates the released functions made."""
+        released = {k for k in self.models if k not in keys}
         if released:
+            for session in list(self.sessions):
+                session.read_out(released)
+            for key in released:
+                del self.models[key]
             gc.collect()
+
+
+def unsupported(component):
+    """What a component asks that the prototype runtime does not do, though the bundle reader accepts it."""
+    out = set()
+    for s in component["states"]:
+        if s["kind"] == "kv" and s.get("pattern") != "readonly_io":
+            out.add(f"KV pattern {s.get('pattern')}")
+        if s["kind"] == "recurrent" and s.get("decay") != "plain":
+            out.add(f"{s.get('decay')} decay")
+    for steps in component["step_programs"].values():
+        for step in steps:
+            op, attrs = step["op"], step.get("attrs", {})
+            if op == "predict":
+                if step.get("repeat", 1) != 1:
+                    out.add("predict steps with repeat")
+                continue
+            if op not in HOST:
+                out.add(f"host op {op}")
+            if any(isinstance(step.get(k), dict) for k in ("in", "out")):
+                out.add("named host-step bindings")
+            if op == "host.kv_store" and step.get("pattern") != "readonly_io" or \
+                    op == "host.make_mask" and attrs.get("pattern") != "readonly_io":
+                out.add(f"{op} pattern {step.get('pattern', attrs.get('pattern'))}")
+    return sorted(out)
 
 
 def _bindings(value):
@@ -229,21 +261,35 @@ class Session:
         self.capacity = capacity or (max(kv["buckets"]) if kv else None)
         self.programs = runtime.component["step_programs"]
         self.persistent, self.mlstates = {}, {}
+        runtime.sessions.add(self)
         for s in runtime.component["states"]:
             shape = [self.capacity if d == "T" else d for d in s["shape_per_layer"]]
             for name in s["names"]:
                 for layer in s["layers"]:
                     self.persistent[f"{name}[{layer}]"] = np.zeros(shape, np.float16)
 
-    def state(self, key):
-        """The MLState of the function's package, made by the first of its functions to run, its states zero."""
-        package = key.split(".", 1)[0]
-        if package not in self.mlstates:
+    def state(self, key, bindings):
+        """The MLState of the states `bindings` in the function's package, made by the first function to use them:
+        zero, or the values read out when the function that made the previous one was released."""
+        ident = (key.split(".", 1)[0], tuple(bindings))
+        maker, held = self.mlstates.get(ident, (None, {}))
+        if isinstance(held, dict):
+            names = [s["name"] for s in self.runtime.functions[key].get("states", [])]
+            if held and set(held) != set(names):
+                raise BundleError(f"{key}'s states {names} are not the states {sorted(held)} of {maker}")
             state = self.runtime.model(key).make_state()
             for s in self.runtime.functions[key].get("states", []):
-                state.write_state(s["name"], np.zeros(s["shape"], np.float32))
-            self.mlstates[package] = state
-        return self.mlstates[package]
+                state.write_state(s["name"], held.get(s["name"], np.zeros(s["shape"], np.float32)))
+            self.mlstates[ident] = key, state
+            return state
+        return held
+
+    def read_out(self, keys):
+        """Hold as host arrays the states in the MLStates that the functions `keys` made, before their release."""
+        for ident, (maker, held) in list(self.mlstates.items()):
+            if maker in keys and not isinstance(held, dict):
+                self.mlstates[ident] = maker, {s["name"]: held.read_state(s["name"])
+                                               for s in self.runtime.functions[maker].get("states", [])}
 
     def run(self, name, inputs):
         """One run of step program `name` on the session's inputs, the runtime holding only the functions it calls;
@@ -255,7 +301,7 @@ class Session:
                 bindings.update(self.predict(step, bindings))
                 continue
             results = HOST[step["op"]](self, [bindings[b] for b in _bindings(step.get("in"))], step.get("attrs", {}))
-            for b, r in zip(_bindings(step.get("out")), results, strict=True):
+            for b, r in zip(_bindings(step.get("out")), results, strict="out" in step):    # a KV store may name none
                 bindings[b] = r
         return bindings
 
@@ -264,11 +310,15 @@ class Session:
         key = step["function"]
         feed = {n: np.asarray(bindings[b], np.float16) for n, b in step["in"].items()}
         model = self.runtime.model(key)
-        out = model.predict(feed, state=self.state(key)) if step.get("states") else model.predict(feed)
+        out = model.predict(feed, state=self.state(key, step["states"])) if step.get("states") else \
+            model.predict(feed)
+        if self.runtime.functions[key]["load"] == "on_demand":
+            self.runtime.hold(set(self.runtime.models) - {key})
         return {b: out[n] for n, b in step["out"].items()}
 
     def prefill(self, ids):
         """Every token of `ids` into the states, in chunks of the prefill program (by decode steps without one)."""
+        self._room(len(ids))
         name = f"prefill_t{self.capacity}"
         if name not in self.programs:
             for token in ids:
@@ -285,10 +335,16 @@ class Session:
 
     def decode(self, token):
         """One decode step of `token` at the session's position: (logits (V,), the next token)."""
+        self._room(1)
         out = self.run(f"decode_t{self.capacity}", {"tokens": np.array([token], np.int32),
                                                     "position": np.array(self.position, np.int32)})
         self.position += 1
         return np.asarray(out["logits"], np.float32).reshape(-1), _int(out["next_token"])
+
+    def _room(self, n):
+        if self.capacity is not None and self.position + n > self.capacity:
+            raise BundleError(f"the KV cache holds {self.capacity} positions; {n} more at position {self.position} "
+                              "would overflow it")
 
     def generate(self, prompt, max_tokens, stop=()):
         """The prompt prefilled but its last token, which decode takes and continues from: ([tokens], [logits])."""

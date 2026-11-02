@@ -329,37 +329,50 @@ def run_bundle(args):
     from mlx_lm.tokenizer_utils import load as load_tokenizer
 
     from soliton_runtime import prototype
-    from soliton_runtime.bundle import BundleError
+    from soliton_runtime.bundle import Bundle, BundleError
 
-    if args.max_tokens < 1:
-        print("soliton run: --max-tokens takes a positive number", file=sys.stderr)
+    if args.max_tokens < 1 or not args.prompt:
+        print("soliton run: --max-tokens takes a positive number and --prompt a non-empty prompt", file=sys.stderr)
         return 2
     try:
-        tokenizer = load_tokenizer(args.bundle / "tokenizer")
-        prompt = (tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}], add_generation_prompt=True)
-                  if args.chat else tokenizer.encode(args.prompt))
+        bundle = Bundle(args.bundle)                    # refused before anything loads
+        if not (args.bundle / "tokenizer").is_dir():
+            raise BundleError(f"{args.bundle}: no tokenizer/")
+        tokenizer = load_tokenizer(args.bundle / "tokenizer", {"local_files_only": True})
+        prompt = list(tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
+                                                    add_generation_prompt=True)
+                      if args.chat else tokenizer.encode(args.prompt))
+        kv = next((s for s in bundle.component()["states"] if s["kind"] == "kv"), None)
+        if not prompt or kv and len(prompt) > max(kv["buckets"]):
+            raise BundleError(f"the prompt is {len(prompt)} tokens; the bundle takes 1 to "
+                              f"{max(kv['buckets']) if kv else 'any number'}")
         started = time.time()
         runtime = prototype.Runtime(args.bundle, args.units)
         defaults = runtime.bundle.manifest.get("sampling_defaults", {})
         session = prototype.Session(runtime, sampler=prototype.sampler(**defaults) if args.sample else
                                     prototype.greedy)
         loaded = time.time()
-        session.prefill(list(prompt[:-1]))
+        session.prefill(prompt[:-1])
         prefilled = time.time()
-        tokens, token = [], prompt[-1]
-        for _ in range(args.max_tokens):
-            _, token = session.decode(token)
-            tokens.append(token)
-            if token in tokenizer.eos_token_ids:
+        tokens, token, steps, end = [], prompt[-1], 0, "the token limit"
+        while len(tokens) < args.max_tokens:
+            if session.capacity is not None and session.position >= session.capacity:
+                end = f"the KV capacity ({session.capacity} positions)"
                 break
+            _, token = session.decode(token)
+            steps += 1
+            if token in tokenizer.eos_token_ids:
+                end = "the end of text"
+                break
+            tokens.append(token)
         done = time.time()
-    except (OSError, ValueError, KeyError, BundleError) as e:
+    except (OSError, ValueError, LookupError, RuntimeError) as e:   # Core ML's own errors are RuntimeErrors
         print(f"soliton run: {e}", file=sys.stderr)
         return 1
     print(tokenizer.decode(tokens))
-    print(f"[{len(prompt)} prompt tokens, {len(tokens)} generated; load {loaded - started:.1f} s, prefill "
-          f"{prefilled - loaded:.1f} s, decode {(done - prefilled) / len(tokens):.2f} s per token on {args.units}; "
-          "diagnostic times]", file=sys.stderr)
+    print(f"[{len(prompt)} prompt tokens, {len(tokens)} generated, ending at {end}; load {loaded - started:.1f} s, "
+          f"prefill {prefilled - loaded:.1f} s, decode {(done - prefilled) / max(steps, 1):.2f} s per step on "
+          f"{args.units}; diagnostic times]", file=sys.stderr)
     return 0
 
 
