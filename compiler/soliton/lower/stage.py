@@ -64,21 +64,25 @@ def summary(module):
 
 def shared_states(modules):
     """ValueError unless the modules (by name) declare each state they share alike: entry points share its buffer, so
-    its shape, dtype and scale must agree. A bucketed state has a buffer per KV capacity (a bucket migration allocates
-    the next bucket's, 06-state.md), so its shape is compared within a capacity; its dtype and scale, which the
-    migration's copy keeps, across all of them."""
-    seen, problems = {}, {}
+    its shape, dtype and scale must agree. A bucketed state has a buffer per KV capacity, its last axis (P7's layout),
+    and a bucket migration copies it into the next bucket's (06-state.md): that axis is each module's capacity, and the
+    rest agrees across capacities."""
+    seen, problems = {}, []
     for name, module in modules.items():
         T = module.metadata.get("trace", {}).get("capacity")
         for s in module.states:
-            bucket = T if s.capacity == "bucketed" else None
-            for key, mine in (((s.name, bucket), (tuple(s.shape), s.dtype, s.scale)), (s.name, (s.dtype, s.scale))):
-                if key in seen and seen[key][1] != mine:
-                    problems.setdefault(s.name, f"state {s.name}: {seen[key][0]} declares {seen[key][1]}, {name} "
-                                                f"{mine}")
-                seen.setdefault(key, (name, mine))
+            shape = tuple(s.shape)
+            if s.capacity == "bucketed" and T is not None:
+                if shape[-1:] != (T,):
+                    problems.append(f"state {s.name}: {name} declares {shape}, whose last axis is not its KV capacity "
+                                    f"{T}")
+                shape = (*shape[:-1], "T")
+            mine = (shape, s.dtype, s.scale)
+            if s.name in seen and seen[s.name][1] != mine:
+                problems.append(f"state {s.name}: {seen[s.name][0]} declares {seen[s.name][1]}, {name} {mine}")
+            seen.setdefault(s.name, (name, mine))
     if problems:
-        raise ValueError("entry points disagree on the states they share: " + "; ".join(list(problems.values())[:3]))
+        raise ValueError("entry points disagree on the states they share: " + "; ".join(problems[:3]))
 
 
 def lower(work, mode="exact", head_shards=4, periods=1, log=print):

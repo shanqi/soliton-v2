@@ -87,6 +87,11 @@ def test_structural_problems(change, expected):
     (lambda m, f: setattr(f.values[2], "const", {"inline": [1e-6]}), "below fp16's smallest normal"),
     (lambda m, f: (f.values.append(ir.Value("pos", (1,), "int32")), f.args.append(ir.Port("pos", "position"))),
      "argument position (pos) is int32 of rank 1 on the Neural Engine"),
+    (lambda m, f: (f.values.append(ir.Value("pos", (1,), "int32")), f.args.append(ir.Port("pos", "position")),
+                   f.results.append(ir.Port("pos", "position_out"))),
+     "result position_out (pos) is int32 of rank 1 on the Neural Engine"),
+    (lambda m, f: (f.values.append(ir.Value("big", (1, 1, 1, 1, 1, 2), "fp16")), f.args.append(ir.Port("big", "big"))),
+     "argument big (big) is fp16 of rank 6 on the Neural Engine"),
 ])
 def test_neural_engine_region_problems(change, expected):
     assert any(expected in p for p in problems(change)), problems(change)

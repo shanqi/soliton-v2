@@ -21,10 +21,10 @@ def no_driver():
     """Why the bench driver cannot run here (the planned level asks it for the compute plan), or None."""
     from soliton_harness import hardware
     try:
-        hardware.driver_path()
+        path = hardware.driver_path()
     except hardware.HardwareError as exc:
         return str(exc)
-    return None
+    return None if path.exists() else f"no bench driver at {path}"
 
 
 def observed(units):
