@@ -270,6 +270,9 @@ class Session:
         ident = (key.split(".", 1)[0], tuple(bindings))
         maker, held = self.mlstates.get(ident, (None, {}))
         if isinstance(held, dict):
+            if not held and (taken := set(bindings) & {b for other in self.mlstates for b in other[1]}):
+                raise BundleError(f"{key} binds states {sorted(taken)} that the session holds in another group: they "
+                                  "would start from zero")
             ports = self.runtime.functions[key].get("states", [])
             if len(ports) != len(bindings):
                 raise BundleError(f"{key} has {len(ports)} states; its step binds {len(bindings)}")

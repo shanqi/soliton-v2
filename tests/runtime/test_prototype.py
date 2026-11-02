@@ -148,6 +148,7 @@ def test_a_session_holds_one_entry_points_functions_at_a_time(tiny):
     prefill functions beside anything else (EXP-0036); decode's functions load again after a prefill."""
     path, _, _ = tiny
     runtime = prototype.Runtime(path, "cpu_only")
+    assert not runtime.models                       # nothing loads before a program runs
     loads, model = [], runtime.model
 
     def watched(key):
@@ -161,8 +162,12 @@ def test_a_session_holds_one_entry_points_functions_at_a_time(tiny):
     session = prototype.Session(runtime)
     session.generate(PROMPT, 2)                     # 78 tokens prefilled: two chunks
     session.prefill(PROMPT[:3])                     # a third
-    session.decode(PROMPT[3])
+    session.prepare("decode_t128")
     prefill = {k for k in runtime.functions if runtime.functions[k]["load"] == "on_demand"}
+    assert set(runtime.models) == set(runtime.functions) - prefill
+    ready = len(loads)
+    session.decode(PROMPT[3])
+    assert len(loads) == ready                      # prepare loaded what decode calls
     assert prefill and {f for f, _ in loads} == set(runtime.functions)
     for function, models in loads:
         assert models == {function} if function in prefill else not models & prefill, (function, models)
@@ -317,6 +322,20 @@ def step(component, op):
 
 def state(component, kind):
     return next(s for s in component["states"] if s["kind"] == kind)
+
+
+def test_a_state_group_bound_again_differently_is_refused(tiny, tmp_path):
+    """States a step binds in another grouping than the step that made them (another order here) would start from
+    zero: the session refuses them instead."""
+    path, _, _ = tiny
+    copy = tmp_path / "copy.soliton"
+    shutil.copytree(path, copy)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    states = predict(manifest["components"][0])["states"]
+    states[0], states[1] = states[1], states[0]
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(BundleError, match="would start from zero"):
+        prototype.Session(prototype.Runtime(copy, "cpu_only")).generate(PROMPT, 1)
 
 
 @pytest.mark.parametrize("change, message", [
