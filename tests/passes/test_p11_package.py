@@ -34,7 +34,7 @@ def test_a_segment_instance_packages_decode_and_prefill_together(traced, tmp_pat
         for model in (ct.models.MLModel(str(path), function_name=entry, compute_units=ct.ComputeUnit.CPU_ONLY),
                       ct.models.CompiledMLModel(str(compiled), ct.ComputeUnit.CPU_ONLY, function_name=entry)):
             got = model.predict(feed)
-            for p, n in zip(f.results, coreml.names(f.results, next_states=True), strict=True):
+            for p, n in zip(f.results, coreml.output_names(f), strict=True):
                 a = want[p.value]
                 np.testing.assert_allclose(got[n].reshape(a.shape), a, rtol=0, atol=1e-5 * float(np.abs(a).max()),
                                            err_msg=f"{entry} {n}")

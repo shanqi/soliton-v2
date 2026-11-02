@@ -7,10 +7,11 @@ step program calls, as a MIL program whose one function is `main`.
   updated with its next value at the end; Core ML holds states in fp16 only, so with states="io" (the float32 check)
   it is an input and its next value an output. A KV cache the host writes (`readonly_io`) is an input.
 - An inline constant keeps its declared precision in the float32 check too, as the interpreter's does.
-- Each `ne.*` op is one MIL op, with three exceptions for Core ML's CPU runtime (coremltools 9.0, macOS 27.2): an op
-  over constants only is computed here, a matmul's constant operand is transposed here rather than by the matmul
-  (`matmul` of a constant y with transpose_y crashed or computed wrong), and a slice of a whole value is that value
-  (one crashed). Constants are fp16 (fp32 in the check); an `exact` codes view is a
+- Each `ne.*` op is one MIL op, with three exceptions for Core ML's CPU runtime (coremltools 9.0, macOS 27.2,
+  EXP-0031): simple ops over constants are computed here, a matmul's operand that derives from constants alone is
+  transposed before the matmul rather than by it (`matmul` of a constant y with transpose_y crashed or computed wrong),
+  and a slice of a whole value is that value (one crashed). A function with no output but its states, or with two
+  results for one state, is refused. Constants are fp16 (fp32 in the check); an `exact` codes view is a
   `constexpr_blockwise_shift_scale` over its signed int4 or int8 codes with one scale per output channel, read only
   by its conv (EXP-0005).
 
@@ -35,15 +36,31 @@ class EmitError(ValueError):
     """A function the emitter cannot write as a MIL program."""
 
 
-def names(ports, next_states=False):
+def names(ports, next_states=False, taken=()):
     """Each port's input or output name: its state (`conv[0]` → `conv_0`, and `conv_0_next` for a result that is a
-    state's next value when `next_states`) or its role, numbered when it repeats."""
-    out, seen = [], {}
+    state's next value when `next_states`) or its role, numbered until it is unique and not `taken`."""
+    out, used = [], set(taken)
     for p in ports:
         base = (p.state.replace("[", "_").replace("]", "") + ("_next" if next_states else "")) if p.state else p.role
-        seen[base] = seen.get(base, -1) + 1
-        out.append(base if not seen[base] else f"{base}_{seen[base]}")
+        n, k = base, 0
+        while n in used:
+            k += 1
+            n = f"{base}_{k}"
+        used.add(n)
+        out.append(n)
     return out
+
+
+def output_names(f):
+    """The outputs' names for function f: its results' names, none an input's."""
+    return names(f.results, next_states=True, taken=names(f.args))
+
+
+def _bf16(x):
+    """float32 rounded to bfloat16 (to nearest, ties to even), held in float32."""
+    bits = np.asarray(x, np.float32).view(np.uint32)
+    bits = (bits + np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))) & np.uint32(0xFFFF0000)
+    return bits.view(np.float32)
 
 
 def emit(module, name, weights, instance=None, precision="fp16", states="mlstate"):
@@ -68,7 +85,8 @@ def emit(module, name, weights, instance=None, precision="fp16", states="mlstate
     def constant(vid):
         v = values[vid]
         if v.weight is None:                    # held in its declared precision, as the interpreter holds it
-            return np.asarray(v.const["inline"], np.float16 if v.dtype == "fp16" else np.float32).astype(float_np)
+            data = np.asarray(v.const["inline"], np.float16 if v.dtype == "fp16" else np.float32)
+            return (_bf16(data) if v.dtype == "bf16" else data).astype(float_np)
         bound = rebind.get(v.weight, v.weight)
         if bound not in weights:
             raise EmitError(f"{name}: no data for weight {bound} (constant {vid})")
@@ -80,8 +98,14 @@ def emit(module, name, weights, instance=None, precision="fp16", states="mlstate
                                                       name=f"w_{len(env)}")
         return views.dense(v, data, fmt).astype(float_np)
 
+    written = [p.state for p in f.results if p.state is not None and any(q.state == p.state and q.value in held
+                                                                          for q in f.args)]
+    if len(written) != len(set(written)):
+        raise EmitError(f"{name}: a state is written by more than one result ({sorted(written)})")
+    if len(written) == len(f.results):
+        raise EmitError(f"{name}: every result is a Core ML state; a Core ML model needs an output")
     with Function(specs, OPSET) as func:
-        env = {}
+        env, derived = {}, set()                # derived: values computed from constants alone
         for p, n in zip(f.args, names(f.args), strict=True):
             env[p.value] = mb.read_state(input=func.inputs[n], name=f"read_{n}") if p.value in held else \
                 func.inputs[n]
@@ -91,11 +115,16 @@ def emit(module, name, weights, instance=None, precision="fp16", states="mlstate
                 if values[vid].const is None:
                     raise EmitError(f"{name}: {vid} is read before it is defined")
                 env[vid] = constant(vid)
+                derived.add(vid)
             return env[vid]
         for i, op in enumerate(f.ops):              # every op named, so no name MIL makes up can shadow an input
-            env[op.results[0]] = _op(op, [get(o) for o in op.operands], name, f"v{i}")
+            args = [get(o) for o in op.operands]
+            fixed = [o in derived for o in op.operands]
+            env[op.results[0]] = _op(op, args, name, f"v{i}", fixed)
+            if all(fixed):
+                derived.update(op.results)
         outputs = []
-        for p, n in zip(f.results, names(f.results, next_states=True), strict=True):
+        for p, n in zip(f.results, output_names(f), strict=True):
             arg = next((q for q in f.args if q.state is not None and q.state == p.state and q.value in held), None)
             if arg is not None:
                 mb.coreml_update_state(state=func.inputs[names(f.args)[f.args.index(arg)]], value=get(p.value))
@@ -132,17 +161,28 @@ def _fold(op, args):
     return None
 
 
-def _op(op, args, where, name):
+def _transposed(x, name):
+    """x with its last two axes swapped: here for an array, else by a transpose MIL folds when x is constant."""
+    if isinstance(x, np.ndarray):
+        return np.ascontiguousarray(np.swapaxes(x, -1, -2))
+    perm = list(range(len(x.shape)))
+    perm[-2:] = perm[-1], perm[-2]
+    return mb.transpose(x=x, perm=perm, name=name)
+
+
+def _op(op, args, where, name, fixed=None):
+    """One IR op as MIL; `fixed` tells which operands derive from constants alone."""
     k, a = op.kind, op.attrs
+    fixed = fixed or [isinstance(x, np.ndarray) for x in args]
     folded = _fold(op, args)
     if folded is not None:
         return folded
-    if k == "ne.matmul":                            # a constant operand comes transposed already
+    if k == "ne.matmul":                            # a constant operand comes transposed already, however it is made
         (x, y), tx, ty = args, bool(a.get("transpose_x")), bool(a.get("transpose_y"))
-        if isinstance(x, np.ndarray) and tx:
-            x, tx = np.ascontiguousarray(np.swapaxes(x, -1, -2)), False
-        if isinstance(y, np.ndarray) and ty:
-            y, ty = np.ascontiguousarray(np.swapaxes(y, -1, -2)), False
+        if fixed[0] and tx:
+            x, tx = _transposed(x, f"{name}_xt"), False
+        if fixed[1] and ty:
+            y, ty = _transposed(y, f"{name}_yt"), False
         return mb.matmul(x=x, y=y, transpose_x=tx, transpose_y=ty, name=name)
     if k in BINARY:
         return getattr(mb, BINARY[k])(x=args[0], y=args[1], name=name)
@@ -154,8 +194,11 @@ def _op(op, args, where, name):
     if k in REDUCE:
         return getattr(mb, REDUCE[k])(x=args[0], axes=list(a["axes"]), keep_dims=a.get("keep_dims", True), name=name)
     if k in ("ne.conv1x1", "ne.grouped_conv1x1"):
+        bias = args[2] if len(args) > 2 else None
+        if isinstance(bias, np.ndarray):
+            bias = bias.reshape(-1)                 # MIL takes a conv's bias as (Cout,)
         return mb.conv(x=args[0], weight=args[1], groups=a.get("groups", 1), name=name,
-                       **({"bias": args[2]} if len(args) > 2 else {}))
+                       **({"bias": bias} if bias is not None else {}))
     if k == "ne.softmax":
         return mb.softmax(x=args[0], axis=a["axis"], name=name)
     if k == "ne.reshape":
