@@ -1,5 +1,6 @@
 """P10 `partition`: the step program against the blocks run one after another (exact) at decode and prefill, in both
 fidelity modes; segments by schedule period, each holding only device work; host work computed once per step."""
+import dataclasses
 import json
 import pathlib
 from collections import Counter
@@ -9,7 +10,7 @@ import numpy as np
 import pytest
 
 from soliton import interp, ir
-from soliton.lower import PIPELINE, canonicalize, hoist, layout, partition, raising
+from soliton.lower import PIPELINE, canonicalize, hoist, layout, partition, raising, stage
 from soliton.lower import weights as P5
 
 
@@ -109,7 +110,7 @@ def test_a_schedule_with_a_tail_takes_a_second_segment(traced, entry):
     after = partition.run(before)
     assert ir.verify(after) == [], ir.verify(after)[:5]
     assert sorted((t.name, len(t.weight_slots) > 0, [i.name for i in t.instances]) for t in after.templates) == [
-        ("segment0", True, ["segment0"]), ("segment1", True, ["segment1"])]
+        ("segment", True, ["segment0"]), ("segment_b", True, ["segment1"])]
     assert_runs_the_blocks(before, after, distinct(P5.bind(before, store(traced, entry))), entry.split("/")[0])
 
 
@@ -173,7 +174,7 @@ def test_arguments_the_partition_cannot_route_are_refused():
         return _stack(f)
     with pytest.raises(ValueError, match="neither the hidden, a state nor an integer"):
         partition.run(block("fp32", "decay_c", "add"))
-    with pytest.raises(ValueError, match="reads an integer argument"):
+    with pytest.raises(ValueError, match="reads an integer"):
         partition.run(block("int32", "position", "mul"))
 
 
@@ -295,3 +296,95 @@ def test_a_head_that_cannot_be_sharded_is_refused(traced):
         layout.run(capped, head_shards=4)
     with pytest.raises(ValueError, match="head shards for 1024 rows"):
         head(traced["head"][0], "fp16", 2048)
+
+
+def _block(values, ops, args, results, states=()):
+    return ir.Function("block_t", "block", args, results, list(states), values, ops)
+
+
+def test_a_state_a_shared_host_op_makes_is_every_blocks_next_state():
+    """A state whose next value a host op makes from the lengths alone: computed once, the next state of both blocks."""
+    values = [ir.Value("h", (1, 4, 1, 1), "fp32", "bc1s"), ir.Value("lengths", (1,), "int32"),
+              ir.Value("st", (1, 1, 1, 4), "fp32", "bc1s"), ir.Value("rm", (1, 1, 1, 4), "fp32", "bc1s"),
+              ir.Value("sum", (1, 1, 1, 1), "fp32", "bc1s"), ir.Value("out", (1, 4, 1, 1), "fp32", "bc1s")]
+    ops = [ir.Op("op0", "host.row_mask", ["lengths"], ["rm"], {"chunk": 4, "dtype": "fp32"}),
+           ir.Op("op1", "ne.reduce_sum", ["st"], ["sum"], {"axes": [3], "keep_dims": True}),
+           ir.Op("op2", "ne.add", ["h", "sum"], ["out"])]
+    f = _block(values, ops, [ir.Port("h", "hidden"), ir.Port("lengths", "lengths"), ir.Port("st", "conv", "conv[0]")],
+               [ir.Port("out", "hidden_out"), ir.Port("rm", "conv_out", "conv[0]")], ["conv[0]"])
+    states = [ir.StateDecl(f"conv[{L}]", "conv", (1, 1, 1, 4), "fp32", "fixed", "overwrite") for L in (0, 1)]
+    before = _stack(f, states=states)
+    after = partition.run(before)
+    assert ir.verify(after) == [], ir.verify(after)
+    assert [op.kind for op in after.function("decode").ops].count("host.row_mask") == 1
+    assert_runs_the_blocks(before, after, {}, "decode")
+
+
+def test_an_integer_state_stays_each_blocks_own():
+    """An int8 cache that a host op stores into: a state of each block, never a shared integer argument."""
+    values = [ir.Value("h", (1, 4, 1, 1), "fp32", "bc1s"), ir.Value("pos", (), "int32"),
+              ir.Value("kv", (1, 4, 1, 8), "int8", "bc1s"), ir.Value("cols", (1, 4, 1, 1), "int8", const={
+                  "inline": [[[[1]]] * 4]}), ir.Value("stored", (1, 4, 1, 8), "int8", "bc1s"),
+              ir.Value("out", (1, 4, 1, 1), "fp32", "bc1s")]
+    ops = [ir.Op("op0", "host.kv_store", ["kv", "cols", "pos"], ["stored"]),
+           ir.Op("op1", "ne.mul", ["h", "h"], ["out"])]
+    f = _block(values, ops, [ir.Port("h", "hidden"), ir.Port("pos", "position"), ir.Port("kv", "kv_k", "kv_k[0]")],
+               [ir.Port("out", "hidden_out"), ir.Port("stored", "kv_k_out", "kv_k[0]")], ["kv_k[0]"])
+    states = [ir.StateDecl(f"kv_k[{L}]", "kv", (1, 4, 1, 8), "int8", "bucketed", "positional") for L in (0, 1)]
+    before = _stack(f, states=states)
+    after = partition.run(before)
+    program = after.function("decode")
+    assert [p.state for p in program.args if p.role == "kv_k"] == ["kv_k[0]", "kv_k[1]"]
+    stores = [op for op in program.ops if op.kind == "host.kv_store"]
+    assert len({op.operands[0] for op in stores}) == 2
+    rng = np.random.default_rng(6)
+    data = {"hidden": rng.standard_normal((1, 4, 1, 1)).astype(np.float32), "position": np.array(2, np.int32),
+            **{f"kv_k[{L}]": rng.integers(-5, 5, (1, 4, 1, 8)).astype(np.int8) for L in (0, 1)}}
+    got = interp.run(after, "decode", {p.value: data[p.state or p.role] for p in program.args}, {})
+    for p in program.results:
+        if p.state is not None:
+            want = data[p.state].copy()
+            want[..., 2] = 1
+            np.testing.assert_array_equal(got[p.value], want, err_msg=p.state)
+
+
+@pytest.mark.parametrize("case", ["mlx_host_work", "host_reads_hidden", "device_reads_an_integer_result"])
+def test_host_work_the_programs_cannot_hold_is_refused(case):
+    h, out = ir.Value("h", (1, 4, 1, 1), "fp32", "bc1s"), ir.Value("out", (1, 4, 1, 1), "fp32", "bc1s")
+    pos = ir.Value("pos", (), "int32")
+    if case == "mlx_host_work":
+        values = [h, out, pos, ir.Value("one", (), "int32", const={"inline": 1}), ir.Value("next", (), "int32")]
+        ops = [ir.Op("op0", "mlx.Add", ["pos", "one"], ["next"]), ir.Op("op1", "ne.mul", ["h", "h"], ["out"])]
+        message = "outside the step programs' host ops"
+    elif case == "host_reads_hidden":
+        values = [h, out, pos, ir.Value("mask", (1, 1, 1, 1), "fp16", "bc1s")]
+        ops = [ir.Op("op0", "host.row_mask", ["h"], ["mask"], {"chunk": 1}),
+               ir.Op("op1", "ne.mul", ["h", "h"], ["out"])]
+        message = "reads the hidden rows"
+    else:                                                  # an integer a host op makes, read on the device
+        values = [h, out, pos, ir.Value("logits", (1, 4), "fp32", const={"inline": [[0.0, 1.0, 0.0, 0.0]]}),
+                  ir.Value("ids", (1,), "int32")]
+        ops = [ir.Op("op0", "host.sample", ["logits"], ["ids"]), ir.Op("op1", "ne.mul", ["h", "ids"], ["out"])]
+        message = "reads an integer"
+    f = _block(values, ops, [ir.Port("h", "hidden"), ir.Port("pos", "position")], [ir.Port("out", "hidden_out")])
+    with pytest.raises(ValueError, match=message):
+        partition.run(_stack(f))
+
+
+def test_the_verifier_keeps_step_programs_to_host_ops_and_calls(traced):
+    after = partition.run(lowered(traced["decode/deep"][0]))
+    program = after.function("decode")
+    h = next(p.value for p in program.args if p.role == "hidden")
+    extra = ir.Value("h.extra", program.value_map()[h].shape, "fp32")
+    program.values.append(extra)
+    program.ops.append(ir.Op("extra", "ne.mul", [h, h], [extra.id]))
+    program.results.append(ir.Port(extra.id, "extra"))
+    assert any("holds host ops and calls alone" in p for p in ir.verify(after)), ir.verify(after)
+
+
+def test_entry_points_that_disagree_on_a_shared_state_are_refused(traced):
+    decode, prefill = lowered(traced["decode"][0]), lowered(traced["prefill"][0])
+    stage.shared_states({"decode": decode, "prefill": prefill})
+    prefill.states = [dataclasses.replace(s, scale=1.0) for s in prefill.states]
+    with pytest.raises(ValueError, match="disagree on the states they share"):
+        stage.shared_states({"decode": decode, "prefill": prefill})

@@ -1,8 +1,8 @@
 """Stage 3's IR half (02-workflow.md): each module of the workspace's traced/ through the passes into lowered/text/,
 under the same file name. A module takes PIPELINE in the fidelity mode, then P10 (a stack's segments and step program,
 the head's vocabulary shards and its program) and the device's precision, and must then pass the verifier, whose
-Neural Engine rules apply to it. lowered/ is built aside and replaces the old one only when the whole stage succeeds.
-The back end's packages (P11) are to come."""
+Neural Engine rules apply to it; the entry points must declare every state they share alike. lowered/ is built aside
+and replaces the old one only when the whole stage succeeds. The back end's packages (P11) are to come."""
 import pathlib
 import shutil
 from collections import Counter
@@ -37,7 +37,21 @@ def summary(module):
     return f"program {program.name}: {sum(calls.values())} calls ({'; '.join(parts)})"
 
 
-def lower(work, mode="exact", head_shards=8, periods=1, log=print):
+def shared_states(modules):
+    """ValueError unless the modules (by name) declare each state they share alike: entry points share its buffer, so
+    its shape, dtype and scale must agree."""
+    seen, problems = {}, []
+    for name, module in modules.items():
+        for s in module.states:
+            mine = (tuple(s.shape), s.dtype, s.scale)
+            if s.name in seen and seen[s.name][1] != mine:
+                problems.append(f"state {s.name}: {seen[s.name][0]} declares {seen[s.name][1]}, {name} {mine}")
+            seen.setdefault(s.name, (name, mine))
+    if problems:
+        raise ValueError("entry points disagree on the states they share: " + "; ".join(problems[:3]))
+
+
+def lower(work, mode="exact", head_shards=4, periods=1, log=print):
     """Stage 3's IR half for the workspace `work` in fidelity mode `mode`: the head in `head_shards` vocabulary
     shards, the stack in segments of `periods` schedule periods. Returns the IR files written."""
     work = pathlib.Path(work)
@@ -47,7 +61,7 @@ def lower(work, mode="exact", head_shards=8, periods=1, log=print):
         raise FileNotFoundError(f"{traced} holds no IR modules: run soliton trace first")
     out, partial = work / "lowered", work / "lowered.partial"
     shutil.rmtree(partial, ignore_errors=True)
-    written = []
+    written, lowered = [], {}
     try:
         (partial / COMPONENT).mkdir(parents=True)
         for path in files:
@@ -59,7 +73,9 @@ def lower(work, mode="exact", head_shards=8, periods=1, log=print):
                 raise ValueError(f"{path.name}: {e}") from None
             (partial / COMPONENT / path.name).write_text(ir.dumps(module))
             written.append(out / COMPONENT / path.name)
+            lowered[path.name] = module
             log(f"{path.name.removesuffix('.ir.json')}: {summary(module)}")
+        shared_states(lowered)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise

@@ -128,13 +128,15 @@ class WeightStore:
 
     def _float(self, name):
         raw = self.raw(name)
-        return bf16_to_fp32(raw) if self.tensors[name][1] == "BF16" else np.asarray(raw, np.float32)
+        return bf16_to_fp32(raw) if self.tensors[name][1] == "BF16" else np.array(raw, np.float32)
 
     def load(self, path):
-        """A parameter as the interpreter takes it: float32, or (codes, scales, biases) for an affine weight."""
+        """A parameter as the interpreter takes it: float32, or (codes, scales, biases) for an affine weight. The arrays
+        own their memory: a memory map left alive would hold a file descriptor open, and a process that binds weights
+        many times would run out of them."""
         parts = self._parts(path)
         if len(parts) > 1:
-            return (np.asarray(self.raw(parts[0])), *(self._float(name) for name in parts[1:]))
+            return (np.array(self.raw(parts[0])), *(self._float(name) for name in parts[1:]))
         return self._float(path)
 
     def bind(self, module):

@@ -94,3 +94,14 @@ def test_the_interpreter_runs_on_the_stores_weights(checkpoint):
     x, window, state = (rng.standard_normal(s).astype(np.float32) for s in ((1, 1, 64), (1, 3, 96), (1, 4, 16, 16)))
     out = interp.run(module, "block_linear", {"v0": x, "v1": window, "v2": state}, store.bind(module))
     assert all(np.isfinite(a).all() for a in out.values())
+
+
+def test_loaded_weights_hold_no_file_open(checkpoint):
+    """A memory-mapped array keeps its file descriptor: loading every weight, as bind() does, must leave none open,
+    or a process that binds many modules runs out of descriptors (EMFILE; Core ML then crashed loading a model)."""
+    import os
+
+    store = ir.WeightStore(checkpoint[0])
+    before = len(os.listdir("/dev/fd"))
+    held = [store.load(p) for p in sorted(store.tensors) if p.endswith(".weight")]
+    assert held and len(os.listdir("/dev/fd")) <= before
