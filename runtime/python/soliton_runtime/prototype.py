@@ -6,9 +6,13 @@ tokens and parity runs.
   compiler's interpreter does (the vocabulary below, each contract-tested against the interpreter's reference).
 - A session holds the persistent states: the KV caches and any state a function takes as an input are host buffers,
   updated in place by the KV stores; the conv and recurrent states live in the MLStates. It prefills a prompt in
-  chunks of its prefill program, then decodes token by token, never interleaving the two (EXP-0035); functions that
-  load on demand (prefill) load when first called and are released once the prefill is done (ADR-031).
+  chunks of its prefill program, then decodes token by token, never interleaving the two (EXP-0035).
+- The runtime holds one entry point's functions at a time: each function's weights are wired apart from its package
+  siblings', and the 27B's decode and prefill functions do not fit in 24 GB together (EXP-0036). A step program's run
+  first releases every loaded function it does not call; the eager functions (decode) load at start, the others when
+  first called, and each set loads again once the other has run.
 - The embedding table is memory-mapped and dequantized one row at a time."""
+import gc
 import json
 import pathlib
 import struct
@@ -176,7 +180,7 @@ def sampler(temperature=1.0, top_p=1.0, top_k=0, seed=0):
 
 class Runtime:
     """A bundle's component loaded for Core ML on `units` ("cpu_and_ne" or "cpu_only"): its eager functions now, the
-    others when first called."""
+    others when first called; `hold` releases what a step program does not call."""
 
     def __init__(self, path, units="cpu_and_ne", component="text"):
         self.bundle = Bundle(path)
@@ -203,10 +207,13 @@ class Runtime:
             self.models[key] = ct.models.CompiledMLModel(str(compiled), self.units, function_name=f["name"])
         return self.models[key]
 
-    def release(self):
-        """Drop the functions that load on demand (ADR-031: only decode functions stay resident)."""
-        for key in [k for k in self.models if self.functions[k]["load"] == "on_demand"]:
+    def hold(self, keys):
+        """Release every loaded function but `keys`, giving back the memory its weights wired."""
+        released = [k for k in self.models if k not in keys]
+        for key in released:
             del self.models[key]
+        if released:
+            gc.collect()
 
 
 def _bindings(value):
@@ -239,7 +246,9 @@ class Session:
         return self.mlstates[package]
 
     def run(self, name, inputs):
-        """One run of step program `name` on the session's inputs; returns its bindings."""
+        """One run of step program `name` on the session's inputs, the runtime holding only the functions it calls;
+        returns its bindings."""
+        self.runtime.hold({s["function"] for s in self.programs[name] if s["op"] == "predict"})
         bindings = {**self.persistent, **inputs}
         for step in self.programs[name]:
             if step["op"] == "predict":
@@ -259,8 +268,7 @@ class Session:
         return {b: out[n] for n, b in step["out"].items()}
 
     def prefill(self, ids):
-        """Every token of `ids` into the states, in chunks of the prefill program (by decode steps without one);
-        then the on-demand functions are released."""
+        """Every token of `ids` into the states, in chunks of the prefill program (by decode steps without one)."""
         name = f"prefill_t{self.capacity}"
         if name not in self.programs:
             for token in ids:
@@ -274,7 +282,6 @@ class Session:
             self.run(name, {"tokens": tokens, "position": np.array(self.position, np.int32),
                             "lengths": np.array([len(part)], np.int32)})
             self.position += len(part)
-        self.runtime.release()
 
     def decode(self, token):
         """One decode step of `token` at the session's position: (logits (V,), the next token)."""

@@ -129,7 +129,7 @@ def test_the_step_programs_give_mlxs_logits_when_the_interpreter_runs_each_call(
 def test_core_ml_runs_the_bundle_within_fp16s_error(tiny, prefill):
     """On Core ML's CPU, with the chunked prefill or decoding token by token: every step within 1e-1 of MLX in float32
     (with every value rounded to its declared fp16, the interpreter is 4e-2 off here, Core ML 7e-2), the argmax MLX's
-    wherever that error cannot change it; the functions that load on demand are released after the prefill."""
+    wherever that error cannot change it; after decoding, only decode's functions are loaded."""
     path, _, model = tiny
     runtime = prototype.Runtime(path, "cpu_only")
     session = prototype.Session(runtime)
@@ -140,6 +140,31 @@ def test_core_ml_runs_the_bundle_within_fp16s_error(tiny, prefill):
     assert max(errs) < 1e-1 and all(a or m < 2 * e for a, m, e in zip(agree, margins, errs, strict=True)), \
         (errs, agree, margins)
     assert {runtime.functions[k]["load"] for k in runtime.models} == {"eager"}
+
+
+def test_a_session_holds_one_entry_points_functions_at_a_time(tiny):
+    """While the prefill runs, no decode function or head shard is loaded, and while decode runs no prefill function:
+    each function wires its own copy of its weights, and the 27B's two entry points do not fit together (EXP-0036);
+    each entry point's functions load again after the other's ran."""
+    path, _, _ = tiny
+    runtime = prototype.Runtime(path, "cpu_only")
+    loaded = []
+
+    class Watched(prototype.Session):
+        def predict(self, step, bindings):
+            out = super().predict(step, bindings)
+            loaded.append((step["function"], set(self.runtime.models)))
+            return out
+
+    session = Watched(runtime)
+    session.generate(PROMPT, 2)
+    session.prefill(PROMPT[:3])
+    session.decode(PROMPT[3])
+    prefill = {k for k in runtime.functions if runtime.functions[k]["load"] == "on_demand"}
+    assert prefill and {f for f, _ in loaded} == set(runtime.functions)
+    for function, models in loaded:
+        assert models <= prefill if function in prefill else not models & prefill, (function, models)
+    assert [f in prefill for f, _ in loaded] == [True] * 2 + [False] * 10 + [True] + [False] * 5
 
 
 def test_generation_stops_and_the_kv_capacity_bounds_a_session(tiny):
