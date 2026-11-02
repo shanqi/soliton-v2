@@ -1,0 +1,163 @@
+"""P7 `lower_attention` with P8 `realize_state` for KV caches in the `readonly_io` pattern (05-ir-and-passes.md,
+06-state.md, M0's graphs in EXP-0017). After P6, a full-attention block writes its new K and V into the cache at the
+position (`soliton.kv_write`) and attends over the whole capacity with the traced mask; this pass makes the cache a
+host-owned (1, kvh·hd, 1, T) input read in place, as the Neural Engine wants it:
+
+- scores over [cache (T) ; new keys (S)], grouped by KV head as (1, kvh, keys, rep·S) so the cache needs no copy;
+- the mask (1, T + S, 1, S) at −40000 built by `host.make_mask(offset[, length])`, softmax over the keys;
+- the output regrouped into heads (1, H, hd, S) and, through the traced transpose and reshape, rows (1, H·hd, 1, S);
+- the new K and V (1, kvh·hd, 1, S) written by `host.kv_store`, which skips padded columns, as the next cache.
+
+A prefill block gains mlx-lm's `lengths` input, which the traced mask had encoded. The traced mask input goes. The
+pass computes what the traced graph does on every real row and every cache column the host keeps, for masks the host
+builds from the position: padded rows' outputs and columns are not used (06-state.md)."""
+from soliton import ir
+
+from .rewrite import Graph, consistent, stamp, substitute
+
+PASS = "P7"
+
+
+class Attention:
+    def __init__(self, f):
+        self.f, self.g = f, Graph(f)
+        self.values, self.ops, self.n = dict(self.g.values), [], 0
+        self.ports, self.result_ports, self.dropped = {}, {}, set()
+
+    def new(self, shape, dtype, layout, hint):
+        self.n += 1
+        v = ir.Value(f"{hint}.p7.{self.n}", tuple(shape), dtype, layout)
+        self.values[v.id] = v
+        return v.id
+
+    def one(self, kind, operands, attrs, origin, layout="bc1s"):
+        ((shape, dtype),) = ir.infer(kind, [self.values[o] for o in operands], attrs)
+        out = self.new(shape, dtype, layout, origin.id)
+        self.ops.append(stamp(ir.Op(f"{origin.id}.p7.{self.n}", kind, list(operands), [out], attrs,
+                                    {"params": origin.provenance.get("params", []),
+                                     "passes": list(origin.provenance.get("passes", []))}), PASS))
+        return out
+
+    def const(self, x, dtype, origin):
+        self.n += 1
+        v = ir.Value(f"{origin.id}.p7c.{self.n}", (), dtype, const={"inline": x})
+        self.values[v.id] = v
+        return v.id
+
+    def bc_of(self, std):
+        """The (1, heads, hd, S) value P6 bridged a per-head standard value back from, or None."""
+        op = self.g.producer.get(std)
+        if op is not None and op.kind == "ne.transpose" and list(op.attrs["perm"]) == [0, 1, 3, 2]:
+            return op.operands[0]
+        return None
+
+    def cache(self, write):
+        """The C1T cache argument replacing the standard cache that kv_write writes; returns (c1t, kvh, hd, T)."""
+        arg = write.operands[0]
+        if arg not in self.ports:
+            _, kvh, t, hd = self.values[arg].shape
+            c1t = self.new((1, kvh * hd, 1, t), self.values[arg].dtype, "bc1s", arg)
+            self.ports[arg] = c1t
+        _, kvh, t, hd = self.values[arg].shape
+        return self.ports[arg], kvh, hd, t
+
+    def lower(self, att, position, lengths):
+        g, origin = self.g, att
+        q_std, k_cache_std, v_cache_std, mask = att.operands
+        writes = [g.producer.get(k_cache_std), g.producer.get(v_cache_std)]
+        if att.attrs.get("mask") != "array" or g.values[mask].shape[:2] != (1, 1) or any(
+                w is None or w.kind != "soliton.kv_write" or w.operands[2] != position for w in writes):
+            return False
+        q, k_new, v_new = self.bc_of(q_std), self.bc_of(writes[0].operands[1]), self.bc_of(writes[1].operands[1])
+        if None in (q, k_new, v_new):
+            return False
+        (kc, kvh, hd, t), (vc, *_) = self.cache(writes[0]), self.cache(writes[1])
+        _, heads, _, s = self.values[q].shape
+        rep, dtype = heads // kvh, self.values[q].dtype
+        grouped = self.one("ne.reshape", [q], {"shape": [kvh, rep, hd, s]}, origin, "bc1s_heads")
+        grouped = self.one("ne.transpose", [grouped], {"perm": [0, 2, 1, 3]}, origin, "bc1s_heads")
+        grouped = self.one("ne.reshape", [grouped], {"shape": [1, kvh, hd, rep * s]}, origin, "bc1s_heads")
+        grouped = self.one("ne.mul", [grouped, self.const(att.attrs["scale"], dtype, origin)], {}, origin,
+                           "bc1s_heads")
+        k_cache = self.one("ne.reshape", [kc], {"shape": [1, kvh, hd, t]}, origin, "bc1s_heads")
+        v_cache = self.one("ne.reshape", [vc], {"shape": [1, kvh, hd, t]}, origin, "bc1s_heads")
+        scores = self.one("ne.concat", [self.one("ne.matmul", [k_cache, grouped], {"transpose_x": True}, origin),
+                                        self.one("ne.matmul", [k_new, grouped], {"transpose_x": True}, origin)],
+                          {"axis": 2}, origin)
+        masked = self.mask(position, lengths, t, s, rep, dtype, origin)
+        p = self.one("ne.softmax", [self.one("ne.add", [scores, masked], {}, origin)], {"axis": 2}, origin)
+        width = rep * s
+        old = self.one("ne.slice", [p], {"begin": [0, 0, 0, 0], "end": [1, kvh, t, width]}, origin)
+        new = self.one("ne.slice", [p], {"begin": [0, 0, t, 0], "end": [1, kvh, t + s, width]}, origin)
+        out = self.one("ne.add", [self.one("ne.matmul", [v_cache, old], {}, origin),
+                                  self.one("ne.matmul", [v_new, new], {}, origin)], {}, origin)
+        out = self.one("ne.reshape", [out], {"shape": [kvh, hd, rep, s]}, origin, "bc1s_heads")
+        out = self.one("ne.transpose", [out], {"perm": [0, 2, 1, 3]}, origin, "bc1s_heads")
+        heads_out = self.one("ne.reshape", [out], {"shape": [1, heads, hd, s]}, origin, "bc1s_heads")
+        self.ops.append(stamp(ir.Op(f"{att.id}.std", "ne.transpose", [heads_out], att.results, {"perm": [0, 1, 3, 2]},
+                                    {"params": [], "passes": []}), PASS))
+        for write, cache, new_rows in ((writes[0], kc, k_new), (writes[1], vc, v_new)):
+            columns = self.one("ne.reshape", [new_rows], {"shape": [1, kvh * hd, 1, s]}, write)
+            stored = self.one("host.kv_store", [cache, columns, position, *([lengths] if lengths else [])], {}, write)
+            self.result_ports[write.results[0]] = stored
+            self.dropped.add(write.id)
+        self.dropped.add(mask)
+        return True
+
+    def mask(self, position, lengths, t, s, rep, dtype, origin):
+        attrs = {"capacity": t, "chunk": s, "pattern": "readonly_io", "dtype": dtype}
+        built = self.one("host.make_mask", [position, *([lengths] if lengths else [])], attrs, origin)
+        keys = self.one("ne.reshape", [built], {"shape": [1, 1, t + s, s]}, origin)
+        return keys if rep == 1 else self.one("ne.concat", [keys] * rep, {"axis": 3}, origin)
+
+    def run(self):
+        f = self.f
+        position = next((p.value for p in f.args if p.role == "position"), None)
+        attentions = [op for op in f.ops if op.kind == "soliton.attention"]
+        if position is None or not attentions:
+            return f, None
+        S = self.values[attentions[0].operands[0]].shape[2]
+        lengths = next((p.value for p in f.args if p.role == "lengths"), None)
+        added = None
+        if S > 1 and lengths is None:
+            lengths = added = self.new((1,), "int32", "std", "lengths")
+        lowered = {}
+        for op in f.ops:
+            if op.kind == "soliton.attention" and self.lower(op, position, lengths):
+                lowered[op.id] = True
+                continue
+            if op.id in self.dropped:
+                continue
+            self.ops.append(op)
+        if not lowered:
+            return f, None
+        self.ops = [op for op in self.ops if op.id not in self.dropped]
+        args = []
+        for p in f.args:
+            if p.value in self.dropped:
+                continue
+            args.append(ir.Port(self.ports.get(p.value, p.value), p.role, p.state))
+            if p.role == "position" and added:
+                args.append(ir.Port(added, "lengths"))
+        results = [ir.Port(self.result_ports.get(p.value, p.value), p.role, p.state) for p in f.results]
+        out = ir.Function(f.name, f.entry, args, results, f.states, list(self.values.values()), self.ops, f.regions)
+        decls = {p.state: self.values[p.value] for p in args if p.state is not None and p.value in self.ports.values()}
+        return substitute(out, out.ops, {}), decls
+
+
+def run(module):
+    """P7 and the KV part of P8 over every function of the module; every block's KV states become C1T host buffers,
+    the shape its template's function now declares."""
+    references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
+    functions, shapes = [], {}
+    for f in module.functions:
+        if f.name in references:
+            functions.append(f)
+            continue
+        g, changed = Attention(f).run()
+        functions.append(g)
+        shapes.update({name.split("[")[0]: tuple(v.shape) for name, v in (changed or {}).items()})
+    states = [ir.StateDecl(s.name, s.kind, shapes.get(s.name.split("[")[0], tuple(s.shape)), s.dtype, s.capacity,
+                           s.update) for s in module.states]
+    out = ir.Module(module.stage, module.metadata, module.functions, module.weights, states, module.templates)
+    return consistent(out, functions)
