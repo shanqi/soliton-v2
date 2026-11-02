@@ -155,6 +155,60 @@ def _types(op, values, functions, where, problems):
                 problems.append(f"{what}: its {side} {mine} differ from reference function {ref.name}'s {refs}")
 
 
+def _view_problem(v, ref):
+    """Why constant v's declared shape and dtype are not what its views make of its weight's stored array, or None:
+    `rows` within the stored rows, then the whole affine codes (uint32), an `exact` part, or a dense array transposed
+    by `perm` and given unit axes."""
+    stored = list(ref.shape)
+    fmt = ref.source_format
+    if "rows" in v.const:
+        lo, hi = v.const["rows"]
+        if not 0 <= lo < hi <= stored[0]:
+            return f"takes rows [{lo}, {hi}) of {ref.id}, which has {stored[0]}"
+        stored[0] = hi - lo
+    affine = fmt.get("kind") == "affine"
+    if "exact" in v.const:
+        if not affine:
+            return f"is an exact {v.const['exact']} view of {ref.id}, which is not an MLX affine weight"
+        bits, g = fmt["bits"], fmt["group_size"]
+        groups = stored[1] * 32 // bits // g
+        if v.const["exact"] == "codes":
+            want, dtype = (groups * stored[0], g, 1, 1), f"int{bits}"
+        else:
+            want, dtype = (stored[0], groups, 1, 1), None
+        if tuple(v.shape) != want or (dtype and v.dtype != dtype):
+            return f"is declared {v.dtype} {list(v.shape)}; the exact {v.const['exact']} view of {ref.id} is " \
+                   f"{dtype or 'float'} {list(want)}"
+        return None
+    if affine and v.dtype == "uint32":
+        return None if list(v.shape) == stored else f"reads {ref.id}'s codes as {list(v.shape)}; they are {stored}"
+    if affine:                                          # decoded to the dense matrix it stands for (P5's fp16 mode)
+        stored = [stored[0], stored[1] * 32 // fmt["bits"]]
+    if "perm" in v.const:
+        if sorted(v.const["perm"]) != list(range(len(stored))):
+            return f"declares perm {v.const['perm']} for {ref.id}'s {len(stored)} axes"
+        stored = [stored[a] for a in v.const["perm"]]
+    if [d for d in stored if d != 1] != [d for d in v.shape if d != 1]:
+        return f"is declared {list(v.shape)}, which no unit axes make of {ref.id}'s {stored}"
+    return None
+
+
+def _calls(module, functions, problems):
+    """A step program's calls name a function, and an instance exactly when the function is a template's."""
+    templates = {t.function: {i.name for i in t.instances} for t in module.templates}
+    for f in module.functions:
+        for op in f.ops:
+            if op.kind != "host.predict":
+                continue
+            callee, instance = op.attrs.get("function"), op.attrs.get("instance")
+            if callee in templates and instance not in templates[callee]:
+                problems.append(f"function {f.name}: op {op.id} calls template function {callee} for "
+                                f"{'no instance' if instance is None else f'unknown instance {instance!r}'}")
+            elif callee not in templates and instance is not None:
+                problems.append(f"function {f.name}: op {op.id} calls {callee}, which no template has, for instance "
+                                f"{instance!r}")
+
+
 def _formats(op, values, weights, where, problems):
     """An op that reads MLX affine weights with its own bits and group size attrs must read them as they are stored."""
     if "bits" not in op.attrs and "group_size" not in op.attrs:
@@ -213,6 +267,8 @@ def _function(f, module_weights, module_states, functions, stage, problems):
             problems.append(f"{where}: value {v.id} has a shape that is not static: {list(v.shape)}")
         if v.weight is not None and v.weight not in module_weights:
             problems.append(f"{where}: constant {v.id} is bound to unknown weight {v.weight}")
+        elif v.weight is not None and (why := _view_problem(v, module_weights[v.weight])):
+            problems.append(f"{where}: constant {v.id} {why}")
         if (v.const or {}).get("inline") is not None and all(isinstance(d, int) for d in v.shape):
             try:
                 data_shape = np.shape(v.const["inline"])
@@ -326,6 +382,7 @@ def verify(module):
     for f in module.functions:
         _function(f, weights, states, functions, module.stage, problems)
     _templates(module, functions, weights, problems)
+    _calls(module, functions, problems)
     return problems
 
 

@@ -13,10 +13,10 @@ def raised(module):
     return hoist.run(raising.run(canonicalize.run(module)))
 
 
-@pytest.mark.parametrize("entry", ["decode", "prefill", "decode/bf16", "prefill/gdn"])
+@pytest.mark.parametrize("entry", ["decode", "prefill", "decode/bf16", "prefill/bf16", "prefill/gdn"])
 def test_the_scaled_recurrence_computes_the_same_function(traced, entry):
-    """Within 1e-6 of each result's largest value (float32 rounding only: the scale is a power of two), with the
-    recurrent state passed in and returned as c·S; the conv window does not change."""
+    """Exactly (the scale is a power of two), with the recurrent state passed in and returned as c·S; the conv window
+    does not change."""
     c = numerics.V_SCALE
     before = raised(traced[entry][0])
     after = numerics.run(before)
@@ -34,8 +34,7 @@ def test_the_scaled_recurrence_computes_the_same_function(traced, entry):
         theirs = interp.run(after, "block_linear", scaled, weights, instance=inst.name)
         for p in f.results:
             a, b = mine[p.value], theirs[p.value] / (c if p.role == "recurrent_out" else 1.0)
-            np.testing.assert_allclose(b, a, rtol=0, atol=1e-6 * float(np.abs(a).max()),
-                                       err_msg=f"{inst.name} {p.role}")
+            np.testing.assert_array_equal(b, a, err_msg=f"{inst.name} {p.role}")
 
 
 def test_the_rewrite_scales_v_and_the_norms_epsilon(traced):
@@ -62,3 +61,32 @@ def test_a_recurrence_whose_output_has_another_reader_is_not_scaled(traced):
     module = ir.Module(before.stage, before.metadata, [g if x.name == f.name else x for x in before.functions],
                        before.weights, before.states, before.templates)
     assert numerics.run(module).function("block_linear").ops == g.ops
+
+
+def test_the_scale_is_recorded_on_every_blocks_state_at_every_entry_point(traced):
+    """Decode and prefill scale alike, so the buffers they share hold the same c·S; the conv window keeps 1."""
+    for entry in ("decode", "prefill"):
+        after = numerics.run(raised(traced[entry][0]))
+        scales = {s.name: s.scale for s in after.states}
+        assert {n: v for n, v in scales.items() if n.startswith("recurrent")} == {
+            f"recurrent[{i}]": numerics.V_SCALE for i in range(3)}
+        assert all(v == 1.0 for n, v in scales.items() if not n.startswith("recurrent"))
+        assert ir.loads(ir.dumps(after)).states == after.states
+
+
+@pytest.mark.parametrize("which", ["old", "next"])
+def test_a_state_another_op_reads_is_not_scaled(traced, which):
+    """Another reader of the old state, or of the next one, would see c·S: the recurrence keeps its scale of 1."""
+    before = raised(traced["decode"][0])
+    f = before.function("block_linear")
+    (delta,) = [op for op in f.ops if op.kind == "soliton.gated_delta"]
+    state = delta.operands[7] if which == "old" else delta.results[1]
+    v = f.value_map()[state]
+    extra = ir.Value(f"{state}.extra", v.shape, v.dtype)
+    g = ir.Function(f.name, f.entry, f.args, [*f.results, ir.Port(extra.id, "extra")], f.states, [*f.values, extra],
+                    [*f.ops, ir.Op("extra.op", "mlx.Abs", [state], [extra.id])], f.regions)
+    module = ir.Module(before.stage, before.metadata, [g if x.name == f.name else x for x in before.functions],
+                       before.weights, before.states, before.templates)
+    after = numerics.run(module)
+    assert after.function("block_linear").ops == g.ops
+    assert all(s.scale == 1.0 for s in after.states)

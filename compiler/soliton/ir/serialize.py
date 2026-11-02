@@ -56,7 +56,8 @@ def to_dict(module):
             "weights": [{"id": w.id, "path": w.path, "shape": list(w.shape), "source_format": w.source_format,
                          "target_encoding": w.target_encoding, "content_hash": w.content_hash} for w in module.weights],
             "states": [{"name": s.name, "kind": s.kind, "shape": list(s.shape), "dtype": s.dtype,
-                        "capacity": s.capacity, "update": s.update} for s in module.states],
+                        "capacity": s.capacity, "update": s.update, **({"scale": s.scale} if s.scale != 1.0 else {})}
+                       for s in module.states],
             "templates": [{"name": t.name, "structural_hash": t.structural_hash, "function": t.function,
                            "weight_slots": list(t.weight_slots),
                            "instances": [{"name": i.name, "bindings": dict(i.bindings)} for i in t.instances]}
@@ -84,7 +85,8 @@ def from_dict(d):
     return Module(stage=d["stage"], metadata=d["metadata"], functions=[_function(f) for f in d["functions"]],
                   weights=[WeightRef(w["id"], w["path"], tuple(w["shape"]), w["source_format"], w["target_encoding"],
                                      w["content_hash"]) for w in d["weights"]],
-                  states=[StateDecl(s["name"], s["kind"], tuple(s["shape"]), s["dtype"], s["capacity"], s["update"])
+                  states=[StateDecl(s["name"], s["kind"], tuple(s["shape"]), s["dtype"], s["capacity"], s["update"],
+                                    s.get("scale", 1.0))
                           for s in d["states"]],
                   templates=[Template(t["name"], t["structural_hash"], t["function"], list(t["weight_slots"]),
                                       [Instance(i["name"], dict(i["bindings"])) for i in t["instances"]])

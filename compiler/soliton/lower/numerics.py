@@ -3,10 +3,13 @@ is lowered, without changing what it computes.
 
 A Gated DeltaNet recurrence whose output feeds nothing but a gated RMSNorm (through moves) takes its v times a power
 of two c, 2^8 unless asked otherwise, and the norm's ε times c². The recurrence is linear in (v, state), so its output
-and its next state scale by c, and the norm returns the same values; the recurrent state then holds c·S. The Neural
-Engine flushes fp16 subnormals (below 2^-14) to zero, where fast-decaying heads' states and outputs otherwise sit
-(EXP-0017, EXP-0021). Powers of two scale exactly, so the check is exact up to float32 rounding, the states compared
-through c."""
+and its next state scale by c, and the norm returns the same values; the recurrent state then holds c·S, which its
+StateDecl records as its `scale`, for every block of the template. A recurrence whose state another op reads, before or
+after, keeps its scale of 1. The Neural Engine flushes fp16 subnormals (below 2^-14) to zero, where fast-decaying heads'
+states and outputs otherwise sit (EXP-0017, EXP-0021). Powers of two scale exactly, so the check is exact, the states
+compared through c."""
+import dataclasses
+
 from soliton import ir
 
 from .rewrite import Graph, consistent, stamp, substitute
@@ -30,14 +33,23 @@ def _norm_of(g, v):
         v = op.results[0]
 
 
+def _state_alone(g, op):
+    """Whether op's state argument is read by op alone, and its next state by nothing but the result that writes it."""
+    state, nxt = op.operands[7], op.results[1]
+    name = next((p.state for p in g.f.args if p.value == state and p.state is not None), None)
+    return name is not None and g.readers.get(state) == [op] and not g.readers.get(nxt) and \
+        [p.state for p in g.f.results if p.value == nxt] == [name]
+
+
 def run_function(f, scale):
+    """f rewritten, and the state names (its ports') that now hold scale times their state."""
     g = Graph(f)
-    states = {p.value for p in f.args if p.state is not None}
-    values, ops, norms = list(f.values), [], {}
+    values, ops, norms, states = list(f.values), [], {}, []
     for op in f.ops:
-        if op.kind == "soliton.gated_delta" and scale != 1.0 and op.operands[7] in states:
+        if op.kind == "soliton.gated_delta" and scale != 1.0 and _state_alone(g, op):
             norm = _norm_of(g, op.results[0])
             if norm is not None:
+                states.append(next(p.state for p in f.args if p.value == op.operands[7]))
                 v = g.values[op.operands[2]]
                 c = ir.Value(f"{op.id}:v_scale", (), v.dtype, const={"inline": scale})
                 scaled = ir.Value(f"{op.id}:v_scaled", tuple(v.shape), v.dtype, v.layout)
@@ -52,10 +64,26 @@ def run_function(f, scale):
             attrs = {**op.attrs, "eps": op.attrs["eps"] * norms[op.id]}
             op = stamp(ir.Op(op.id, op.kind, op.operands, op.results, attrs, op.provenance, op.composite), PASS)
         ops.append(op)
-    return substitute(ir.Function(f.name, f.entry, f.args, f.results, f.states, values, ops, f.regions), ops, {})
+    return substitute(ir.Function(f.name, f.entry, f.args, f.results, f.states, values, ops, f.regions), ops,
+                      {}), states
 
 
 def run(module, v_scale=V_SCALE):
-    """P4 over every function of the module but the composites' reference functions."""
+    """P4 over every function of the module but the composites' reference functions; the scaled states, for each
+    instance of a template, record the scale."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
-    return consistent(module, [f if f.name in references else run_function(f, v_scale) for f in module.functions])
+    functions, scales = [], {}
+    for f in module.functions:
+        if f.name in references:
+            functions.append(f)
+            continue
+        g, scaled = run_function(f, v_scale)
+        functions.append(g)
+        template = next((t for t in module.templates if t.function == f.name), None)
+        blocks = [i.name.removeprefix("layer") for i in template.instances] if template else [None]
+        for state in scaled:
+            base = state.split("[")[0]
+            scales.update({state if j is None else f"{base}[{j}]": v_scale for j in blocks})
+    out = consistent(module, functions)
+    out.states = [dataclasses.replace(s, scale=s.scale * scales.get(s.name, 1.0)) for s in out.states]
+    return out

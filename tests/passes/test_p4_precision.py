@@ -75,3 +75,31 @@ def test_a_called_function_with_work_off_the_neural_engine_is_refused():
                        [ir.Op("call0", "host.predict", ["h"], ["o"], {"function": "seg"})])
     with pytest.raises(ValueError, match="mlx.Exp remain"):
         precision.run(ir.Module("lowered", {}, [call, f]))
+
+
+def test_eight_decode_steps_with_slow_decays_stay_within_budget(traced):
+    """The state carried through eight steps of the 8-block stack, its heads decaying slowly (exp(A_log) from 1e-4 to
+    1e-2, so the old state matters at every step): the fp16 program's hidden rows and states stay within the budget."""
+    before = partitioned(traced["decode/deep"][0], "fp16")
+    after = precision.run(before)
+    weights = P5.bind(before, store(traced, "decode/deep"))
+    weights = {w: np.log(np.geomspace(1e-4, 1e-2, np.size(x))).reshape(np.shape(x)).astype(np.float32)
+               if w.endswith("A_log") else x for w, x in weights.items()}
+    f, g = before.functions[0], after.functions[0]
+    rng = np.random.default_rng(5)
+    data = inputs(f, rng)
+    states = {p.state: data[p.value] * 0 for p in f.args if p.state is not None}      # a fresh session
+    mine, theirs = dict(states), dict(states)
+    for step in range(8):
+        hidden = (rng.standard_normal(f.value_map()[f.args[0].value].shape) * 0.5).astype(np.float32)
+        position = np.array(step, np.int32)
+        a = interp.run(before, f.name, {p.value: hidden if p.role == "hidden" else position if p.role == "position"
+                                        else mine[p.state] for p in f.args}, weights)
+        b = interp.run(after, g.name, {q.value: hidden if q.role == "hidden" else position if q.role == "position"
+                                       else theirs[q.state] for q in g.args}, weights, rounding="declared")
+        mine = {p.state: a[p.value] for p in f.results if p.state is not None}
+        theirs = {q.state: b[q.value] for q in g.results if q.state is not None}
+        h, k = a[f.results[0].value], b[g.results[0].value]
+        assert float(np.abs(h - k).max() / np.abs(h).max()) <= BUDGET, f"step {step}"
+    for name, x in mine.items():
+        assert float(np.abs(x - theirs[name]).max() / np.abs(x).max()) <= BUDGET, name

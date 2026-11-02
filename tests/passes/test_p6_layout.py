@@ -168,3 +168,54 @@ def test_the_decomposition_holds_for_each_affine_format(bits, group):
     np.testing.assert_allclose(got, want, rtol=0, atol=1e-5 * float(np.abs(want).max()))
     kinds = Counter(op.kind for op in g.ops)
     assert kinds["ne.grouped_conv1x1"] == 1 and kinds["ne.conv1x1"] == 1, kinds
+
+
+@pytest.mark.parametrize("entry", ["decode/mixed", "prefill/mixed", "head/mixed"])
+def test_exact_mode_takes_each_layers_own_bits_and_group_size(traced, entry):
+    """8-bit down projections in groups of 128 and an 8-bit LM head in groups of 32 beside 4-bit group-64 layers: each
+    projection's decomposition reads its own format, within 5e-6 of the dequantized reference."""
+    module, _ = traced[entry]
+    before = lowered(module, "exact")
+    after = layout.run(before)
+    assert ir.verify(after) == [], ir.verify(after)[:5]
+    weights = P5.bind(before, traced["store/mixed"])
+    rng = np.random.default_rng(0)
+    for name, instance in runs(before):
+        f, g = before.function(name), after.function(name)
+        inputs = random_inputs(f, rng)
+        gv = g.value_map()
+        mine = interp.run(before, name, inputs, weights, instance=instance)
+        theirs = interp.run(after, name, {q.value: to_port(inputs[p.value], gv[q.value])
+                                          for p, q in zip(f.args, g.args, strict=True)}, weights, instance=instance)
+        for p, q in zip(f.results, g.results, strict=True):
+            a, b = mine[p.value], from_port(theirs[q.value], gv[q.value])
+            np.testing.assert_allclose(b, a, rtol=0, atol=5e-6 * float(np.abs(a).max()), err_msg=f"{name} {p.role}")
+    kernels = {(v.dtype, v.shape[1]) for f in after.functions for v in f.values
+               if (v.const or {}).get("exact") == "codes"}                     # (storage, group size)
+    assert kernels == ({("int8", 32)} if entry.startswith("head") else {("int8", 128), ("int4", 64)}), kernels
+
+
+def test_the_verifier_checks_each_weight_view_against_its_stored_array():
+    """A view's declared shape and dtype must be what its rows, exact part, perm and unit axes make of the stored
+    array."""
+    affine = {"kind": "affine", "bits": 4, "group_size": 64}
+
+    def module(*consts):
+        values = [ir.Value(f"c{i}", shape, dtype, "bc1s", None, const)
+                  for i, (shape, dtype, const) in enumerate(consts)]
+        f = ir.Function("f", "block", [], [ir.Port(v.id, f"r{i}") for i, v in enumerate(values)], [], values, [])
+        refs = [ir.WeightRef("w", "w", (8, 16), affine, "exact", "sha256:" + "0" * 64),
+                ir.WeightRef("d", "d", (6, 4), {"kind": "fp32"}, "fp16", "sha256:" + "0" * 64)]
+        return ir.verify(ir.Module("lowered", {}, [f], refs))
+    good = [((2 * 8, 64, 1, 1), "int4", {"weight": "w", "exact": "codes"}),
+            ((8, 2, 1, 1), "fp16", {"weight": "w", "exact": "bias"}),
+            ((2 * 3, 64, 1, 1), "int4", {"weight": "w", "rows": [5, 8], "exact": "codes"}),
+            ((4, 6, 1, 1), "fp16", {"weight": "d", "perm": [1, 0]}), ((8, 16), "uint32", {"weight": "w"})]
+    assert module(*good) == []
+    for bad, message in [(((8, 64, 1, 1), "int4", {"weight": "w", "exact": "codes"}), "exact codes view"),
+                         (((2 * 8, 64, 1, 1), "int8", {"weight": "w", "exact": "codes"}), "exact codes view"),
+                         (((3, 2, 1, 1), "fp16", {"weight": "w", "rows": [6, 9], "exact": "bias"}), "takes rows"),
+                         (((6, 4, 1, 1), "fp16", {"weight": "d", "perm": [1, 0]}), "no unit axes make"),
+                         (((8, 2, 1, 1), "fp16", {"weight": "d", "exact": "bias"}), "not an MLX affine weight")]:
+        problems = module(bad)
+        assert any(message in p for p in problems), (bad, problems)

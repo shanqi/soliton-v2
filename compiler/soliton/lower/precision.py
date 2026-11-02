@@ -7,6 +7,8 @@ anything but `ne.*` ops is refused, naming the ops.
 Calibration's part of P4 (residual-range checks, scales that keep fast-decaying heads out of fp16's subnormal band,
 ADR-026) is to come. The check is a budget: the interpreter rounding every value to its declared dtype, fp16 with
 subnormals flushed as the Neural Engine flushes them, against the float32 module."""
+import dataclasses
+
 from soliton import ir
 
 from .rewrite import stamp, substitute
@@ -74,6 +76,5 @@ def run(module):
     callees = {f.name: device(f) for f in module.functions if f.name in called}
     functions = [callees.get(f.name) or (program(f, callees) if any(op.kind == "host.predict" for op in f.ops) else f)
                  for f in module.functions]
-    states = [ir.StateDecl(s.name, s.kind, s.shape, "fp16" if s.dtype in FLOATS else s.dtype, s.capacity, s.update)
-              for s in module.states]
+    states = [dataclasses.replace(s, dtype="fp16" if s.dtype in FLOATS else s.dtype) for s in module.states]
     return ir.Module(module.stage, module.metadata, functions, module.weights, states, module.templates)
