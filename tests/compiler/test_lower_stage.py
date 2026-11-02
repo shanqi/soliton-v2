@@ -6,6 +6,8 @@ only here."""
 import argparse
 import json
 import pathlib
+import subprocess
+import sys
 from collections import Counter
 
 import coremltools as ct
@@ -123,3 +125,35 @@ def test_lower_needs_the_traced_modules(tmp_path, capsys):
 def test_lower_refuses_a_count_that_is_not_positive(traced_work, capsys):
     assert run("lower", traced_work, "--head-shards", "0") == 2
     assert "positive" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")
+def test_every_function_of_a_wider_bundle_is_planned_on_the_neural_engine(tmp_path):
+    """Step 1.5's residency check, from Core ML's compute plan (nothing runs): at 8× the tiny model's width, every
+    function of every package is planned wholly on the Neural Engine. At the tiny width every op is supported there
+    too, but the plan keeps the decode and head functions on the CPU, as it keeps small graphs (EXP-0007)."""
+    from soliton_harness import hardware
+    try:
+        if not hardware.driver_path().exists():
+            pytest.skip("no bench driver at the configured path")
+    except hardware.HardwareError as exc:
+        pytest.skip(f"no plan here: {exc}")
+    (tmp_path / "wide").mkdir()
+    checkpoint = write_tiny(tmp_path / "wide", mx.bfloat16, hidden_size=2048, intermediate_size=6144,
+                            vocab_size=16384)
+    work = tmp_path / "w"
+    assert run("author", checkpoint, "-w", work) == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,128", "--shape", "prefill=64,128",
+               "--shape", "head=1", "--no-check") == 0
+    assert run("lower", work) == 0
+    out = work / "lowered" / "coreml"
+    index = json.loads((out / "functions.json").read_text())
+    planned = {}
+    for name, package in index["packages"].items():
+        for function in package["functions"]:
+            proc = subprocess.run([sys.executable, "-m", "soliton_harness.cli", "placement",
+                                   str(out / package["package"]), "--function", function, "--levels", "plan",
+                                   "--store", str(tmp_path / "store")], capture_output=True, text=True)
+            planned[name, function] = "plan: neural_engine 100.0%" in proc.stdout and \
+                "verdict: ne_planned" in proc.stdout
+    assert len(planned) == 6 and all(planned.values()), planned
