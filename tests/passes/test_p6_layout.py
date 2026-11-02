@@ -1,5 +1,6 @@
 """P6 `layout_bc1s`: within tolerance of the interpreter on the tiny model's entry points (after P1–P3 and P5 in fp16
-mode), the hidden ports converted between layouts, and the blocks' dense work in Neural Engine ops over BC1S."""
+or `exact` mode), the hidden ports converted between layouts, and the blocks' dense work in Neural Engine ops over
+BC1S, the `exact` projections in M0's grouped-conv decomposition."""
 from collections import Counter
 
 import numpy as np
@@ -12,8 +13,8 @@ from soliton.lower import canonicalize, hoist, layout, raising
 from soliton.lower import weights as P5
 
 
-def lowered(module):
-    return P5.run(hoist.run(raising.run(canonicalize.run(module))), "fp16")
+def lowered(module, mode="fp16"):
+    return P5.run(hoist.run(raising.run(canonicalize.run(module))), mode)
 
 
 def with_rope_rounding(module):
@@ -46,13 +47,15 @@ def from_port(array, value):
     return np.transpose(array[:, :, 0, :], (0, 2, 1)) if value.layout == "bc1s" else array
 
 
+@pytest.mark.parametrize("mode", ["fp16", "exact"])
 @pytest.mark.parametrize("entry", ENTRIES)
-def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry):
+def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry, mode):
     """Relative to each result's largest value: 5e-6 in float32; in bfloat16 1e-4, since a path through mlx-lm's cast
     back to bfloat16 may flip a rounding where the float32 arithmetic differs by an ulp. A bfloat16 reference gets
-    RoPE's rounding, which MLX does and P6's cast back to the declared dtype does too (with_rope_rounding)."""
+    RoPE's rounding, which MLX does and P6's cast back to the declared dtype does too (with_rope_rounding). In `exact`
+    mode the 4-bit projections take the decomposition, which only reorders the sums."""
     module, _ = traced[entry]
-    before = lowered(module)
+    before = lowered(module, mode)
     after = layout.run(before)
     if entry.endswith("bf16"):
         before = with_rope_rounding(before)
@@ -112,3 +115,56 @@ def test_a_norm_without_a_safe_fp16_form_is_refused():
     with pytest.raises(ValueError, match="overflows fp16"):
         layout.run(module(1e-12, "soliton.l2_norm"))
     assert ir.verify(layout.run(module(1e-6, "soliton.rms_norm"))) == []
+
+
+@pytest.mark.parametrize("entry", ["decode", "prefill", "head"])
+def test_exact_mode_reads_its_compressed_kernels_only_as_grouped_conv_weights(traced, entry):
+    """No projection is left; each int4 kernel feeds a grouped conv's weight directly (no run-time op between a
+    compressed constant and its consumer, EXP-0005), and the module validates against the format's schema."""
+    import json
+    import pathlib
+
+    import jsonschema
+
+    after = layout.run(lowered(traced[entry][0], "exact"))
+    for f in after.functions:
+        if f.entry == "reference":
+            continue
+        assert not {"soliton.linear", "soliton.glu_mlp"} & {op.kind for op in f.ops}, f.name
+        compressed = {v.id for v in f.values if v.dtype in ("int4", "int8")}
+        reads = [(op.kind, i) for op in f.ops for i, o in enumerate(op.operands) if o in compressed]
+        assert reads and set(reads) == {("ne.grouped_conv1x1", 1)}, (f.name, reads)
+    schema = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json")
+                        .read_text())
+    jsonschema.validate(ir.to_dict(after), schema)
+
+
+@pytest.mark.parametrize("bits, group", [(4, 32), (4, 128), (8, 64), (8, 128)])
+def test_the_decomposition_holds_for_each_affine_format(bits, group):
+    """Within 1e-5 of the dequantized projection for 4- and 8-bit codes and each group size, codes at their extremes
+    included."""
+    rng = np.random.default_rng(bits * group)
+    o, i, s = 6, 256, 5
+    q = rng.integers(0, 2 ** bits, (o, i)).astype(np.uint32)
+    q[0, :2] = 0, 2 ** bits - 1
+    packed = (q.reshape(o, i * bits // 32, 32 // bits) << (np.arange(32 // bits, dtype=np.uint32) * bits)).sum(
+        -1, dtype=np.uint32)
+    scales, biases = (rng.standard_normal((o, i // group)).astype(np.float32) * 0.1 for _ in range(2))
+    b = Builder()
+    x = b.value((1, s, i))
+    w = b.weight("proj.weight", packed.shape, "uint32")
+    y = b.op("soliton.linear", x, w, bits=bits, group_size=group)
+    module = b.module([x], [y])
+    affine = {"kind": "affine", "bits": bits, "group_size": group}
+    module.weights = [ir.WeightRef("proj.weight", "proj.weight", packed.shape, affine, "exact", "sha256:" + "0" * 64)]
+    after = layout.run(module)
+    assert ir.verify(after) == []
+    weights = {"proj.weight": (packed, scales, biases)}
+    data = rng.standard_normal((1, s, i)).astype(np.float32)
+    want = data @ interp.dequantize_affine(packed, scales, biases, bits, group).T
+    g = after.function("f")
+    got = interp.run(after, "f", {g.args[0].value: to_port(data, g.value_map()[g.args[0].value])}, weights)
+    got = from_port(got[g.results[0].value], g.value_map()[g.results[0].value])
+    np.testing.assert_allclose(got, want, rtol=0, atol=1e-5 * float(np.abs(want).max()))
+    kinds = Counter(op.kind for op in g.ops)
+    assert kinds["ne.grouped_conv1x1"] == 1 and kinds["ne.conv1x1"] == 1, kinds

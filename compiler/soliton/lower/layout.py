@@ -9,8 +9,9 @@ BC1S values, converting each function's layout once, at its boundary.
 
 Both per-head standard layouts map to one BC1S value, so the transposes between them vanish; a reshape between rows
 and per-head values is a channel reshape, a split on the last axis a channel or head-dimension slice. Projections
-become 1×1 convs whose weights are declared (O, I, 1, 1) (fp16 weights; `exact` affine ones keep their op until the
-decomposition lands); norms reduce over channels or a head's dimension in M0's fp16-safe form; RoPE rotates a head's
+become 1×1 convs whose weights are declared (O, I, 1, 1); an MLX affine weight that `exact` keeps as stored takes
+M0's grouped-conv decomposition (EXP-0006), its signed codes and scales one compressed kernel and b + 2^(bits − 1)·s
+another; norms reduce over channels or a head's dimension in M0's fp16-safe form; RoPE rotates a head's
 dimension with the host's (1, 1, dims, S) tables as they come; sigmoid and SiLU take their composed forms
 (activations.py). Constants are stated at full precision and are weak in the ne rules.
 
@@ -85,13 +86,41 @@ class Lowering:
         return (lambda kind, operands, attrs: self.one(kind, operands, attrs, origin, layout),
                 lambda x: self.const(x, origin))
 
-    def weight_as(self, vid, shape):
-        """Weight constant vid declared in `shape`, its consumer's layout of the stored array."""
+    def weight_as(self, vid, shape, dtype=None, **view):
+        """Weight constant vid declared in `shape`, its consumer's layout of the stored array (or, with `view`, a
+        part of its decomposition)."""
         v = self.values[vid]
         self.n += 1
-        out = ir.Value(f"{vid}.p6w.{self.n}", tuple(shape), v.dtype, BC1S, v.role, v.const)
+        out = ir.Value(f"{vid}.p6w.{self.n}", tuple(shape), dtype or v.dtype, BC1S, v.role, {**v.const, **view})
         self.values[out.id] = out
         return out.id
+
+    def project(self, x, w, op):
+        """W·x for x (1, I, 1, S): a 1×1 conv over a dense weight, or the `exact` decomposition of an MLX affine one
+        (EXP-0006). With signed codes q' = q − 2^(bits − 1) and the I/G input groups g,
+        W·x = Σ_g s_g·(q'_g·x_g) + Σ_g (b_g + 2^(bits − 1)·s_g)·Σ x_g: a grouped 1×1 conv whose per-output-channel
+        scales are s, a sum over the groups, and a 1×1 conv of the group sums."""
+        v = self.values[w]
+        if v.dtype != "uint32":
+            o, i = v.shape
+            return self.one("ne.conv1x1", [x, self.weight_as(w, (o, i, 1, 1))], {}, op)
+        bits, g = op.attrs["bits"], op.attrs["group_size"]
+        o, words = v.shape
+        n, s = words * 32 // bits // g, self.values[x].shape[3]
+        codes = self.weight_as(w, (n * o, g, 1, 1), f"int{bits}", exact="codes")
+        bias = self.weight_as(w, (o, n, 1, 1), "fp32", exact="bias")
+        groups = self.one("ne.grouped_conv1x1", [x, codes], {"groups": n}, op)                # (1, I/G · O, 1, S)
+        main = self.one("ne.reduce_sum", [self.one("ne.reshape", [groups], {"shape": [1, n, o, s]}, op)],
+                        {"axes": [1], "keep_dims": True}, op)
+        sums = self.one("ne.reduce_sum", [self.one("ne.reshape", [x], {"shape": [1, n, g, s]}, op)],
+                        {"axes": [2], "keep_dims": True}, op)                                 # (1, I/G, 1, S)
+        return self.one("ne.add", [self.one("ne.reshape", [main], {"shape": [1, o, 1, s]}, op),
+                                   self.one("ne.conv1x1", [sums, bias], {}, op)], {}, op)
+
+    def projects(self, op, weights):
+        """Whether project() takes each weight: dense, or affine with the op's 4- or 8-bit format."""
+        return all(self.values[w].dtype != "uint32" or (op.attrs.get("bits") in (4, 8) and "group_size" in op.attrs)
+                   for w in weights)
 
     # -- layouts
     def get(self, vid, kind, form=None):
@@ -143,23 +172,21 @@ class Lowering:
     # -- the rules
     def lower(self, op):
         k, ops, values = op.kind, op.operands, self.values
-        dense = all(values[o].dtype != "uint32" for o in ops if values[o].weight is not None)
-        if k == "soliton.linear" and len(ops) == 2 and dense:
+        if k == "soliton.linear" and len(ops) == 2 and values[ops[1]].weight is not None and \
+                self.projects(op, ops[1:]):
             x = self.get(ops[0], BC1S)
             if x is None:
                 return False
-            o, i = values[ops[1]].shape
-            self.define(op.results[0], self.one("ne.conv1x1", [x, self.weight_as(ops[1], (o, i, 1, 1))], {}, op),
-                        BC1S)
+            self.define(op.results[0], self.project(x, ops[1], op), BC1S)
             return True
-        if k == "soliton.glu_mlp" and dense:
+        if k == "soliton.glu_mlp" and all(values[w].weight is not None for w in ops[1:]) and self.projects(op, ops[1:]):
             x = self.get(ops[0], BC1S)
             if x is None:
                 return False
-            gate, up, down = (self.weight_as(w, (*values[w].shape, 1, 1)) for w in ops[1:])
-            act = activations.silu(*self.emitter(op, BC1S), self.one("ne.conv1x1", [x, gate], {}, op))
-            product = self.one("ne.mul", [act, self.one("ne.conv1x1", [x, up], {}, op)], {}, op)
-            self.define(op.results[0], self.one("ne.conv1x1", [product, down], {}, op), BC1S)
+            gate, up, down = ops[1:]
+            act = activations.silu(*self.emitter(op, BC1S), self.project(x, gate, op))
+            product = self.one("ne.mul", [act, self.project(x, up, op)], {}, op)
+            self.define(op.results[0], self.project(product, down, op), BC1S)
             return True
         if k in ("soliton.rms_norm", "soliton.l2_norm"):
             rank = len(values[ops[0]].shape)

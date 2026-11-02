@@ -167,6 +167,10 @@
                 "perm": {
                   "description": "The constant is the stored array transposed by perm (then with unit axes added or removed to the declared shape), built that way when the module is packaged: a constant is built in its consumer's layout.",
                   "type": "array", "items": {"type": "integer", "minimum": 0}
+                },
+                "exact": {
+                  "description": "The constant is a part of an MLX affine weight's exact decomposition, built when the module is packaged: 'codes', the grouped conv's kernel (I/G * O, G, 1, 1) of signed codes q - 2^(bits-1) whose output channel g*O + r is scaled by s[r, g] (a compressed constant: int4 or int8); 'bias', the (O, I/G, 1, 1) kernel b[r, g] + 2^(bits-1) * s[r, g] for the group sums.",
+                  "enum": ["codes", "bias"]
                 }
               }
             },
