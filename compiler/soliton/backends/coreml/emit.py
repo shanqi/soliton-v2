@@ -173,9 +173,10 @@ def _op(op, args, where, name):
     raise EmitError(f"{where}: no Core ML emitter for {k} (op {op.id})")
 
 
-def convert(program, precision="fp16", units="cpu_only"):
-    """The program as an ML Program model: fp16 or fp32 compute, on the given compute units."""
+def convert(program, precision="fp16", units="cpu_only", load=True):
+    """The program as an ML Program model: fp16 or fp32 compute, on the given compute units; `load=False` only builds
+    it (to save or package it)."""
     compute = {"fp16": ct.precision.FLOAT16, "fp32": ct.precision.FLOAT32}[precision]
     unit = {"cpu_only": ct.ComputeUnit.CPU_ONLY, "cpu_and_ne": ct.ComputeUnit.CPU_AND_NE}[units]
     return ct.convert(program, convert_to="mlprogram", minimum_deployment_target=OPSET, compute_precision=compute,
-                      compute_units=unit)
+                      compute_units=unit, skip_model_load=not load)
