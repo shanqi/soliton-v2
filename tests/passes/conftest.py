@@ -17,13 +17,15 @@ SHAPES = {"decode": 1, "prefill": 16}
 def traced(tmp_path_factory):
     """{entry: (module, weights)} for the tiny fp32 checkpoint: "decode", "prefill" and "head"; the same entry points
     of a head_dim 256 checkpoint as "decode/hd256", "prefill/hd256" (its prefill attention is decomposed), of a
-    bfloat16 one, as the real checkpoints are stored, as "decode/bf16", "prefill/bf16", "head/bf16", and of one whose
-    DeltaNet has one value head per key head and value heads narrower than key heads (dk 32, dv 16) as "…/gdn".
-    Each module's store is out["store" + suffix]."""
+    bfloat16 one, as the real checkpoints are stored, as "decode/bf16", "prefill/bf16", "head/bf16", of one whose
+    DeltaNet has one value head per key head and value heads narrower than key heads (dk 32, dv 16) as "…/gdn", and of
+    one with two schedule periods (8 blocks) as "…/deep". Each module's store is out["store" + suffix]."""
     out = {}
     variants = ((mx.float32, "", {}), (mx.float32, "/hd256", {"head_dim": 256}), (mx.bfloat16, "/bf16", {}),
                 (mx.float32, "/gdn", {"linear_num_key_heads": 4, "linear_num_value_heads": 4,
-                                      "linear_value_head_dim": 16}))
+                                      "linear_value_head_dim": 16}),
+                (mx.float32, "/deep", {"num_hidden_layers": 8,
+                                       "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 2}))
     for dtype, suffix, text in variants:
         d = write_tiny(tmp_path_factory.mktemp(f"tiny{suffix.strip('/') or 'base'}"), dtype, **text)
         model = load_model(d, lazy=True)[0]

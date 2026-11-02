@@ -116,6 +116,18 @@ def _types(op, values, functions, where, problems):
     if any(v not in values for v in (*op.operands, *op.results)):
         return
     what = f"{where}: op {op.id} ({op.kind})"
+    if op.kind == "host.predict":                       # a call: its ports are its callee's (ADR-033)
+        callee = functions.get(op.attrs.get("function"))
+        if callee is None or callee.entry == "reference":
+            problems.append(f"{what} calls no function {op.attrs.get('function')!r}")
+            return
+        cv = callee.value_map()
+        for side, ours, theirs in (("operands", op.operands, callee.args), ("results", op.results, callee.results)):
+            mine = [(tuple(values[v].shape), values[v].dtype) for v in ours]
+            refs = [(tuple(cv[p.value].shape), cv[p.value].dtype) if p.value in cv else None for p in theirs]
+            if mine != refs:
+                problems.append(f"{what}: its {side} {mine} differ from {callee.name}'s ports {refs}")
+        return
     try:
         inferred = infer(op.kind, [values[v] for v in op.operands], op.attrs)
     except TypeRuleError as e:

@@ -101,7 +101,8 @@ def run(module, name, inputs, weights=None, composites="reference", symbols=None
 
     inputs maps argument value ids to arrays; weights maps weight ids to arrays, or to (codes, scales, biases) for MLX
     affine weights. Composite ops run their reference function (`composites="reference"`) or their own reference
-    implementation (`"op"`). With `instance`, a template function runs with that instance's weights."""
+    implementation (`"op"`). With `instance`, a template function runs with that instance's weights. A step
+    program's `host.predict` runs the function it names, for its instance."""
     f = module.function(name)
     values = f.value_map()
     symbols = {} if symbols is None else symbols
@@ -120,6 +121,11 @@ def run(module, name, inputs, weights=None, composites="reference", symbols=None
             out = run(module, ref.name, {p.value: a for p, a in zip(ref.args, args, strict=True)}, weights,
                       composites, dict(symbols))
             results = [out[p.value] for p in ref.results]
+        elif op.kind == "host.predict":                 # a step program's call (ADR-033)
+            callee = module.function(op.attrs["function"])
+            out = run(module, callee.name, {p.value: a for p, a in zip(callee.args, args, strict=True)}, weights,
+                      composites, {}, op.attrs.get("instance"))
+            results = [out[p.value] for p in callee.results]
         elif op.kind in OPS:
             results = OPS[op.kind](args, op.attrs)
         else:
