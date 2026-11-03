@@ -18,8 +18,9 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
-from soliton import cli, ir
+from soliton import cli, interp, ir
 from soliton.backends import coreml
+from soliton.lower import weights as P5
 from soliton.models.qwen3_5.tests.configs import write_tiny
 
 SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json").read_text())
@@ -83,6 +84,66 @@ def calibration_file(path, work, drop=None, **metadata):
     return path
 
 
+def program_calls(module, weights):
+    """{(function, instance): {argument value id: array}} for the calls of the module's step program, their operands as
+    the program computes them from hidden rows N(0, 0.25), states and caches N(0, 0.25), position 5 and 13 real rows
+    (test_p11_emit's inputs)."""
+    rng = np.random.default_rng(1)
+    program = module.functions[0]
+    values = program.value_map()
+    fixed = {"position": np.array(5, np.int32), "lengths": np.array([13], np.int32)}
+    data = {p.value: fixed[p.role] if p.role in fixed else
+            (rng.standard_normal(values[p.value].shape) * 0.5).astype(np.float32) for p in program.args}
+    predicts = [op for op in program.ops if op.kind == "host.predict"]
+    seen = list(dict.fromkeys(o for op in predicts for o in op.operands))
+    probe = ir.Function(program.name, program.entry, program.args,
+                        [*program.results, *(ir.Port(o, f"probe{i}") for i, o in enumerate(seen))], program.states,
+                        program.values, program.ops, program.regions)
+    out = interp.run(ir.Module(module.stage, module.metadata, [probe, *module.functions[1:]], module.weights,
+                               module.states, module.templates), program.name, data, weights)
+    out.update({k: v for k, v in data.items() if k in seen})
+    return {(op.attrs["function"], op.attrs.get("instance")):
+            {p.value: np.asarray(out[o], np.float32) for p, o in zip(module.function(op.attrs["function"]).args,
+                                                                     op.operands, strict=True)} for op in predicts}
+
+
+def test_a_lut_package_computes_what_its_calibrated_tables_hold(traced_work, tmp_path):
+    """Every function of the lut4-g32 packages, on Core ML's CPU in fp16 with the inputs its step program makes, is
+    finite and within fp16's budget of the interpreter rounding as declared, on the weights P5 encodes from the same
+    statistics: the back end hands a package's entry points, and the head shards their one weight, what the encoder
+    makes of them."""
+    stats = calibration_file(tmp_path / "stats.safetensors", traced_work)
+    assert run("lower", traced_work, "--mode", "lut4-g32", "--calibration", stats) == 0
+    out = traced_work / "lowered" / "coreml"
+    index = json.loads((out / "functions.json").read_text())
+    store, importance = cli.weight_store(traced_work), cli.calibration(stats)[0]
+    checked = 0
+    for pkg, info in sorted(index["packages"].items()):
+        for fname, desc in info["functions"].items():
+            module = ir.loads((traced_work / "lowered" / "text" / desc["module"]).read_text())
+            f = module.function(desc["function"])
+            weights = P5.bind(module, store, importance)
+            args = program_calls(module, weights)[desc["function"], desc["instance"]]
+            want = interp.run(module, desc["function"], args, weights, instance=desc["instance"], rounding="declared")
+            model = ct.models.CompiledMLModel(str(out / info["compiled"]), ct.ComputeUnit.CPU_ONLY,
+                                              function_name=fname)
+            state, feed = model.make_state() if desc["states"] else None, {}
+            for p, n in zip(f.args, desc["args"], strict=True):
+                if n in desc["states"]:         # write_state takes float32 and stores the state's fp16
+                    state.write_state(n, args[p.value].astype(np.float16).astype(np.float32))
+                else:
+                    feed[n] = args[p.value].astype(np.float16)
+            got = model.predict(feed, state=state) if state is not None else model.predict(feed)
+            for p, n in zip(f.results, desc["results"], strict=True):
+                if n in desc["outputs"]:
+                    a, mine = want[p.value], np.asarray(got[n], np.float32).reshape(want[p.value].shape)
+                    assert np.isfinite(a).all() and np.isfinite(mine).all(), (pkg, fname, n)
+                    np.testing.assert_allclose(mine, a, rtol=0, atol=2e-2 * float(np.abs(a).max()),
+                                               err_msg=f"{pkg} {fname} {n}")
+                    checked += 1
+    assert checked >= 6
+
+
 def test_lower_weights_a_lut_modes_tables_by_its_calibration(traced_work, tmp_path, capsys):
     """functions.json records the statistics (with the file's digest); a file that is not one, one without a
     palettized weight, or statistics for a mode with no tables are refused."""
@@ -101,6 +162,8 @@ def test_lower_weights_a_lut_modes_tables_by_its_calibration(traced_work, tmp_pa
     assert "not soliton-calibration mean squares" in capsys.readouterr().err
     assert run("lower", traced_work, "--mode", "exact", "--calibration", stats) == 2
     assert "takes none" in capsys.readouterr().err
+    assert run("lower", traced_work, "--mode", "lut4-g32", "--calibration", stats, "--backend", "none") == 2
+    assert "writes none" in capsys.readouterr().err
     (tmp_path / "junk.safetensors").write_bytes(b"not a file")
     assert run("lower", traced_work, "--mode", "lut4-g32", "--calibration", tmp_path / "junk.safetensors") == 1
     assert "not a calibration file" in capsys.readouterr().err

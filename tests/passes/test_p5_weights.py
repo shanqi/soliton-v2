@@ -90,13 +90,26 @@ def test_lut_mode_palettizes_the_projections_whose_rows_split_into_its_tables(tr
         assert not any("bits" in op.attrs for op in f.ops if op.kind.startswith("soliton."))
 
 
-@pytest.mark.parametrize("entry", ["decode", "prefill", "head"])
-def test_lut_mode_computes_what_its_tables_hold(traced, entry):
+def test_lut_modes_keep_projections_under_min_rows_in_fp16():
+    """A projection of fewer than MIN_ROWS output channels stays fp16 even when its rows split into tables, as the
+    DeltaNet gates of the 27B (48 rows) and the 0.8B (16) would in lut4-g8 and lut4-g16."""
+    affine = {"kind": "affine", "bits": 4, "group_size": 64}
+    for rows, mode, want in ((48, "lut4-g16", "fp16"), (16, "lut4-g8", "fp16"), (48, "lut4-g32", "fp16"),
+                             (64, "lut4-g16", "lut4-g16"), (1024, "lut4-g32", "lut4-g32"), (1000, "lut4-g16", "fp16"),
+                             (48, "exact", "exact")):
+        ref = ir.WeightRef("w", "w", (rows, 80), affine, None, "sha256:" + "0" * 64)
+        assert P5._target(ref, mode) == want, (rows, mode)
+    assert P5.MIN_ROWS == 64
+
+
+@pytest.mark.parametrize("entry, mode", [("decode", "lut4-g32"), ("prefill", "lut4-g32"), ("head", "lut4-g32"),
+                                         ("decode", "lut4-g16"), ("prefill", "lut4-g8")])
+def test_lut_mode_computes_what_its_tables_hold(traced, entry, mode):
     """The palettized module run on its encoded data equals the fp16 module run on the matrices the tables decode to,
     bit for bit: the indices read in the stored layout, each row by its own table."""
     module, _ = traced[entry]
     before = lowered(module)
-    lut, fp16 = P5.run(before, "lut4-g32"), P5.run(before, "fp16")
+    lut, fp16 = P5.run(before, mode), P5.run(before, "fp16")
     palettized = P5.bind(lut, traced["store"])
     decoded = {**P5.bind(fp16, traced["store"]),
                **{k: v.dense() for k, v in palettized.items() if isinstance(v, views.Palettized)}}

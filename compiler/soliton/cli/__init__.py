@@ -206,12 +206,12 @@ def coreml_backend(work, checkpoint=None, statistics=None):
                     raise ValueError(f"{w.path}: the checkpoint's bytes are not the ones traced (its content hash "
                                      "differs); re-run soliton author and soliton trace")
             keys = {w.id: (w.path, w.target_encoding) for w in refs}
-            fresh = [w for w in refs if keys[w.id] not in last]
+            kept = {k: last[k] for k in keys.values() if k in last}
+            last.clear()                        # before encoding, so one package's weights are held at a time
+            fresh = [w for w in refs if keys[w.id] not in kept]
             made = P5.bind(dataclasses.replace(module, weights=fresh), store, importance)
-            now = {k: last[k] for k in keys.values() if k in last} | {keys[w.id]: made[w.id] for w in fresh}
-            last.clear()
-            last.update(now)                    # the last call's weights: the package's next entry point reads them
-            return {w.id: now[keys[w.id]] for w in refs}
+            last.update(kept | {keys[w.id]: made[w.id] for w in fresh})   # the package's next entry point reads them
+            return {w.id: last[keys[w.id]] for w in refs}
         coreml.build(modules, directory / "coreml", bind, calibration=record)
     return write
 
@@ -225,6 +225,10 @@ def lower(args):
         return 2
     if args.calibration is not None and not args.mode.startswith("lut"):
         print(f"soliton lower: --calibration weights a lut4 mode's tables; {args.mode} takes none", file=sys.stderr)
+        return 2
+    if args.calibration is not None and args.backend == "none":
+        print("soliton lower: --calibration weights the back end's tables; --backend none writes none",
+              file=sys.stderr)
         return 2
     try:
         statistics = calibration(args.calibration) if args.calibration is not None else None

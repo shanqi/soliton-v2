@@ -115,3 +115,25 @@ def test_an_affine_weight_is_palettized_from_the_matrix_it_stands_for():
     np.testing.assert_array_equal(indices, quant.palettize(dense, 32)[0])
     assert np.abs(views.Palettized(indices, tables).dense() - dense).max() < 0.25 * np.abs(dense).max()
     assert quant.lut_format("lut4-g32") == (4, 32) and quant.lut_format("exact") is None
+
+
+@pytest.mark.parametrize("width, sigmas", [(5120, 100), (17408, 300)])
+def test_a_lone_value_far_from_the_rest_keeps_an_entry(width, sigmas):
+    """Lloyd from the weighted quantiles alone moves toward a lone large weight by less than a histogram bin per step
+    and stops short of it; the weighted D² start reaches it, and the cheaper fixed point is kept."""
+    w = (np.random.default_rng(width).standard_normal((32, width)) * 0.02).astype(np.float32)
+    w[7, 11] = 0.02 * sigmas
+    palette = views.Palettized(*quant.palettize(w, 32))
+    assert palette.dense()[7, 11] == quant.to_fp16(w[7, 11])
+
+
+def test_importance_is_capped_at_its_multiple_of_the_median(monkeypatch):
+    local = np.random.default_rng(3)
+    w = local.standard_normal((32, 64)).astype(np.float32)
+    importance = np.ones(64)
+    importance[5] = 1e7
+    capped = np.minimum(importance, quant.IMPORTANCE_CAP)
+    for x, y in zip(quant.palettize(w, 32, importance), quant.palettize(w, 32, capped), strict=True):
+        np.testing.assert_array_equal(x, y)
+    monkeypatch.setattr(quant, "IMPORTANCE_CAP", np.inf)
+    assert not np.array_equal(quant.palettize(w, 32, importance)[1], quant.palettize(w, 32, capped)[1])

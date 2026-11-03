@@ -492,6 +492,7 @@ def embedding(xs, attrs):
     table, ids = arity(xs, 2)
     need(not is_float(ids), "ids must be integers")
     _, width = matrix(table, attrs, "table")
+    need(table.dtype != PALETTIZED, "a palettized table cannot be gathered: only projections read one")
     need(table.dtype != PACKED or "dtype" in attrs, "an affine table needs the dtype attr")
     return [((*ids.shape, width), attrs.get("dtype", table.dtype))]
 

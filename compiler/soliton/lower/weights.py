@@ -4,10 +4,11 @@
   through the grouped-conv decomposition when P6 lowers them. Every other weight is fp16.
 - `fp16`: every weight is fp16. An affine weight's constant becomes the dense (O, I) matrix it stands for, so the
   projections reading them drop their bits and group size.
-- `lut4-gN` (N = 8, 16 or 32): an MLX affine weight whose O output channels split into tables of N is palettized
-  (target `lut4-gN`): its constant becomes the (O, I) uint4 indices of its decoded matrix into one 16-entry fp16 table
-  per N output channels, which P6 lowers as a plain 1×1 conv's kernel. Every other weight is fp16 (an affine one
-  decoded to its dense matrix), such as a DeltaNet's gate projections, one row per value head.
+- `lut4-gN` (N = 8, 16 or 32): an MLX affine weight of at least MIN_ROWS output channels that split into tables of N
+  is palettized (target `lut4-gN`): its constant becomes the (O, I) uint4 indices of its decoded matrix into one
+  16-entry fp16 table per N output channels, which P6 lowers as a plain 1×1 conv's kernel. Every other weight is fp16
+  (an affine one decoded to its dense matrix), such as a DeltaNet's gate projections, one row per value head (48 in
+  the 27B, 16 in the 0.8B): a negligible share of the bytes.
 
 bind() gives the interpreter each weight's data in its encoding. `exact` keeps the affine weights as stored and
 rounds the others to fp16, which holds a bfloat16 value exactly unless it is below fp16's normal range or above its
@@ -22,6 +23,7 @@ from .rewrite import consistent, stamp
 PASS = "P5"
 LUTS = ("lut4-g8", "lut4-g16", "lut4-g32")
 MODES = ("exact", "fp16", *LUTS)
+MIN_ROWS = 64                   # a projection of fewer output channels stays fp16 in the lut modes
 PROJECTIONS = ("soliton.linear", "soliton.lm_head", "soliton.glu_mlp")
 
 
@@ -29,7 +31,7 @@ def _target(ref, mode):
     affine = ref.source_format["kind"] == "affine"
     if mode == "exact" and affine:
         return "exact"
-    if mode in LUTS and affine and ref.shape[0] % views.lut_encoding(mode)[1] == 0:
+    if mode in LUTS and affine and ref.shape[0] >= MIN_ROWS and ref.shape[0] % views.lut_encoding(mode)[1] == 0:
         return mode
     return "fp16"
 

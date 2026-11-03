@@ -219,14 +219,16 @@ def _view_problem(v, ref):
         lo, hi = v.const["rows"]
         if not 0 <= lo < hi <= stored[0]:
             return f"takes rows [{lo}, {hi}) of {ref.id}, which has {stored[0]}"
-        if lut and "exact" not in v.const and (lo % lut[1] or hi % lut[1]):
+        if lut and (lo % lut[1] or hi % lut[1]):
             return f"takes rows [{lo}, {hi}) of {ref.id}, whose tables ({ref.target_encoding}) span {lut[1]} rows each"
         stored[0] = hi - lo
     affine = fmt.get("kind") == "affine"
-    if "exact" not in v.const and (lut or v.dtype == "uint4"):
-        if not lut or v.dtype != f"uint{lut[0]}":
-            return f"is declared {v.dtype}; {ref.id} is encoded {ref.target_encoding}, whose constants are " + \
-                (f"uint{lut[0]} indices" if lut else "not palettized")
+    if lut and "exact" in v.const:
+        return f"is an exact {v.const['exact']} view of {ref.id}, which is encoded {ref.target_encoding}"
+    if lut:
+        if v.dtype != f"uint{lut[0]}":
+            return f"is declared {v.dtype}; {ref.id} is encoded {ref.target_encoding}, whose constants are " \
+                   f"uint{lut[0]} indices"
         if "perm" in v.const:
             return f"declares a perm; palettized {ref.id} is read in its stored layout"
         decoded = [stored[0], stored[1] * 32 // fmt["bits"]] if affine else stored

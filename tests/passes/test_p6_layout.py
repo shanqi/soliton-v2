@@ -267,7 +267,7 @@ def test_the_verifier_checks_each_weight_view_against_its_stored_array():
                          (((8, 2, 1, 1), "fp16", {"weight": "d", "exact": "bias"}), "not an MLX affine weight"),
                          (((32, 16, 1, 1), "uint4", {"weight": "p", "rows": [16, 48]}), "span 32 rows"),
                          (((64, 16, 1, 1), "fp16", {"weight": "p"}), "uint4 indices"),
-                         (((6, 4, 1, 1), "uint4", {"weight": "d"}), "not palettized"),
+                         (((64, 64, 1, 1), "int4", {"weight": "p", "exact": "codes"}), "which is encoded lut4-g32"),
                          (((16, 64, 1, 1), "uint4", {"weight": "p"}), "no unit axes make"),
                          (((16, 64, 1, 1), "uint4", {"weight": "p", "perm": [1, 0]}), "declares a perm")]:
         problems = module(bad)
