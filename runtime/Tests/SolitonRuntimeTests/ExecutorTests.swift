@@ -430,6 +430,20 @@ func twoSegments(_ scratch: Scratch, secondDecodeState: String = "conv[1]") thro
     }
 }
 
+@Test func aPrefillByDecodeStepsCountsItsTokensAsPrefilledAndGivesNoLogits() throws {
+    // A bundle without a prefill program prefills by decode steps; the C ABI says a prefill gives no logits.
+    let scratch = try Scratch()
+    let runtime = try Runtime(url: try syntheticBundle(scratch), loader: FakeLoader())
+    let session = try runtime.session()
+    try session.decode(4)
+    #expect(session.logits != nil)
+    try session.prefill([1, 2, 3])
+    #expect(session.logits == nil && session.nextToken == nil)
+    #expect(session.position == 4 && session.stats.prefillTokens == 3 && session.stats.decodeSteps == 1)
+    #expect(throws: SolitonError.self) { _ = try runtime.session(sampling: SamplingParams(temperature: -1)) }
+    #expect(throws: SolitonError.self) { _ = try runtime.session(sampling: SamplingParams(temperature: 1, topP: 0)) }
+}
+
 @Test func generationStopsAtAStopToken() throws {
     let scratch = try Scratch()
     let runtime = try Runtime(url: try twoSegments(scratch), loader: FakeLoader())

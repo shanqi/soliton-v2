@@ -94,7 +94,7 @@ enum HostOps {
         switch out.dtype {
         case .float16: out.halves()[i] = Float16(value)
         case .float32: out.floats()[i] = Float(value)
-        case .int32: out.ints()[i] = Int32(value)
+        case .int32: out.ints()[i] = saturating(Float(value))
         }
     }
 
@@ -103,7 +103,7 @@ enum HostOps {
         switch out.dtype {
         case .float16: out.halves()[i] = Float16(value)
         case .float32: out.floats()[i] = value
-        case .int32: out.ints()[i] = Int32(value)
+        case .int32: out.ints()[i] = saturating(value)
         }
     }
 
@@ -113,7 +113,7 @@ enum HostOps {
         let ids = try arg(args, 0), s = ids.count, width = table.width
         var row = [Float](repeating: 0, count: width)
         for j in 0..<s {
-            let id = ids.dtype == .int32 ? Int(ids.ints()[j]) : Int(ids.float(at: j))
+            let id = try ids.integer(at: j)
             try row.withUnsafeMutableBufferPointer { try table.row(id, into: $0.baseAddress!) }
             for d in 0..<width { store(out, d * s + j, row[d]) }
         }
@@ -128,7 +128,7 @@ enum HostOps {
             let offset = try first.scalar()
             positions = (0..<(try int(chunk, "chunk"))).map { offset + $0 }
         } else {
-            positions = (0..<first.count).map { first.dtype == .int32 ? Int(first.ints()[$0]) : Int(first.float(at: $0)) }
+            positions = try (0..<first.count).map { try first.integer(at: $0) }
         }
         let dims = try int(attrs["dims"], "dims"), half = dims / 2, s = positions.count
         guard dims % 2 == 0 else { throw SolitonError.format("RoPE over \(dims) dimensions, an odd number") }

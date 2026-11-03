@@ -1,8 +1,9 @@
 """The fixtures of the Swift runtime's contract tests (runtime/Tests/SolitonRuntimeTests/Fixtures/): each host op's
 cases with the compiler's interpreter's reference outputs (`soliton.interp.lowered`, ADR-034), floats as their bit
-patterns and files as their bytes (numbers only, so that no random text enters the repository); digests of the RoPE tables and masks at every position a T = 8192 bundle reaches; and a tree whose content
-hash the bundle writer computed. `python tests/runtime/swift_fixtures.py` rewrites them; test_swift_fixtures.py checks
-that they are current."""
+patterns and files as their bytes (numbers only, so that no random text enters the repository); digests of the RoPE
+tables and masks at every position a T = 8192 bundle reaches; and a tree whose content hash the bundle writer
+computed. `python tests/runtime/swift_fixtures.py` rewrites them; test_swift_fixtures.py checks that they are
+current."""
 import hashlib
 import json
 import pathlib

@@ -66,10 +66,15 @@ public final class Tensor {
             array = nil
         } else {
             // The array owns the memory: it frees it once neither the tensor nor Core ML holds it.
-            array = try MLMultiArray(dataPointer: memory, shape: shape.map { NSNumber(value: $0) },
-                                     dataType: dtype.multiArrayType,
-                                     strides: Tensor.strides(shape).map { NSNumber(value: $0) },
-                                     deallocator: { free($0) })
+            do {
+                array = try MLMultiArray(dataPointer: memory, shape: shape.map { NSNumber(value: $0) },
+                                         dataType: dtype.multiArrayType,
+                                         strides: Tensor.strides(shape).map { NSNumber(value: $0) },
+                                         deallocator: { free($0) })
+            } catch {
+                free(memory)
+                throw SolitonError(.memory, "no Core ML view of a tensor of shape \(shape): \(error.localizedDescription)")
+            }
         }
     }
 
@@ -108,11 +113,15 @@ public final class Tensor {
     /// The tensor's first element as an integer (a position, a length).
     public func scalar() throws -> Int {
         guard count > 0 else { throw SolitonError.runtime("an empty tensor where a scalar is expected") }
-        switch dtype {
-        case .int32: return Int(ints()[0])
-        case .float32: return Int(floats()[0])
-        case .float16: return Int(Float(halves()[0]))
-        }
+        return try integer(at: 0)
+    }
+
+    /// Element `i` as an integer; a value that is not one (NaN, infinite, fractional) is refused.
+    public func integer(at i: Int) throws -> Int {
+        if dtype == .int32 { return Int(ints()[i]) }
+        let v = float(at: i)
+        guard let n = Int(exactly: v) else { throw SolitonError.runtime("\(v) where an integer is expected") }
+        return n
     }
 
     public func zero() { memset(pointer, 0, byteCount) }
@@ -125,6 +134,11 @@ public final class Tensor {
         case .int32: Float(ints()[i])
         }
     }
+}
+
+/// A float as an int32, truncated toward zero and saturated, NaN as 0 (a conversion that never traps).
+func saturating(_ v: Float) -> Int32 {
+    v.isNaN ? 0 : v >= 2_147_483_647 ? .max : v <= -2_147_483_648 ? .min : Int32(v)
 }
 
 /// Copies between tensors and Core ML arrays of the same shape whose strides may be padded (a state's buffer, an
@@ -201,9 +215,9 @@ enum StridedCopy {
         case (.int32, .float32):
             dst.assumingMemoryBound(to: Float.self)[j] = Float(src.assumingMemoryBound(to: Int32.self)[i])
         case (.float16, .int32):
-            dst.assumingMemoryBound(to: Int32.self)[j] = Int32(Float(src.assumingMemoryBound(to: Float16.self)[i]))
+            dst.assumingMemoryBound(to: Int32.self)[j] = saturating(Float(src.assumingMemoryBound(to: Float16.self)[i]))
         case (.float32, .int32):
-            dst.assumingMemoryBound(to: Int32.self)[j] = Int32(src.assumingMemoryBound(to: Float.self)[i])
+            dst.assumingMemoryBound(to: Int32.self)[j] = saturating(src.assumingMemoryBound(to: Float.self)[i])
         }
     }
 }

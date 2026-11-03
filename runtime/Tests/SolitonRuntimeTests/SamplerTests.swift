@@ -50,3 +50,16 @@ import Testing
         #expect(Sampler.top(v, 7) == [1, 3, 5, 2, 0, 6])
     }
 }
+
+/// An infinite peak (an fp16 head's overflow) or logits all -inf give no distribution to draw from: the draw is the
+/// greedy token, not whichever kept token the NaN arithmetic falls through to.
+@Test func aDrawWithoutADistributionIsGreedy() {
+    for (values, params) in [([1, .infinity, 2, 0.5] as [Float], SamplingParams(temperature: 1)),
+                             ([1, Float.infinity, 2, 0.5], SamplingParams(temperature: 1, topK: 2)),
+                             ([-Float.infinity, -Float.infinity, -Float.infinity], SamplingParams(temperature: 1, topP: 0.9))] {
+        values.withUnsafeBufferPointer { row in
+            let sampler = Sampler(params)
+            #expect((0..<16).allSatisfy { _ in sampler.draw(row) == Sampler.argmax(row) }, "\(values) \(params)")
+        }
+    }
+}

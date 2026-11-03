@@ -65,7 +65,8 @@ public struct SessionStats: Sendable, Equatable {
 /// - A step program runs in its stages (ADR-038): a prefill runs each stage over all of a prompt's chunks, so each
 ///   prefill function loads once per prompt. A session prefills a prompt and then decodes, never interleaving the two.
 /// - Every tensor a step writes is kept and reused by the next run of its program, and each `predict` step's call
-///   site (its inputs and output backings bound) is built once, so a decode step allocates nothing.
+///   site (its inputs and output backings bound) is built once, so a decode step allocates no tensor and binds no
+///   call.
 /// - A position never passes the KV capacity: a step that would is refused before it runs.
 public final class Session {
     let runtime: Runtime
@@ -101,14 +102,20 @@ public final class Session {
         let step: Int
     }
 
+    /// A call site and what it was bound to: its function's load and the tensors themselves, held so that none is
+    /// freed and its address reused while the site is kept.
     struct Site {
         let function: String
         let generation: Int
-        let tensors: [ObjectIdentifier]
+        let tensors: [Tensor]
         let site: CallSite
     }
 
     init(runtime: Runtime, capacity: Int?, sampler: Sampler) throws {
+        let p = sampler.params
+        guard p.temperature >= 0, p.topP > 0, p.topP <= 1, p.topK >= 0 else {
+            throw SolitonError.invalid("sampling at temperature \(p.temperature), top_p \(p.topP), top_k \(p.topK)")
+        }
         self.runtime = runtime
         self.sampler = sampler
         let kv = runtime.bundle.states.first { $0.kind == "kv" }
@@ -146,8 +153,15 @@ public final class Session {
         let name = programName("prefill")
         let start = Clock.now()
         defer { stats.lastPrefillNanos = Clock.now() - start }
+        logits = nil
+        nextToken = nil
         guard let program = bundle.programs[name] else {
-            for token in ids { try decode(token) }
+            for token in ids {
+                try step(token)
+                stats.prefillTokens += 1
+            }
+            logits = nil
+            nextToken = nil
             return
         }
         guard let chunk = program.first?.attrs["shape"]?.array?.last?.int, chunk > 0 else {
@@ -166,15 +180,26 @@ public final class Session {
         stats.prefillTokens += ids.count
     }
 
-    /// One decode step of `token` at the session's position: (logits (V,), the next token).
+    /// One decode step of `token` at the session's position: (logits (V,), the next token). The logits tensor is the
+    /// session's, rewritten in place by its next decode step: copy what must outlive that.
     @discardableResult
     public func decode(_ token: Int32) throws -> (logits: Tensor, next: Int32) {
         runtime.lock.lock()
         defer { runtime.lock.unlock() }
-        try room(1)
-        let name = programName("decode")
         let start = Clock.now()
         predictNanos = 0
+        let out = try step(token)
+        stats.decodeSteps += 1
+        stats.lastDecodeNanos = Clock.now() - start
+        stats.lastDecodePredictNanos = predictNanos
+        return out
+    }
+
+    /// The decode program's run on `token` at the session's position, which it advances.
+    @discardableResult
+    func step(_ token: Int32) throws -> (logits: Tensor, next: Int32) {
+        try room(1)
+        let name = programName("decode")
         let frame = frames[name] ?? [:]
         let tokens = try frame["tokens"] ?? Tensor(.int32, [1])
         let positions = try frame["position"] ?? Tensor(.int32, [])
@@ -187,9 +212,6 @@ public final class Session {
         position += 1
         self.logits = logits
         nextToken = next.ints()[0]
-        stats.decodeSteps += 1
-        stats.lastDecodeNanos = Clock.now() - start
-        stats.lastDecodePredictNanos = predictNanos
         return (logits, next.ints()[0])
     }
 
@@ -377,11 +399,11 @@ public final class Session {
             outputs[p.port] = tensor
             results.append((p.binding, tensor))
         }
-        let tensors = (step.namedInputs.map { inputs[$0.port]! } + step.namedOutputs.map { outputs[$0.port]! })
-            .map(ObjectIdentifier.init)
+        let tensors = step.namedInputs.map { inputs[$0.port]! } + step.namedOutputs.map { outputs[$0.port]! }
         let siteKey = SiteKey(program: program, step: step.index)
         let site: CallSite
-        if cached, let s = sites[siteKey], s.function == key, s.generation == generation, s.tensors == tensors {
+        if cached, let s = sites[siteKey], s.function == key, s.generation == generation,
+           s.tensors.count == tensors.count, zip(s.tensors, tensors).allSatisfy({ $0 === $1 }) {
             site = s.site
         } else {
             site = try function.bind(inputs: inputs, outputs: outputs)

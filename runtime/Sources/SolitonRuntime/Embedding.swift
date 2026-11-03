@@ -37,8 +37,9 @@ final class EmbeddingTable {
             throw SolitonError.io("\(url.path): cannot be read (\(error.localizedDescription))")
         }
         guard data.count >= 8 else { throw SolitonError.format("\(url.path): not a safetensors file") }
-        let n = data.withUnsafeBytes { Int(UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self))) }
-        guard 8 + n <= data.count, case .object(let header) = try JSON.parse(Array(data[8..<8 + n])) else {
+        let length = data.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
+        guard let n = Int(exactly: length), n <= data.count - 8,
+              case .object(let header) = try JSON.parse(Array(data[8..<8 + n])) else {
             throw SolitonError.format("\(url.path): not a safetensors file")
         }
         var tensors: [String: Stored] = [:]
@@ -48,7 +49,8 @@ final class EmbeddingTable {
                 throw SolitonError.format("\(url.path): tensor \(name) has no dtype, shape or offsets")
             }
             let size = ["U32": 4, "I32": 4, "F32": 4, "F16": 2, "BF16": 2][dtype]
-            guard let size, offsets[1] - offsets[0] == shape.reduce(size, *), 8 + n + offsets[1] <= data.count else {
+            guard let size, shape.allSatisfy({ $0 >= 0 }), offsets[0] >= 0, offsets[1] - offsets[0] == shape.reduce(size, *),
+                  offsets[1] <= data.count - 8 - n else {
                 throw SolitonError.format("\(url.path): tensor \(name) (\(dtype), \(shape)) does not fit its bytes")
             }
             tensors[name] = Stored(dtype: dtype, shape: shape, offset: 8 + n + offsets[0])

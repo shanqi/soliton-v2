@@ -46,6 +46,8 @@ public final class Sampler {
         let peak = Double(logits[first]), temperature = Double(max(params.temperature, 1e-6))
         var p = order.map { Foundation.exp((Double(logits[$0]) - peak) / temperature) }
         let total = p.reduce(0, +)
+        // An infinite peak (an fp16 head's overflow) or logits all -inf give no distribution: draw as greedy picks.
+        guard total.isFinite && total > 0 else { return Sampler.argmax(logits) }
         p = p.map { $0 / total }
         var cumulative = 0.0, keep = p.count
         for (i, q) in p.enumerated() {

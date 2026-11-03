@@ -136,4 +136,35 @@ func theRuntimeRefusesWhatItDoesNotImplement(change: String, message: String) th
         #expect(throws: SolitonError.self, "\(bad)") { _ = try JSON.parse(Array(bad.utf8)) }
     }
     #expect(try JSON.parse(Array("NaN".utf8)).pythonDumps() == "NaN")
+    // Python reads -0 as the integer 0, and an overflowing float as infinity.
+    #expect(try JSON.parse(Array("[-0, -0.0, 1e400, -1E400, Infinity]".utf8)).pythonDumps()
+            == "[0, -0.0, Infinity, -Infinity, Infinity]")
+}
+
+@Test func aMalformedEmbeddingTableIsRefusedNotTrapped() throws {
+    let scratch = try Scratch()
+    try scratch.write("t/embedding.json", #"{"format": {"kind": "fp16"}, "tensors": ["e"]}"#)
+    func header(_ text: String, length: UInt64? = nil, data: Int = 0) -> Data {
+        var bytes = Data()
+        withUnsafeBytes(of: (length ?? UInt64(text.utf8.count)).littleEndian) { bytes.append(contentsOf: $0) }
+        return bytes + Data(text.utf8) + Data(count: data)
+    }
+    for table in [header("{}", length: UInt64.max), header("{}", length: 1 << 40),
+                  header(#"{"e": {"dtype": "F16", "shape": [2, 2], "data_offsets": [-8, 0]}}"#, data: 8),
+                  header(#"{"e": {"dtype": "F16", "shape": [2, -2], "data_offsets": [0, -8]}}"#, data: 8),
+                  header(#"{"e": {"dtype": "F16", "shape": [2, 2], "data_offsets": [8, 16]}}"#, data: 8)] {
+        try scratch.write("t/embedding.safetensors", table)
+        #expect(throws: SolitonError.self) { _ = try EmbeddingTable(directory: scratch.url.appendingPathComponent("t")) }
+    }
+}
+
+@Test func aNonIntegerScalarIsRefusedNotTrapped() throws {
+    let t = try Tensor(.float32, [])
+    for v: Float in [.nan, .infinity, 2.5] {
+        t.floats()[0] = v
+        #expect(throws: SolitonError.self) { _ = try t.scalar() }
+    }
+    t.floats()[0] = 7
+    #expect(try t.scalar() == 7)
+    #expect(saturating(.nan) == 0 && saturating(.infinity) == .max && saturating(-1e20) == .min)
 }

@@ -77,6 +77,16 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
         return soliton_session_create(bundle, &opts, &session)
     }
     #expect(refused == SOLITON_E_INVALID && lastError().contains("temperature -1"))
+    var zeroFilled = soliton_sampling()                     // top_p 0 there takes the default, every token
+    zeroFilled.size = UInt32(MemoryLayout<soliton_sampling>.size)
+    zeroFilled.temperature = 1
+    var sampled: OpaquePointer?
+    let accepted = withUnsafePointer(to: &zeroFilled) { p in
+        opts.sampling = p
+        return soliton_session_create(bundle, &opts, &sampled)
+    }
+    #expect(accepted == SOLITON_OK, "\(lastError())")
+    soliton_session_destroy(sampled)
     opts.sampling = nil
     #expect(soliton_session_create(bundle, &opts, &session) == SOLITON_OK && session != nil)
     soliton_bundle_close(bundle)                             // the session keeps it open

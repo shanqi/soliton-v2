@@ -52,7 +52,7 @@ typedef struct soliton_open_opts {
 typedef struct soliton_sampling {
     uint32_t size;
     float temperature;            /* 0: greedy (the default) */
-    float top_p;                  /* in (0, 1]; 1 (the default): every token top_k keeps */
+    float top_p;                  /* in (0, 1]; 0 or 1 (the default): every token top_k keeps */
     uint32_t top_k;               /* 0 (the default): every token */
     uint64_t seed;                /* the random stream's seed */
 } soliton_sampling;

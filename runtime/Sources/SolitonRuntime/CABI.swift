@@ -61,7 +61,8 @@ private func field<Struct, T>(_ options: UnsafePointer<Struct>, _ field: KeyPath
 
 private func sampling(_ params: UnsafePointer<soliton_sampling>?) throws -> SamplingParams {
     guard let params else { return .greedy }
-    let p = SamplingParams(temperature: field(params, \.temperature) ?? 0, topP: field(params, \.top_p) ?? 1,
+    let topP = field(params, \.top_p) ?? 1
+    let p = SamplingParams(temperature: field(params, \.temperature) ?? 0, topP: topP == 0 ? 1 : topP,
                            topK: Int(field(params, \.top_k) ?? 0), seed: field(params, \.seed) ?? 0)
     guard p.temperature >= 0, p.topP > 0, p.topP <= 1 else {
         throw SolitonError.invalid("sampling at temperature \(p.temperature), top_p \(p.topP)")

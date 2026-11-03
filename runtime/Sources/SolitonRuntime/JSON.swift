@@ -89,12 +89,13 @@ public enum JSON: Equatable, Sendable {
         }
     }
 
-    /// An integer as written; a float as Python's repr, which a document Python wrote already holds.
+    /// An integer as Python writes it (`-0` is 0); a float as Python's repr, which a document Python wrote already
+    /// holds, an overflowing one as `Infinity`.
     static func pythonNumber(_ text: String) -> String {
-        if text.allSatisfy({ $0 == "-" || $0.isASCII && $0.isNumber }) || ["NaN", "Infinity", "-Infinity"].contains(text) {
-            return text
-        }
+        if ["NaN", "Infinity", "-Infinity"].contains(text) { return text }
+        if text.allSatisfy({ $0 == "-" || $0.isASCII && $0.isNumber }) { return text == "-0" ? "0" : text }
         guard let value = Double(text) else { return text }
+        if value.isInfinite { return value < 0 ? "-Infinity" : "Infinity" }
         return value.description
     }
 
