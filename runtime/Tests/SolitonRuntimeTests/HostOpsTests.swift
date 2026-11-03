@@ -1,0 +1,101 @@
+import CryptoKit
+import Foundation
+@testable import SolitonRuntime
+import Testing
+
+/// Each host op against the compiler's interpreter (ADR-034: the runtime computes each host op as the interpreter
+/// does), bit for bit, on the cases tests/runtime/swift_fixtures.py drew from `soliton.interp.lowered`.
+
+var greedy: HostOps.Environment { HostOps.Environment(table: nil) { Sampler.argmax($0) } }
+
+@Test func everyHostOpGivesTheInterpretersBits() throws {
+    let cases = try Fixtures.json("host_ops.json")["cases"]!.array!
+    var ops = Set<String>()
+    for c in cases {
+        let op = c["op"]!.string!, attrs = c["attrs"]!.object!
+        ops.insert(op)
+        let args = try c["args"]!.array!.map(Fixtures.tensor)
+        let outputs = try HostOps.outputs(op, args, attrs, table: nil).map { try Tensor($0.0, $0.1) }
+        let results = try HostOps.run(op, args, attrs, into: outputs, greedy)
+        let want = c["outputs"]!.array!
+        try #require(results.count == want.count, "\(op) \(attrs)")
+        for (got, w) in zip(results, want) {
+            #expect(got.dtype == Fixtures.dtype(w["dtype"]!.string!), "\(op) \(attrs)")
+            #expect(got.shape == w["shape"]!.array!.map { $0.int! }, "\(op) \(attrs)")
+            #expect(Fixtures.bits(got) == w["bits"]!.array!.map { $0.int! }, "\(op) \(c["args"]!.pythonDumps().prefix(80))")
+        }
+    }
+    #expect(ops == HostOps.names.subtracting(["host.embedding_lookup"]))
+}
+
+@Test func theEmbeddingLookupDequantizesTheTablesRows() throws {
+    for e in try Fixtures.json("host_ops.json")["embedding"]!.array! {
+        let scratch = try Scratch()
+        try scratch.write("t/embedding.safetensors", Fixtures.bytes(e["parts"]!))
+        try scratch.write("t/embedding.json", e["described"]!.pythonDumps())
+        let table = try EmbeddingTable(directory: scratch.url.appendingPathComponent("t"))
+        let ids = e["ids"]!.array!.map { $0.int! }
+        let tokens = try Tensor(.int32, [ids.count])
+        for (i, id) in ids.enumerated() { tokens.ints()[i] = Int32(id) }
+        let attrs = e["attrs"]!.object!
+        let outputs = try HostOps.outputs("host.embedding_lookup", [tokens], attrs, table: table)
+            .map { try Tensor($0.0, $0.1) }
+        let env = HostOps.Environment(table: table) { Sampler.argmax($0) }
+        let got = try HostOps.run("host.embedding_lookup", [tokens], attrs, into: outputs, env)[0]
+        #expect(got.shape == e["rows"]!["shape"]!.array!.map { $0.int! })
+        #expect(Fixtures.bits(got) == e["rows"]!["bits"]!.array!.map { $0.int! })
+        tokens.ints()[0] = Int32(table.rows)                // past the table
+        #expect(throws: SolitonError.self) { try HostOps.run("host.embedding_lookup", [tokens], attrs, into: outputs, env) }
+    }
+}
+
+/// The sha256 of fp16 bit patterns, little-endian, in order.
+func digest(_ tensors: [Tensor]) -> String {
+    var hasher = SHA256()
+    for t in tensors {
+        precondition(t.dtype == .float16)
+        hasher.update(bufferPointer: UnsafeRawBufferPointer(start: t.pointer, count: t.byteCount))
+    }
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+@Test func ropeTablesAndMasksMatchTheInterpreterAtEveryPositionOfABucket() throws {
+    let d = try Fixtures.json("host_ops.json")["digests"]!
+    for name in ["rope_decode", "rope_prefill"] {
+        let attrs = d[name]!["attrs"]!.object!, range = d[name]!["offsets"]!.array!.map { $0.int! }
+        let shapes = try HostOps.outputs("host.rope_tables", [try int(0, shape: [])], attrs, table: nil)
+        let cos = try Tensor(shapes[0].0, shapes[0].1), sin = try Tensor(shapes[1].0, shapes[1].1)
+        var hasher = SHA256()
+        for p in stride(from: range[0], to: range[1], by: range[2]) {
+            _ = try HostOps.run("host.rope_tables", [try int(p, shape: [])], attrs, into: [cos, sin], greedy)
+            for t in [cos, sin] { hasher.update(bufferPointer: UnsafeRawBufferPointer(start: t.pointer, count: t.byteCount)) }
+        }
+        #expect(hasher.finalize().map { String(format: "%02x", $0) }.joined() == d[name]!["sha256"]!.string!, "\(name)")
+    }
+    let decode = d["mask_decode"]!, prefill = d["mask_prefill"]!
+    var masks: [Tensor] = []
+    for p in decode["positions"]!.array!.map({ $0.int! }) {
+        let attrs = decode["attrs"]!.object!
+        let out = try HostOps.outputs("host.make_mask", [try int(p, shape: [])], attrs, table: nil)[0]
+        masks.append(try HostOps.run("host.make_mask", [try int(p, shape: [])], attrs, into: [try Tensor(out.0, out.1)],
+                                     greedy)[0])
+    }
+    #expect(digest(masks) == decode["sha256"]!.string!)
+    masks = []
+    for chunk in prefill["chunks"]!.array! {
+        let (p, n) = (chunk.array![0].int!, chunk.array![1].int!), attrs = prefill["attrs"]!.object!
+        let args = [try int(p, shape: []), try int(n)]
+        let out = try HostOps.outputs("host.make_mask", args, attrs, table: nil)[0]
+        masks.append(try HostOps.run("host.make_mask", args, attrs, into: [try Tensor(out.0, out.1)], greedy)[0])
+    }
+    #expect(digest(masks) == prefill["sha256"]!.string!)
+}
+
+@Test func aKVStoreRefusesToWritePastTheCache() throws {
+    let cache = try Tensor(.float16, [1, 2, 1, 8]), new = try Tensor(.float16, [1, 2, 1, 4])
+    #expect(throws: SolitonError(.capacity, "the KV cache holds 8 positions; writing 4 at 5 overflows it")) {
+        _ = try HostOps.kvStore([cache, new, try int(5, shape: [])])
+    }
+    _ = try HostOps.kvStore([cache, new, try int(5, shape: []), try int(3)])     // three real columns fit
+    #expect(throws: SolitonError.self) { _ = try HostOps.kvStore([cache, new, try int(0, shape: []), try int(5)]) }
+}

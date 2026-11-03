@@ -1,0 +1,452 @@
+import Foundation
+import os
+
+/// A bundle's component opened for running (11-runtime.md): its manifest, its embedding table, and the model host
+/// that loads its functions. Sessions on one runtime run their step programs one at a time.
+public final class Runtime {
+    public let bundle: BundleManifest
+    let host: ModelHost
+    let table: EmbeddingTable?
+    let lock = NSRecursiveLock()
+    let signposter = OSSignposter(subsystem: "dev.soliton.runtime", category: .pointsOfInterest)
+    /// The step executor's tests replace host ops with their own here (a nil result runs the runtime's op).
+    var hostOverride: ((Session, Step, [Tensor]) throws -> [Tensor]?)?
+
+    /// Opens the bundle at `url` for `component`; `loader` replaces Core ML (the step executor's tests).
+    public init(url: URL, units: ComputeUnits = .cpuAndNeuralEngine, component: String = "text",
+                checkHash: Bool = false, loader: FunctionLoader? = nil) throws {
+        bundle = try BundleManifest(url: url, component: component, checkHash: checkHash)
+        table = try EmbeddingTable(directory: bundle.embedding)
+        host = ModelHost(bundle: bundle, loader: loader ?? CoreMLLoader(units: units))
+    }
+
+    /// A runtime on a manifest already read, without an embedding table (the step executor's tests).
+    init(bundle: BundleManifest, loader: FunctionLoader) {
+        self.bundle = bundle
+        table = nil
+        host = ModelHost(bundle: bundle, loader: loader)
+    }
+
+    /// The functions loaded now.
+    public var loaded: Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(host.loaded.keys)
+    }
+
+    /// A new session at KV capacity `capacity` (the largest bucket by default).
+    public func session(capacity: Int? = nil, sampling: SamplingParams = .greedy) throws -> Session {
+        lock.lock()
+        defer { lock.unlock() }
+        let session = try Session(runtime: self, capacity: capacity, sampler: Sampler(sampling))
+        host.register(session)
+        return session
+    }
+}
+
+/// Diagnostics a session keeps (`soliton_stats`); the harness takes headline timings with its own driver.
+public struct SessionStats: Sendable, Equatable {
+    public var decodeSteps = 0
+    public var prefillTokens = 0
+    public var predictions = 0
+    public var loads = 0
+    public var loadNanos: UInt64 = 0
+    public var lastDecodeNanos: UInt64 = 0
+    public var lastDecodePredictNanos: UInt64 = 0
+    public var lastPrefillNanos: UInt64 = 0
+}
+
+/// One conversation's state on a runtime (11-runtime.md's Session and StateManager, with the StepExecutor):
+/// - The KV caches, and any state a function takes as an input, are host tensors that live across steps; a KV store
+///   writes each step's new columns into them in place, and Core ML reads them where they are.
+/// - The conv and recurrent states live in MLStates, one for each set of states a package's functions name, made by
+///   the first function to use them. Before a function is released its MLStates are read out to host tensors, and
+///   the next function to use those states writes them into an MLState of its own (ADR-035).
+/// - A step program runs in its stages (ADR-038): a prefill runs each stage over all of a prompt's chunks, so each
+///   prefill function loads once per prompt. A session prefills a prompt and then decodes, never interleaving the two.
+/// - Every tensor a step writes is kept and reused by the next run of its program, and each `predict` step's call
+///   site (its inputs and output backings bound) is built once, so a decode step allocates nothing.
+/// - A position never passes the KV capacity: a step that would is refused before it runs.
+public final class Session {
+    let runtime: Runtime
+    public let capacity: Int?
+    public private(set) var position = 0
+    public private(set) var stats = SessionStats()
+    let sampler: Sampler
+    /// Persistent bindings held on the host (KV caches), by binding.
+    var persistent: [String: Tensor] = [:]
+    let persistentNames: Set<String>
+    var groups: [Group: Held] = [:]
+    var staged: [String: [[Int]]] = [:]
+    /// Each program's kept bindings (its single chunk's) and call sites, reused from run to run.
+    var frames: [String: [String: Tensor]] = [:]
+    var sites: [SiteKey: Site] = [:]
+    /// The last decode step's logits (V,) and sampled token.
+    public private(set) var logits: Tensor?
+    public private(set) var nextToken: Int32?
+    private var predictNanos: UInt64 = 0
+
+    struct Group: Hashable {
+        let package: String
+        let bindings: [String]
+    }
+
+    enum Held {
+        case live(maker: String, state: FunctionState)
+        case host(maker: String, values: [String: Tensor])
+    }
+
+    struct SiteKey: Hashable {
+        let program: String
+        let step: Int
+    }
+
+    struct Site {
+        let function: String
+        let generation: Int
+        let tensors: [ObjectIdentifier]
+        let site: CallSite
+    }
+
+    init(runtime: Runtime, capacity: Int?, sampler: Sampler) throws {
+        self.runtime = runtime
+        self.sampler = sampler
+        let kv = runtime.bundle.states.first { $0.kind == "kv" }
+        if let capacity, let kv, !kv.buckets.contains(capacity) {
+            throw SolitonError.invalid("capacity \(capacity) is not one of the bundle's buckets \(kv.buckets)")
+        }
+        self.capacity = capacity ?? kv?.buckets.max()
+        persistentNames = runtime.bundle.persistent
+    }
+
+    var bundle: BundleManifest { runtime.bundle }
+
+    func programName(_ entry: String) -> String { "\(entry)_t\(capacity.map(String.init) ?? "None")" }
+
+    // ------------------------------------------------------------------------------------------- the driver
+
+    /// Ready the decode program (or `program`): every other function released and its eager ones loaded, so that
+    /// its first run is timed like the rest.
+    public func prepare(_ program: String? = nil) throws {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
+        let name = program ?? programName("decode")
+        guard bundle.programs[name] != nil else { throw SolitonError.invalid("no step program \(name)") }
+        let keys = eager(name)
+        try runtime.host.hold(keys)
+        for key in keys.sorted() { try load(key) }
+    }
+
+    /// Every token of `ids` into the states: the prefill program over the prompt's chunks, stage by stage (or decode
+    /// steps where the bundle has none). A prefill that fails leaves the states part-way through the prompt.
+    public func prefill(_ ids: [Int32]) throws {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
+        try room(ids.count)
+        let name = programName("prefill")
+        let start = Clock.now()
+        defer { stats.lastPrefillNanos = Clock.now() - start }
+        guard let program = bundle.programs[name] else {
+            for token in ids { try decode(token) }
+            return
+        }
+        guard let chunk = program.first?.attrs["shape"]?.array?.last?.int, chunk > 0 else {
+            throw SolitonError.format("\(name): its first step gives no chunk shape")
+        }
+        var chunks: [[String: Tensor]] = []
+        for start in stride(from: 0, to: ids.count, by: chunk) {
+            let part = ids[start..<min(start + chunk, ids.count)]
+            let tokens = try Tensor(.int32, [chunk])
+            for (i, t) in part.enumerated() { tokens.ints()[i] = t }
+            chunks.append(["tokens": tokens, "position": try scalar(position + start),
+                           "lengths": try Tensor(.int32, [1]).filled(Int32(part.count))])
+        }
+        if !chunks.isEmpty { _ = try run(name, chunks, keep: false) }
+        position += ids.count
+        stats.prefillTokens += ids.count
+    }
+
+    /// One decode step of `token` at the session's position: (logits (V,), the next token).
+    @discardableResult
+    public func decode(_ token: Int32) throws -> (logits: Tensor, next: Int32) {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
+        try room(1)
+        let name = programName("decode")
+        let start = Clock.now()
+        predictNanos = 0
+        let frame = frames[name] ?? [:]
+        let tokens = try frame["tokens"] ?? Tensor(.int32, [1])
+        let positions = try frame["position"] ?? Tensor(.int32, [])
+        tokens.ints()[0] = token
+        positions.ints()[0] = Int32(position)
+        let out = try run(name, [["tokens": tokens, "position": positions]], keep: true)[0]
+        guard let logits = out["logits"], logits.dtype == .float32, let next = out["next_token"], next.count == 1 else {
+            throw SolitonError.runtime("\(name) gives no float32 logits and one next token")
+        }
+        position += 1
+        self.logits = logits
+        nextToken = next.ints()[0]
+        stats.decodeSteps += 1
+        stats.lastDecodeNanos = Clock.now() - start
+        stats.lastDecodePredictNanos = predictNanos
+        return (logits, next.ints()[0])
+    }
+
+    /// The prompt prefilled but its last token, which decode takes and continues from: (tokens, logits).
+    public func generate(_ prompt: [Int32], maxTokens: Int, stop: Set<Int32> = []) throws -> ([Int32], [[Float]]) {
+        guard let last = prompt.last else { throw SolitonError.invalid("an empty prompt") }
+        try prefill(Array(prompt.dropLast()))
+        var token = last, tokens: [Int32] = [], rows: [[Float]] = []
+        for _ in 0..<maxTokens {
+            let (logits, next) = try decode(token)
+            token = next
+            tokens.append(next)
+            rows.append(Array(logits.floats()))
+            if stop.contains(next) { break }
+        }
+        return (tokens, rows)
+    }
+
+    /// Zero every state, start the sampler's stream again from its seed and return to position 0: the session is then
+    /// as a new one.
+    public func reset() throws {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
+        for tensor in persistent.values { tensor.zero() }
+        groups = [:]
+        sampler.reseed()
+        position = 0
+        logits = nil
+        nextToken = nil
+        stats = SessionStats()
+    }
+
+    func room(_ n: Int) throws {
+        if let capacity, position + n > capacity {
+            throw SolitonError.capacity("the KV cache holds \(capacity) positions; \(n) more at position \(position) "
+                                        + "would overflow it")
+        }
+    }
+
+    func scalar(_ value: Int) throws -> Tensor { try Tensor(.int32, []).filled(Int32(value)) }
+
+    // ---------------------------------------------------------------------------------- the step executor
+
+    /// The eager functions that step program `name` calls.
+    func eager(_ name: String) -> Set<String> {
+        Set((bundle.programs[name] ?? []).compactMap { step in
+            step.isPredict && bundle.functions[step.function ?? ""]?.load == .eager ? step.function : nil
+        })
+    }
+
+    /// The function `key`, loaded if it is not (counted in the session's stats), and its load's generation.
+    @discardableResult
+    func load(_ key: String) throws -> (LoadedFunction, Int) {
+        let (function, generation, nanos) = try runtime.host.function(key)
+        if let nanos {
+            stats.loads += 1
+            stats.loadNanos += nanos
+        }
+        return (function, generation)
+    }
+
+    /// Step program `name` over `chunks` (each chunk's inputs), each stage over every chunk before the next, so that a
+    /// function loads once for all of them; one that loads on demand is released when the run next calls another.
+    /// The run first releases every loaded function but the eager ones it calls. Without `keep`, a chunk's bindings
+    /// that no later stage reads are dropped when it finishes a stage, as a long prompt's chunks would otherwise hold
+    /// every segment's results. A kept run of one chunk (a decode step) reuses the tensors and call sites of the
+    /// program's last such run. Returns each chunk's bindings, the persistent ones included.
+    func run(_ name: String, _ chunks: [[String: Tensor]], keep: Bool) throws -> [[String: Tensor]] {
+        guard let program = bundle.programs[name] else { throw SolitonError.invalid("no step program \(name)") }
+        let reuse = keep && chunks.count == 1
+        try runtime.host.hold(eager(name))
+        if staged[name] == nil { staged[name] = Stages.of(program, persistent: persistentNames) }
+        let stages = staged[name]!
+        var order: [(stage: Int, chunk: Int, step: Int)] = []
+        for (n, group) in stages.enumerated() {
+            for c in chunks.indices { order += group.map { (n, c, $0) } }
+        }
+        var last: [String: Int] = [:]
+        for (n, group) in stages.enumerated() {
+            for s in group { for b in program[s].footprint.reads { last[b] = n } }
+        }
+        var released = Set<Int>(), after: String? = nil
+        for i in order.indices.reversed() where program[order[i].step].isPredict {
+            let function = program[order[i].step].function
+            if function != after, bundle.functions[function ?? ""]?.load == .onDemand { released.insert(i) }
+            after = function
+        }
+        var local = chunks
+        if reuse { local[0] = (frames[name] ?? [:]).merging(chunks[0]) { $1 } }
+        for (i, (n, c, s)) in order.enumerated() {
+            let step = program[s]
+            let results: [(String, Tensor)]
+            do {
+                if step.isPredict {
+                    results = try predict(step, program: name, &local[c], cached: reuse)
+                    if released.contains(i) {
+                        try runtime.host.hold(Set(runtime.host.loaded.keys).subtracting([step.function!]))
+                    }
+                } else {
+                    results = try host(step, &local[c])
+                }
+            } catch let e as SolitonError {
+                throw e.within("component \(bundle.component): step \(s) of \(name) (\(step.function ?? step.op))")
+            }
+            for (b, r) in results { try assign(b, r, &local[c]) }
+            if !keep && (i + 1 == order.count || order[i + 1].stage != n || order[i + 1].chunk != c) {
+                for b in local[c].keys where (last[b] ?? -1) <= n { local[c][b] = nil }
+            }
+        }
+        if reuse { frames[name] = local[0] }
+        return local.map { $0.merging(persistent) { a, _ in a } }
+    }
+
+    /// A binding's tensor: the chunk's own, else the session's persistent one (allocated, zero, on first use, in its
+    /// state's dtype and shape per layer at the session's capacity).
+    func value(_ binding: String, _ local: [String: Tensor]) throws -> Tensor {
+        if let t = local[binding] ?? persistent[binding] { return t }
+        guard let spec = bundle.states.first(where: { $0.bindings.contains(binding) }) else {
+            throw SolitonError.runtime("binding \(binding) has no value")
+        }
+        let tensor = try Tensor(DType(manifest: spec.dtype), spec.shape(capacity: capacity))
+        persistent[binding] = tensor
+        return tensor
+    }
+
+    /// A step's result into the chunk's bindings, or into the persistent tensor it names (in place).
+    func assign(_ binding: String, _ tensor: Tensor, _ local: inout [String: Tensor]) throws {
+        guard persistentNames.contains(binding) else {
+            local[binding] = tensor
+            return
+        }
+        let target = try persistent[binding] ?? value(binding, [:])
+        if target === tensor { return }
+        guard target.shape == tensor.shape else {
+            throw SolitonError.runtime("a \(tensor.shape) result for state \(binding) of shape \(target.shape)")
+        }
+        if target.dtype == tensor.dtype {
+            target.pointer.copyMemory(from: tensor.pointer, byteCount: tensor.byteCount)
+        } else {
+            for i in 0..<tensor.count { HostOps.store(target, i, tensor.float(at: i)) }
+        }
+    }
+
+    /// The output tensor a step keeps for `binding`, reused when it has the shape and dtype asked and is none of the
+    /// step's arguments (a result bound to a state is written to a tensor of its own, then into the state's).
+    func output(_ binding: String, _ dtype: DType, _ shape: [Int], _ local: [String: Tensor], besides args: [Tensor])
+        throws -> Tensor {
+        if !persistentNames.contains(binding), let t = local[binding], t.dtype == dtype, t.shape == shape,
+           !args.contains(where: { $0 === t }) {
+            return t
+        }
+        return try Tensor(dtype, shape)
+    }
+
+    func host(_ step: Step, _ local: inout [String: Tensor]) throws -> [(String, Tensor)] {
+        let args = try step.inputs.map { try value($0, local) }
+        if let results = try runtime.hostOverride?(self, step, args) { return Array(zip(step.outputs, results)) }
+        let shapes = try HostOps.outputs(step.op, args, step.attrs, table: runtime.table)
+        if step.namesOutputs && step.op != "host.kv_store" && shapes.count != step.outputs.count {
+            throw SolitonError.format("\(step.op) gives \(shapes.count) outputs; the step binds \(step.outputs.count)")
+        }
+        let outputs = try zip(step.outputs + Array(repeating: "", count: max(0, shapes.count - step.outputs.count)),
+                              shapes).map { try output($0, $1.0, $1.1, local, besides: args) }
+        let env = HostOps.Environment(table: runtime.table) { [sampler] in sampler.draw($0) }
+        let results = try HostOps.run(step.op, args, step.attrs, into: outputs, env)
+        if step.namesOutputs && results.count != step.outputs.count {
+            throw SolitonError.format("\(step.op) gives \(results.count) results; the step binds \(step.outputs.count)")
+        }
+        return Array(zip(step.outputs, results))
+    }
+
+    /// A `predict` step's outputs by binding: its function run by Core ML on its package's MLState.
+    func predict(_ step: Step, program: String, _ local: inout [String: Tensor], cached: Bool)
+        throws -> [(String, Tensor)] {
+        let key = step.function!
+        let (function, generation) = try load(key)
+        let state = step.states.isEmpty ? nil : try mlState(key, step.states, function)
+        var inputs: [String: Tensor] = [:], outputs: [String: Tensor] = [:], results: [(String, Tensor)] = []
+        for p in step.namedInputs { inputs[p.port] = try value(p.binding, local) }
+        for p in step.namedOutputs {
+            guard let (dtype, shape) = function.outputs[p.port] else {
+                throw SolitonError.runtime("\(key) has no output \(p.port)")
+            }
+            let tensor = try output(p.binding, dtype, shape, local, besides: Array(inputs.values))
+            outputs[p.port] = tensor
+            results.append((p.binding, tensor))
+        }
+        let tensors = (step.namedInputs.map { inputs[$0.port]! } + step.namedOutputs.map { outputs[$0.port]! })
+            .map(ObjectIdentifier.init)
+        let siteKey = SiteKey(program: program, step: step.index)
+        let site: CallSite
+        if cached, let s = sites[siteKey], s.function == key, s.generation == generation, s.tensors == tensors {
+            site = s.site
+        } else {
+            site = try function.bind(inputs: inputs, outputs: outputs)
+            if cached { sites[siteKey] = Site(function: key, generation: generation, tensors: tensors, site: site) }
+        }
+        let interval = runtime.signposter.beginInterval("predict", id: runtime.signposter.makeSignpostID(), "\(key)")
+        let start = Clock.now()
+        defer {
+            predictNanos += Clock.now() - start
+            stats.predictions += 1
+            runtime.signposter.endInterval("predict", interval)
+        }
+        try site.run(state: state)
+        return results
+    }
+
+    /// The MLState of the states `bindings` in the function's package, made by the first function to use them: zero,
+    /// or the values read out, by binding, when the function that made the previous one was released.
+    func mlState(_ key: String, _ bindings: [String], _ function: LoadedFunction) throws -> FunctionState {
+        let group = Group(package: String(key.prefix { $0 != "." }), bindings: bindings)
+        var held: [String: Tensor] = [:]
+        switch groups[group] {
+        case .live(_, let state)?: return state
+        case .host(_, let values)?: held = values
+        case nil:
+            let taken = Set(bindings).intersection(groups.keys.flatMap(\.bindings))
+            if !taken.isEmpty {
+                throw SolitonError.runtime("\(key) binds states \(taken.sorted()) that the session holds in another "
+                                           + "group: they would start from zero")
+            }
+        }
+        let ports = bundle.functions[key]?.states ?? []
+        guard ports.count == bindings.count else {
+            throw SolitonError.format("\(key) has \(ports.count) states; its step binds \(bindings.count)")
+        }
+        let state = try function.makeState()
+        for (port, b) in zip(ports, bindings) { try state.write(port.name, from: held[b]) }
+        groups[group] = .live(maker: key, state: state)
+        return state
+    }
+
+    /// Before the functions `keys` are released: hold as host tensors, by binding, the states in the MLStates they
+    /// made, and drop the call sites bound to them, which would keep their models loaded.
+    func readOut(_ keys: Set<String>) throws {
+        for (group, held) in groups {
+            guard case .live(let maker, let state) = held, keys.contains(maker) else { continue }
+            let ports = bundle.functions[maker]?.states ?? []
+            var values: [String: Tensor] = [:]
+            for (port, b) in zip(ports, group.bindings) {
+                let tensor = try Tensor(DType(manifest: port.dtype), port.shape)
+                try state.read(port.name, into: tensor)
+                values[b] = tensor
+            }
+            groups[group] = .host(maker: maker, values: values)
+        }
+        sites = sites.filter { !keys.contains($0.value.function) }
+    }
+}
+
+extension Tensor {
+    /// The tensor with every element `value`.
+    func filled(_ value: Int32) -> Tensor {
+        for i in 0..<count {
+            if dtype == .int32 { ints()[i] = value } else { HostOps.store(self, i, Float(value)) }
+        }
+        return self
+    }
+}

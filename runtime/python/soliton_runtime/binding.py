@@ -1,0 +1,211 @@
+"""The Swift runtime's C ABI (`runtime/Sources/CSoliton/include/soliton.h`) through ctypes, for the harness and its
+checks (11-runtime.md): `open` a bundle, then its sessions prefill and decode token ids.
+
+The library is $SOLITON_RUNTIME_LIB, else the most recently built of runtime/.build's release and debug
+`libsoliton.dylib` (`swift build --package-path runtime --product soliton [-c release]`).
+
+    with open(bundle) as b, b.session() as s:
+        tokens, logits = s.generate(prompt, max_tokens=32)"""
+import ctypes
+import os
+import pathlib
+
+import numpy as np
+
+ABI_VERSION = 1
+STATUS = {1: "SOLITON_E_INVALID", 2: "SOLITON_E_IO", 3: "SOLITON_E_FORMAT", 4: "SOLITON_E_UNSUPPORTED_OS",
+          5: "SOLITON_E_RESIDENCY", 6: "SOLITON_E_RUNTIME", 7: "SOLITON_E_CAPACITY", 8: "SOLITON_E_MEMORY"}
+UNITS = {"cpu_and_ne": 0, "cpu_only": 1}
+RUNTIME = pathlib.Path(__file__).resolve().parents[2]
+
+
+class SolitonError(RuntimeError):
+    """A status other than SOLITON_OK, with the runtime's message."""
+
+    def __init__(self, status, message):
+        super().__init__(f"{STATUS.get(status, status)}: {message}")
+        self.status = status
+
+
+class OpenOpts(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("compute_units", ctypes.c_uint32),
+                ("verify_content_hash", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+                ("component", ctypes.c_char_p)]
+
+
+class Sampling(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("temperature", ctypes.c_float), ("top_p", ctypes.c_float),
+                ("top_k", ctypes.c_uint32), ("seed", ctypes.c_uint64)]
+
+
+class SessionOpts(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("capacity", ctypes.c_uint32), ("sampling", ctypes.POINTER(Sampling))]
+
+
+class StepStats(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("reserved", ctypes.c_uint32)] + [
+        (name, ctypes.c_uint64) for name in ("position", "decode_steps", "prefill_tokens", "predictions", "loads",
+                                             "load_ns", "last_decode_ns", "last_decode_predict_ns",
+                                             "last_prefill_ns")]
+
+
+def library_path():
+    """$SOLITON_RUNTIME_LIB, else the most recently built libsoliton.dylib under runtime/.build."""
+    configured = os.environ.get("SOLITON_RUNTIME_LIB")
+    if configured:
+        return pathlib.Path(configured)
+    built = [p for p in (RUNTIME / ".build" / c / "libsoliton.dylib" for c in ("release", "debug")) if p.exists()]
+    if not built:
+        raise FileNotFoundError("no libsoliton.dylib: build it with `swift build --package-path runtime --product "
+                                "soliton`, or set SOLITON_RUNTIME_LIB")
+    return max(built, key=lambda p: p.stat().st_mtime)
+
+
+_libraries = {}
+
+
+def library(path=None):
+    """The C ABI loaded from `path` (default `library_path()`), its signatures declared and its version checked."""
+    path = pathlib.Path(path or library_path()).resolve()
+    if path in _libraries:
+        return _libraries[path]
+    lib = ctypes.CDLL(str(path))
+    handle, status, u32, i32 = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_int32
+    signatures = {
+        "soliton_abi_version": (u32, []),
+        "soliton_last_error": (ctypes.c_char_p, []),
+        "soliton_bundle_open": (status, [ctypes.c_char_p, ctypes.POINTER(OpenOpts), ctypes.POINTER(handle)]),
+        "soliton_bundle_close": (None, [handle]),
+        "soliton_session_create": (status, [handle, ctypes.POINTER(SessionOpts), ctypes.POINTER(handle)]),
+        "soliton_session_destroy": (None, [handle]),
+        "soliton_prepare": (status, [handle]),
+        "soliton_prefill": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t]),
+        "soliton_decode": (status, [handle, i32]),
+        "soliton_logits": (status, [handle, ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+                                    ctypes.POINTER(ctypes.c_size_t)]),
+        "soliton_sample": (status, [handle, ctypes.POINTER(Sampling), ctypes.POINTER(i32)]),
+        "soliton_reset": (status, [handle]),
+        "soliton_stats": (status, [handle, ctypes.POINTER(StepStats)]),
+    }
+    for name, (restype, argtypes) in signatures.items():
+        function = getattr(lib, name)
+        function.restype, function.argtypes = restype, argtypes
+    if lib.soliton_abi_version() != ABI_VERSION:
+        raise SolitonError(1, f"{path} implements C ABI {lib.soliton_abi_version()}, not {ABI_VERSION}")
+    _libraries[path] = lib
+    return lib
+
+
+def _check(lib, status):
+    if status:
+        raise SolitonError(status, (lib.soliton_last_error() or b"").decode())
+
+
+def sampling(temperature=0.0, top_p=1.0, top_k=0, seed=0):
+    return Sampling(ctypes.sizeof(Sampling), temperature, top_p, top_k, seed)
+
+
+class Bundle:
+    """An open bundle; close it, or use it as a context manager."""
+
+    def __init__(self, lib, handle, path):
+        self.lib, self.handle, self.path = lib, handle, path
+
+    def session(self, capacity=None, sampling_params=None):
+        """A session at KV capacity `capacity` (the largest bucket by default), its programs sampling with
+        `sampling_params` (a `sampling(...)`; greedy by default)."""
+        params = sampling_params
+        opts = SessionOpts(ctypes.sizeof(SessionOpts), capacity or 0,
+                           ctypes.pointer(params) if params is not None else None)
+        handle = ctypes.c_void_p()
+        _check(self.lib, self.lib.soliton_session_create(self.handle, ctypes.byref(opts), ctypes.byref(handle)))
+        return Session(self.lib, handle)
+
+    def close(self):
+        if self.handle:
+            self.lib.soliton_bundle_close(self.handle)
+            self.handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class Session:
+    """A session on an open bundle, as the prototype's `Session`: `prefill`, `decode`, `generate`."""
+
+    def __init__(self, lib, handle):
+        self.lib, self.handle = lib, handle
+
+    def prepare(self):
+        _check(self.lib, self.lib.soliton_prepare(self.handle))
+
+    def prefill(self, ids):
+        ids = np.ascontiguousarray(ids, np.int32)
+        _check(self.lib, self.lib.soliton_prefill(self.handle, ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                                                  len(ids)))
+
+    def decode(self, token):
+        """One decode step of `token`: (logits (V,) float32, a copy; the next token)."""
+        _check(self.lib, self.lib.soliton_decode(self.handle, int(token)))
+        return self.logits(), self.sample()
+
+    def logits(self):
+        pointer, n = ctypes.POINTER(ctypes.c_float)(), ctypes.c_size_t()
+        _check(self.lib, self.lib.soliton_logits(self.handle, ctypes.byref(pointer), ctypes.byref(n)))
+        return np.ctypeslib.as_array(pointer, (n.value,)).copy()
+
+    def sample(self, params=None):
+        """The program's sampled token (`params` None), or a draw from the last logits with `params`."""
+        token = ctypes.c_int32()
+        _check(self.lib, self.lib.soliton_sample(self.handle, ctypes.byref(params) if params is not None else None,
+                                                 ctypes.byref(token)))
+        return token.value
+
+    def reset(self):
+        _check(self.lib, self.lib.soliton_reset(self.handle))
+
+    def stats(self):
+        out = StepStats(ctypes.sizeof(StepStats))
+        _check(self.lib, self.lib.soliton_stats(self.handle, ctypes.byref(out)))
+        return {name: getattr(out, name) for name, _ in StepStats._fields_ if name not in ("size", "reserved")}
+
+    @property
+    def position(self):
+        return self.stats()["position"]
+
+    def generate(self, prompt, max_tokens, stop=()):
+        """The prompt prefilled but its last token, which decode takes and continues from: ([tokens], [logits])."""
+        if not prompt:
+            raise SolitonError(1, "an empty prompt")
+        self.prefill(list(prompt[:-1]))
+        token, tokens, logits = prompt[-1], [], []
+        for _ in range(max_tokens):
+            row, token = self.decode(token)
+            tokens.append(token)
+            logits.append(row)
+            if token in stop:
+                break
+        return tokens, logits
+
+    def close(self):
+        if self.handle:
+            self.lib.soliton_session_destroy(self.handle)
+            self.handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def open(path, units="cpu_and_ne", verify_hash=False, component="text", lib=None):  # noqa: A001 - the binding's verb
+    """The bundle at `path` on `units` ("cpu_and_ne" or "cpu_only")."""
+    lib = library(lib)
+    opts = OpenOpts(ctypes.sizeof(OpenOpts), UNITS[units], int(verify_hash), 0, component.encode())
+    handle = ctypes.c_void_p()
+    _check(lib, lib.soliton_bundle_open(str(path).encode(), ctypes.byref(opts), ctypes.byref(handle)))
+    return Bundle(lib, handle, path)

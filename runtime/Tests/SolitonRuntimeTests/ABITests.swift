@@ -1,6 +1,10 @@
 import CSoliton
+import Foundation
 import SolitonRuntime
 import Testing
+
+// The C ABI's contract (soliton.h) on bundles without compiled models: what fails before a function loads, and how
+// it fails. Its runs on compiled models are in tests/runtime/test_binding.py.
 
 @Test func abiVersionMatchesHeader() {
     #expect(SolitonRuntime.abiVersion == SOLITON_ABI_VERSION)
@@ -15,4 +19,111 @@ import Testing
     for (status, raw) in codes {
         #expect(Int(status.rawValue) == raw)
     }
+}
+
+func lastError() -> String { String(cString: soliton_last_error()) }
+
+let openSize = UInt32(MemoryLayout<soliton_open_opts>.size)
+
+func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, OpaquePointer?) {
+    var handle: OpaquePointer?
+    var o = opts ?? soliton_open_opts(size: openSize, compute_units: 1, verify_content_hash: 0, reserved: 0,
+                                      component: nil)
+    let status = url.path.withCString { soliton_bundle_open($0, &o, &handle) }
+    return (status, handle)
+}
+
+@Test func openingRefusesWhatItCannotReadWithAStatusAndAMessage() throws {
+    let scratch = try Scratch()
+    var handle: OpaquePointer?
+    #expect(soliton_bundle_open(nil, nil, &handle) == SOLITON_E_INVALID && handle == nil)
+    #expect(lastError().contains("must not be NULL"))
+    #expect(open(scratch.url.appendingPathComponent("none")).0 == SOLITON_E_IO)
+    #expect(lastError().contains("no readable manifest"))
+    try scratch.write("bad.soliton/manifest.json", "{\"format\": ")
+    #expect(open(scratch.url.appendingPathComponent("bad.soliton")).0 == SOLITON_E_FORMAT)
+    let newer = try Scratch()
+    #expect(open(try syntheticBundle(newer, minOS: "99.0")).0 == SOLITON_E_UNSUPPORTED_OS)
+    #expect(lastError().contains("the bundle needs macOS 99.0"))
+    let url = try syntheticBundle(scratch)
+    var opts = soliton_open_opts(size: openSize, compute_units: 7, verify_content_hash: 0, reserved: 0, component: nil)
+    #expect(open(url, opts).0 == SOLITON_E_INVALID && lastError().contains("compute units 7"))
+    opts.compute_units = 1
+    let vision = strdup("vision")!
+    defer { free(vision) }
+    opts.component = UnsafePointer(vision)
+    #expect(open(url, opts).0 == SOLITON_E_FORMAT && lastError().contains("no component vision"))
+    opts.size = 4                                           // only `size`: every other field takes its default
+    let (status, bundle) = open(url, opts)
+    #expect(status == SOLITON_OK && lastError() == "")      // each call clears the thread's last error
+    soliton_bundle_close(bundle)
+    soliton_bundle_close(nil)
+    soliton_session_destroy(nil)
+}
+
+@Test func aSessionRefusesBadArgumentsAndPassingItsCapacityBeforeAnyLoad() throws {
+    let scratch = try Scratch()
+    let (status, bundle) = open(try syntheticBundle(scratch))
+    try #require(status == SOLITON_OK)
+    var session: OpaquePointer?
+    var opts = soliton_session_opts(size: UInt32(MemoryLayout<soliton_session_opts>.size), capacity: 32, sampling: nil)
+    #expect(soliton_session_create(bundle, &opts, &session) == SOLITON_E_INVALID && session == nil)
+    #expect(lastError().contains("capacity 32 is not one of the bundle's buckets [16]"))
+    var hot = soliton_sampling(size: UInt32(MemoryLayout<soliton_sampling>.size), temperature: -1, top_p: 1, top_k: 0,
+                               seed: 0)
+    opts.capacity = 0
+    let refused = withUnsafePointer(to: &hot) { p in
+        opts.sampling = p
+        return soliton_session_create(bundle, &opts, &session)
+    }
+    #expect(refused == SOLITON_E_INVALID && lastError().contains("temperature -1"))
+    opts.sampling = nil
+    #expect(soliton_session_create(bundle, &opts, &session) == SOLITON_OK && session != nil)
+    soliton_bundle_close(bundle)                             // the session keeps it open
+    var stats = soliton_step_stats()
+    stats.size = UInt32(MemoryLayout<soliton_step_stats>.size)
+    #expect(soliton_stats(session, &stats) == SOLITON_OK && stats.position == 0)
+    #expect(stats.size == UInt32(MemoryLayout<soliton_step_stats>.size))
+    let tokens = [Int32](repeating: 2, count: 17)
+    #expect(soliton_prefill(session, tokens, 17) == SOLITON_E_CAPACITY)
+    #expect(lastError() == "the KV cache holds 16 positions; 17 more at position 0 would overflow it")
+    #expect(soliton_prefill(session, nil, 3) == SOLITON_E_INVALID)
+    #expect(soliton_prefill(nil, tokens, 1) == SOLITON_E_INVALID && lastError().contains("NULL"))
+    var logits: UnsafePointer<Float>?, n = 0, token: Int32 = 0
+    #expect(soliton_logits(session, &logits, &n) == SOLITON_E_INVALID && lastError().contains("no decode step yet"))
+    #expect(soliton_sample(session, nil, &token) == SOLITON_E_INVALID)
+    #expect(soliton_sample(session, nil, nil) == SOLITON_E_INVALID)
+    #expect(soliton_decode(session, 99) == SOLITON_E_INVALID)           // the table has 40 rows
+    #expect(lastError().contains("step 0 of decode_t16 (host.embedding_lookup): token 99 is outside"), "\(lastError())")
+    #expect(soliton_decode(session, 5) == SOLITON_E_RESIDENCY)          // no compiled model: the load fails
+    #expect(lastError().contains("sb00.decode_t16: cannot load function decode_t16"), "\(lastError())")
+    #expect(soliton_prepare(session) == SOLITON_E_RESIDENCY)
+    #expect(soliton_stats(session, &stats) == SOLITON_OK && stats.position == 0 && stats.decode_steps == 0)
+    stats = soliton_step_stats()
+    stats.size = 8                                           // a caller's struct that ends before `position`
+    stats.position = 12345
+    #expect(soliton_stats(session, &stats) == SOLITON_OK && stats.position == 12345)
+    #expect(soliton_reset(session) == SOLITON_OK && soliton_reset(nil) == SOLITON_E_INVALID)
+    soliton_session_destroy(session)
+}
+
+final class Seen: @unchecked Sendable {
+    var before = "", after = ""
+}
+
+@Test func theLastErrorIsTheCallingThreads() {
+    var handle: OpaquePointer?
+    #expect(soliton_bundle_open(nil, nil, &handle) == SOLITON_E_INVALID)
+    let mine = lastError(), seen = Seen(), done = DispatchSemaphore(value: 0)
+    let thread = Thread {
+        seen.before = lastError()
+        var h: OpaquePointer?
+        _ = "/nonexistent/x.soliton".withCString { soliton_bundle_open($0, nil, &h) }
+        seen.after = lastError()
+        done.signal()
+    }
+    thread.start()
+    done.wait()
+    #expect(seen.before == "" && seen.after.contains("no readable manifest"))
+    #expect(mine.contains("must not be NULL") && lastError() == mine)
 }

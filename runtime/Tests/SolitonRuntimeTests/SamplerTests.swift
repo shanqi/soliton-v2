@@ -1,0 +1,52 @@
+import Foundation
+@testable import SolitonRuntime
+import Testing
+
+/// Greedy picks as NumPy's argmax; `top_k` 1, a tiny `top_p` or temperature 0 is greedy; otherwise draws follow the
+/// probabilities, over `temperature`, of the tokens `top_k` and `top_p` keep (the prototype sampler's test), and a
+/// seed fixes them.
+@Test func greedyIsNumPysArgmax() {
+    for (values, want) in [([1, 3, 3, 2] as [Float], 1), ([.nan, 1, 5, .nan], 0), ([-1, -1, -1], 0), ([2, .nan, 7], 1)] {
+        values.withUnsafeBufferPointer { #expect(Sampler.argmax($0) == Int32(want), "\(values)") }
+    }
+}
+
+@Test func aSamplerDrawsFromTheTokensItKeeps() {
+    var stream = Stream(0)
+    let logits = (0..<200).map { _ in Float(stream.uniform() * 6 - 3) }
+    logits.withUnsafeBufferPointer { row in
+        for params in [SamplingParams(temperature: 1, topK: 1), SamplingParams(temperature: 1, topP: 1e-6),
+                       SamplingParams()] {
+            let sampler = Sampler(params)
+            #expect((0..<20).allSatisfy { _ in sampler.draw(row) == Sampler.argmax(row) }, "\(params)")
+        }
+    }
+    let row = [0.5, 0.3, 0.15, 0.05].map { Float(log($0)) }
+    let cases: [(SamplingParams, [Double])] = [
+        (SamplingParams(temperature: 1, seed: 1), [0.5, 0.3, 0.15, 0.05]),
+        (SamplingParams(temperature: 1, topP: 0.7, seed: 1), [0.625, 0.375, 0, 0]),
+        (SamplingParams(temperature: 1, topK: 3, seed: 1), [0.5 / 0.95, 0.3 / 0.95, 0.15 / 0.95, 0]),
+        (SamplingParams(temperature: 0.5, seed: 1), [0.25, 0.09, 0.0225, 0.0025].map { $0 / 0.365 }),
+    ]
+    row.withUnsafeBufferPointer { row in
+        for (params, want) in cases {
+            let sampler = Sampler(params)
+            var counts = [Double](repeating: 0, count: 4)
+            for _ in 0..<4000 { counts[Int(sampler.draw(row))] += 1 / 4000 }
+            #expect(zip(counts, want).allSatisfy { abs($0 - $1) < 0.03 }, "\(params): \(counts)")
+        }
+        let a = Sampler(SamplingParams(temperature: 1, seed: 9)), b = Sampler(SamplingParams(temperature: 1, seed: 9))
+        let c = Sampler(SamplingParams(temperature: 1, seed: 10))
+        let draws = (0..<64).map { _ in a.draw(row) }
+        #expect(draws == (0..<64).map { _ in b.draw(row) })
+        #expect(draws != (0..<64).map { _ in c.draw(row) })
+    }
+}
+
+@Test func topKKeepsTheLargestFirstAndTheLowerIndexAmongEquals() {
+    let values: [Float] = [1, 5, 3, 5, .nan, 4, -2]
+    values.withUnsafeBufferPointer { v in
+        #expect(Sampler.top(v, 3) == [1, 3, 5])
+        #expect(Sampler.top(v, 7) == [1, 3, 5, 2, 0, 6])
+    }
+}

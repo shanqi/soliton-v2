@@ -1,29 +1,123 @@
-/* Soliton runtime C ABI. Status codes are stable; new codes are only appended. */
+/* Soliton runtime C ABI (design/11-runtime.md, architecture/interfaces.md). It is token-id based; tokenizers stay
+ * with the caller.
+ *
+ * Contract:
+ * - Status codes are stable; new codes are only appended.
+ * - Option structs begin with `uint32_t size`, the caller's sizeof: fields past it take their defaults, and fields
+ *   this library does not know are ignored. A NULL options pointer means every default.
+ * - Every soliton_bundle_open and soliton_session_create has a matching close or destroy.
+ * - A bundle may be shared by sessions on any threads; a session is used from one thread at a time. The step
+ *   programs of one bundle's sessions run one at a time.
+ * - On an error, soliton_last_error() names the step, component, function and model where it arose. */
 #ifndef SOLITON_H
 #define SOLITON_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define SOLITON_ABI_VERSION 0u
+#define SOLITON_ABI_VERSION 1u
 
 typedef enum {
     SOLITON_OK = 0,
-    SOLITON_E_INVALID = 1,
-    SOLITON_E_IO = 2,
-    SOLITON_E_FORMAT = 3,
-    SOLITON_E_UNSUPPORTED_OS = 4,
-    SOLITON_E_RESIDENCY = 5,
-    SOLITON_E_RUNTIME = 6,
-    SOLITON_E_CAPACITY = 7,
-    SOLITON_E_MEMORY = 8
+    SOLITON_E_INVALID = 1,        /* a bad argument, or a call out of order */
+    SOLITON_E_IO = 2,             /* a file that cannot be read */
+    SOLITON_E_FORMAT = 3,         /* a bundle this runtime refuses */
+    SOLITON_E_UNSUPPORTED_OS = 4, /* the bundle needs a newer OS */
+    SOLITON_E_RESIDENCY = 5,      /* a function that does not load */
+    SOLITON_E_RUNTIME = 6,        /* a Core ML call failed, or a step's values are not what its program expects */
+    SOLITON_E_CAPACITY = 7,       /* the step would pass the session's KV capacity */
+    SOLITON_E_MEMORY = 8          /* an allocation failed */
 } soliton_status;
+
+typedef struct soliton_bundle soliton_bundle;
+typedef struct soliton_session soliton_session;
+
+typedef enum {
+    SOLITON_UNITS_CPU_AND_NE = 0, /* Core ML's cpuAndNeuralEngine (the default) */
+    SOLITON_UNITS_CPU_ONLY = 1    /* Core ML's cpuOnly, for checks on any Mac */
+} soliton_units;
+
+typedef struct soliton_open_opts {
+    uint32_t size;
+    uint32_t compute_units;       /* a soliton_units */
+    uint32_t verify_content_hash; /* nonzero: re-hash every file at open, as the bundle writer hashed them */
+    uint32_t reserved;
+    const char* component;        /* the component to run; NULL: "text" */
+} soliton_open_opts;
+
+typedef struct soliton_sampling {
+    uint32_t size;
+    float temperature;            /* 0: greedy (the default) */
+    float top_p;                  /* in (0, 1]; 1 (the default): every token top_k keeps */
+    uint32_t top_k;               /* 0 (the default): every token */
+    uint64_t seed;                /* the random stream's seed */
+} soliton_sampling;
+
+typedef struct soliton_session_opts {
+    uint32_t size;
+    uint32_t capacity;                /* the KV capacity, one of the bundle's buckets; 0: the largest */
+    const soliton_sampling* sampling; /* the sampler of the step programs' host.sample; NULL: greedy */
+} soliton_session_opts;
+
+/* Diagnostics only: the harness takes its timings with its own driver. Counts run from the session's creation or
+ * its last reset. */
+typedef struct soliton_step_stats {
+    uint32_t size;
+    uint32_t reserved;
+    uint64_t position;               /* tokens in the session's states */
+    uint64_t decode_steps;
+    uint64_t prefill_tokens;
+    uint64_t predictions;            /* Core ML calls */
+    uint64_t loads;                  /* functions loaded by this session's runs */
+    uint64_t load_ns;                /* the time those loads took */
+    uint64_t last_decode_ns;         /* the last decode step, start to end */
+    uint64_t last_decode_predict_ns; /* the part of it inside Core ML calls */
+    uint64_t last_prefill_ns;        /* the last prefill, start to end, its loads included */
+} soliton_step_stats;
 
 /* The ABI version this library implements; bindings check it before any other call. */
 uint32_t soliton_abi_version(void);
+
+/* The calling thread's last error message, "" if none; valid until that thread's next call into this library. */
+const char* soliton_last_error(void);
+
+/* Open the bundle directory at `path`: its manifest read and checked, its embedding table mapped. No function loads
+ * until a step program runs or soliton_prepare is called. */
+soliton_status soliton_bundle_open(const char* path, const soliton_open_opts* opts, soliton_bundle** out);
+void soliton_bundle_close(soliton_bundle* b);
+
+/* A session on an open bundle, its states zero at position 0. The session keeps the bundle open until it is
+ * destroyed. */
+soliton_status soliton_session_create(soliton_bundle* b, const soliton_session_opts* opts, soliton_session** out);
+void soliton_session_destroy(soliton_session* s);
+
+/* Load the functions the decode program calls and release every other one, so that the first decode step is timed
+ * like the rest. */
+soliton_status soliton_prepare(soliton_session* s);
+
+/* Every token of `tokens` into the states: the prefill program over the bundle's chunks, or decode steps where the
+ * bundle has no prefill program. It gives no logits; a prompt's last token goes through soliton_decode. A prefill
+ * that fails leaves the session part-way through: reset it. */
+soliton_status soliton_prefill(soliton_session* s, const int32_t* tokens, size_t n);
+
+/* One decode step of `token` at the session's position: its logits, and the token the program samples. */
+soliton_status soliton_decode(soliton_session* s, int32_t token);
+
+/* The last decode step's float32 logits, n of them (the vocabulary); valid until the session's next call. */
+soliton_status soliton_logits(const soliton_session* s, const float** out, size_t* n);
+
+/* A token from the last decode step's logits: with `params` NULL, the one the step program drew with the session's
+ * sampler; otherwise a draw with `params` from the session's random stream. */
+soliton_status soliton_sample(soliton_session* s, const soliton_sampling* params, int32_t* out_token);
+
+/* Zero every state, start the sampler's stream again from its seed and return to position 0, as a new session. */
+soliton_status soliton_reset(soliton_session* s);
+
+soliton_status soliton_stats(const soliton_session* s, soliton_step_stats* out);
 
 #ifdef __cplusplus
 }

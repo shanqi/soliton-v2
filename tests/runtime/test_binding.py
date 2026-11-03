@@ -1,0 +1,143 @@
+"""The Swift runtime (step 1.9) through its C ABI and the ctypes binding, on the prototype's tiny bundles on Core ML's
+CPU: its greedy tokens and every logit are the prototype runtime's, bit for bit (Core ML's CPU is deterministic), by
+the chunked prefill and by decode steps alone; it loads each entry point's functions as the prototype does; a reset
+or a second session repeats a run; and the C ABI refuses what it refuses with the status its header names. Nothing
+runs on the Neural Engine here. The library is the newest build (`make build`) or $SOLITON_RUNTIME_LIB."""
+import os
+
+import numpy as np
+import pytest
+from test_prototype import PROMPT, tiny, two_segments  # noqa: F401 - the bundles, as fixtures
+
+from soliton_runtime import binding, prototype
+
+
+@pytest.fixture(scope="module")
+def lib():
+    try:
+        return binding.library()
+    except (FileNotFoundError, OSError) as exc:
+        pytest.skip(f"no runtime library here: {exc}")
+
+
+def prototype_run(path, prompt, n, prefill=True):
+    session = prototype.Session(prototype.Runtime(path, "cpu_only"))
+    if not prefill:
+        session.programs = {k: v for k, v in session.programs.items() if not k.startswith("prefill")}
+    return session.generate(prompt, n)
+
+
+def swift_run(session, prompt, n, prefill=True):
+    if prefill:
+        return session.generate(prompt, n)
+    for token in prompt[:-1]:
+        session.decode(token)
+    return session.generate(prompt[-1:], n)
+
+
+def same(a, b):
+    return len(a) == len(b) and all(np.array_equal(x, y) for x, y in zip(a, b, strict=True))
+
+
+@pytest.mark.parametrize("prefill", [True, False])
+def test_the_swift_runtime_gives_the_prototypes_tokens_and_logits(lib, tiny, prefill):  # noqa: F811
+    """79 tokens prefilled in chunks of 64 and 15 (or decoded one by one), then 6 decode steps: the same greedy tokens
+    and the same logits, bit for bit."""
+    path, _, _ = tiny
+    want_tokens, want_logits = prototype_run(path, PROMPT, 6, prefill)
+    with binding.open(path, units="cpu_only") as bundle, bundle.session() as session:
+        tokens, logits = swift_run(session, PROMPT, 6, prefill)
+        stats = session.stats()
+    assert tokens == want_tokens and same(logits, want_logits)
+    assert stats["position"] == len(PROMPT) + 5 and stats["decode_steps"] == (6 if prefill else len(PROMPT) + 5)
+    assert stats["prefill_tokens"] == (len(PROMPT) - 1 if prefill else 0)
+
+
+def test_a_staged_prefill_through_two_segments_gives_the_prototypes_logits(lib, two_segments):  # noqa: F811
+    """A 150-token prefill (chunks of 64, 64 and 22) through two segments, stage by stage, then 4 decode steps: the
+    prototype's tokens and logits; each prefill function loaded once, then the decode set (two segments, four head
+    shards)."""
+    ids = [int(t) for t in np.random.default_rng(1).integers(2, 1024, 151)]
+    want_tokens, want_logits = prototype_run(two_segments, ids, 4)
+    with binding.open(two_segments, units="cpu_only") as bundle, bundle.session() as session:
+        tokens, logits = session.generate(ids, 4)
+        stats = session.stats()
+    assert tokens == want_tokens and same(logits, want_logits)
+    assert stats["loads"] == 2 + 6 and stats["predictions"] == 3 * 2 + 4 * 6
+
+
+def test_a_reset_or_a_second_session_repeats_a_run(lib, tiny):  # noqa: F811
+    """Two prompts on one session, the second after decoding the first (at position 82, in the cache's second half),
+    then a reset and both again, then a session on the bundle opened again: bitwise the same logits each time, the
+    decode set (a segment and four head shards) loaded again after each prefill, and prepare loading it before the
+    first decode step."""
+    path, _, _ = tiny
+    runs = []
+    with binding.open(path, units="cpu_only") as bundle, bundle.session() as session:
+        for _ in range(2):
+            logits = session.generate(PROMPT, 3)[1]
+            session.prefill(PROMPT[5:40])
+            logits += [session.decode(t)[0] for t in (11, 12)]
+            assert session.stats()["loads"] == 2 * (1 + 5)
+            runs.append(logits)
+            session.reset()
+            assert session.stats()["loads"] == 0                 # the counts start again at a reset
+    with binding.open(path, units="cpu_only") as bundle, bundle.session() as session:
+        session.prepare()
+        assert session.stats()["loads"] == 5
+        runs.append(session.generate(PROMPT, 3)[1])
+        assert session.stats()["loads"] == 5 + 1 + 5
+    assert same(runs[0], runs[1]) and same(runs[0][:3], runs[2])
+
+
+def test_the_kv_capacity_and_bad_calls_are_refused_with_their_status(lib, tiny, tmp_path):  # noqa: F811
+    """A prefill or a decode step past the KV capacity (SOLITON_E_CAPACITY) changes nothing; logits before a decode
+    step and a token outside the vocabulary are SOLITON_E_INVALID; a missing bundle SOLITON_E_IO."""
+    path, _, _ = tiny
+    with binding.open(path, units="cpu_only") as bundle, bundle.session() as session:
+        with pytest.raises(binding.SolitonError, match="no decode step yet") as e:
+            session.logits()
+        assert e.value.status == 1
+        with pytest.raises(binding.SolitonError, match="would overflow") as e:
+            session.prefill(list(range(2, 131)))
+        assert e.value.status == 7 and session.position == 0
+        session.prefill((PROMPT * 2)[:127])
+        session.decode(5)
+        with pytest.raises(binding.SolitonError, match="would overflow") as e:
+            session.decode(5)
+        assert e.value.status == 7 and session.position == 128
+        with bundle.session() as other, pytest.raises(binding.SolitonError, match="outside the embedding table") as e:
+            other.decode(5000)
+        assert e.value.status == 1
+    with pytest.raises(binding.SolitonError, match="no readable manifest") as e:
+        binding.open(tmp_path / "none.soliton", units="cpu_only")
+    assert e.value.status == 2
+
+
+def test_sampling_is_seeded_and_greedy_params_take_the_argmax(lib, tiny):  # noqa: F811
+    path, _, _ = tiny
+    params = binding.sampling(temperature=1.0, top_p=0.95, top_k=20, seed=3)
+    with binding.open(path, units="cpu_only") as bundle:
+        with bundle.session(sampling_params=params) as session:
+            first = session.generate(PROMPT, 8)[0]
+            session.reset()
+            assert session.generate(PROMPT, 8)[0] == first
+            logits = session.logits()
+            assert session.sample(binding.sampling()) == int(np.argmax(logits))
+        with bundle.session() as greedy:
+            assert greedy.generate(PROMPT, 8)[0] != first
+
+
+def test_the_newest_library_build_is_used(tmp_path, monkeypatch):
+    monkeypatch.delenv("SOLITON_RUNTIME_LIB", raising=False)
+    monkeypatch.setattr(binding, "RUNTIME", tmp_path)
+    release, debug = (tmp_path / ".build" / c / "libsoliton.dylib" for c in ("release", "debug"))
+    with pytest.raises(FileNotFoundError):
+        binding.library_path()
+    for p in (release, debug):
+        p.parent.mkdir(parents=True)
+        p.write_bytes(b"")
+    os.utime(release, (1, 1))
+    assert binding.library_path() == debug
+    monkeypatch.setenv("SOLITON_RUNTIME_LIB", str(release))
+    assert binding.library_path() == release

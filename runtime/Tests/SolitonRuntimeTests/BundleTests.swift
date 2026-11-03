@@ -1,0 +1,139 @@
+import Foundation
+@testable import SolitonRuntime
+import Testing
+
+/// The bundle reader refuses what the Python reader refuses, with its messages; the runtime refuses what the
+/// prototype does not implement; the content hash is the bundle writer's; JSON reads and dumps as Python's does.
+
+func manifest(_ change: [String: String] = [:]) throws -> JSON {
+    var fields: [String: String] = [
+        "format": "\"soliton-bundle\"", "format_version": "1",
+        "backend": #"{"kind": "coreml", "min_os": {"macOS": "27.0.1"}}"#,
+        "components": #"[{"name": "text", "states": [{"kind": "kv"}], "step_programs": {"decode": [{"op": "predict"}]}}]"#,
+        "pipelines": #"[{"name": "chat", "driver": "autoregressive"}]"#,
+    ]
+    fields.merge(change) { $1 }
+    let text = "{" + fields.map { "\"\($0.key)\": \($0.value)" }.joined(separator: ", ") + "}"
+    return try JSON.parse(Array(text.utf8))
+}
+
+@Test(arguments: [
+    (["format_version": "2"], "format soliton-bundle 2"),
+    (["components": #"[{"name": "text", "states": [{"kind": "lru"}], "step_programs": {}}]"#], "unknown state kind lru"),
+    (["components": #"[{"name": "text", "states": [], "step_programs": {"d": [{"op": "host.gather"}]}}]"#],
+     "unknown op host.gather"),
+    (["pipelines": #"[{"name": "chat", "driver": "speculative"}]"#], "unknown driver speculative"),
+    (["backend": #"{"kind": "coreml", "min_os": {"macOS": "99.0"}}"#], "needs macOS 99.0"),
+    (["components": #"[{"name": "text", "states": [{"kind": "kv", "window": 4}], "step_programs": {}}]"#],
+     "a kv state has unknown fields window"),
+    (["components": #"[{"name": "text", "states": [], "step_programs": {"d": [{"op": "predict", "cache": 1}]}}]"#],
+     "a predict step with unknown fields cache"),
+    (["components": #"[{"name": "text", "states": [], "step_programs": {"d": [{"op": "host.sample", "seed": 1}]}}]"#],
+     "a host.sample step with unknown fields seed"),
+    (["pipelines": #"[{"name": "chat", "driver": "autoregressive", "speed": 2}]"#], "pipeline chat: unknown fields speed"),
+    (["pipelines": #"[{"name": "chat", "driver": "autoregressive", "host": {"embedding": "e", "lm_head": "h"}}]"#],
+     "pipeline chat host: unknown fields lm_head"),
+    (["pipelines": #"[{"name": "chat", "driver": "autoregressive", "host": {"rope": {"partial_dims": 4, "yarn": 1}}}]"#],
+     "pipeline chat host rope: unknown fields yarn"),
+])
+func theReaderRefusesWhatItDoesNotKnow(change: [String: String], message: String) throws {
+    #expect(BundleSchema.refusals(try manifest(), osVersion: "27.2").isEmpty)
+    let problems = BundleSchema.refusals(try manifest(change), osVersion: "27.2")
+    #expect(problems.contains { $0.contains(message) }, "\(problems)")
+}
+
+@Test func theReaderComparesVersionsAsPythonDoes() {
+    #expect(BundleSchema.versionTuple("27.0.1") == [27, 0, 1])
+    #expect(BundleSchema.versionTuple("") == [0])
+    #expect(!BundleSchema.versionTuple("27.2").lexicographicallyPrecedes(BundleSchema.versionTuple("27.0.1")))
+    #expect(BundleSchema.versionTuple("27.0").lexicographicallyPrecedes(BundleSchema.versionTuple("27.0.1")))
+}
+
+@Test(arguments: [
+    (#""op": "host.decay_scale""#, "host op host.decay_scale"),
+    (#""repeat": 2"#, "predict steps with repeat"),
+    (#""pattern": "state_blend""#, "KV pattern state_blend"),
+    (#""decay": "scaled""#, "scaled decay"),
+    (#""kv_store_pattern": "state_blend""#, "host.kv_store pattern state_blend"),
+    (#""named": 1"#, "named host-step bindings"),
+    (#""alias": 1"#, "host.kv_store results bound to another name"),
+])
+func theRuntimeRefusesWhatItDoesNotImplement(change: String, message: String) throws {
+    let scratch = try Scratch()
+    let url = try syntheticBundle(scratch) { text in
+        var t = text
+        switch change {
+        case #""op": "host.decay_scale""#:
+            t = t.replacingOccurrences(of: #""decode_t16": ["#, with: #""decode_t16": [{"op": "host.decay_scale"},"#)
+        case #""repeat": 2"#:
+            t = t.replacingOccurrences(of: #""out": {"hidden_out": "h_out"}}"#, with: #""out": {"hidden_out": "h_out"}, "repeat": 2}"#)
+        case #""pattern": "state_blend""#:
+            t = t.replacingOccurrences(of: #""pattern": "readonly_io""#, with: #""pattern": "state_blend""#)
+        case #""decay": "scaled""#:
+            t = t.replacingOccurrences(of: #""states": [{"kind": "kv""#, with:
+                #""states": [{"kind": "recurrent", "layers": [0], "shape_per_layer": [1], "dtype": "fp16", "names": ["r"], "update": "overwrite", "decay": "scaled"}, {"kind": "kv""#)
+        case #""kv_store_pattern": "state_blend""#:
+            t = t.replacingOccurrences(of: #"{"op": "host.sample""#, with:
+                #"{"op": "host.kv_store", "pattern": "state_blend", "in": ["kv_k[0]", "h", "position"], "out": ["kv_k[0]"]}, {"op": "host.sample""#)
+        case #""named": 1"#:
+            t = t.replacingOccurrences(of: #""in": ["shard"]"#, with: #""in": {"a": "shard"}"#)
+        default:
+            t = t.replacingOccurrences(of: #"{"op": "host.sample""#, with:
+                #"{"op": "host.kv_store", "pattern": "readonly_io", "in": ["kv_k[0]", "h", "position"], "out": ["alias"]}, {"op": "host.sample""#)
+        }
+        return t
+    }
+    do {
+        _ = try BundleManifest(url: url)
+        Issue.record("the runtime read a bundle that asks for \(message)")
+    } catch let e as SolitonError {
+        #expect(e.kind == .format && e.message.contains(message), "\(e.message)")
+    }
+}
+
+@Test func aBundleNeedingANewerOSIsRefusedAsSuch() throws {
+    let scratch = try Scratch()
+    let url = try syntheticBundle(scratch, minOS: "99.1")
+    #expect(throws: SolitonError.self) { _ = try BundleManifest(url: url) }
+    do { _ = try BundleManifest(url: url) } catch let e as SolitonError { #expect(e.kind == .unsupportedOS) }
+    do {
+        _ = try BundleManifest(url: scratch.url.appendingPathComponent("none"))
+        Issue.record("read a bundle that is not there")
+    } catch let e as SolitonError {
+        #expect(e.kind == .io && e.message.contains("none: no readable manifest"), "\(e.message)")
+    }
+}
+
+@Test func theReaderParsesTheSyntheticBundle() throws {
+    let scratch = try Scratch()
+    let b = try BundleManifest(url: try syntheticBundle(scratch))
+    #expect(b.persistent == ["kv_k[0]"])
+    #expect(b.states[0].shape(capacity: 16) == [1, 4, 1, 16])
+    #expect(Set(b.functions.keys) == ["sb00.decode_t16", "head_00.head"])
+    #expect(b.functions["sb00.decode_t16"]!.compiledURL(in: b.url).path.hasSuffix("components/text/compiled/sb00.mlmodelc"))
+    #expect(b.programs["decode_t16"]!.map(\.op) == ["host.embedding_lookup", "predict", "predict", "host.logits_merge",
+                                                    "host.sample"])
+    #expect(b.eosTokenIDs == [1])
+}
+
+@Test func theContentHashIsTheBundleWriters() throws {
+    let fixture = try Fixtures.json("content_hash.json")
+    let scratch = try Scratch()
+    for (rel, data) in fixture["files"]!.object! { try scratch.write(rel, Fixtures.bytes(data)) }
+    #expect(try BundleSchema.contentHash(scratch.url) == fixture["sha256"]!.string!)
+    try scratch.write("reports/bench/another.json", "{}")       // outside the hash
+    #expect(try BundleSchema.contentHash(scratch.url) == fixture["sha256"]!.string!)
+    try scratch.write("a/b", "changed")
+    #expect(try BundleSchema.contentHash(scratch.url) != fixture["sha256"]!.string!)
+}
+
+@Test func jsonReadsAndDumpsAsPythonDoes() throws {
+    let text = #"{"b": [1, 2.5, -0.0, 1e+16, 1e-06, 10000000.0, true, null], "a": "na\u00efve \ud834\udd1e \"q\" \\ \n\u007f", "é": {}}"#
+    let value = try JSON.parse(Array(text.utf8))
+    #expect(value.pythonDumps() == #"{"a": "na\u00efve \ud834\udd1e \"q\" \\ \n\u007f", "b": [1, 2.5, -0.0, 1e+16, 1e-06, 10000000.0, true, null], "\u00e9": {}}"#)
+    #expect(value["b"]!.array![1].double == 2.5 && value["b"]!.array![0].int == 1)
+    for bad in ["{", "[1,]", "{\"a\" 1}", "01", "\"\u{01}\"", "\"\\ud800\"", "1 2"] {
+        #expect(throws: SolitonError.self, "\(bad)") { _ = try JSON.parse(Array(bad.utf8)) }
+    }
+    #expect(try JSON.parse(Array("NaN".utf8)).pythonDumps() == "NaN")
+}

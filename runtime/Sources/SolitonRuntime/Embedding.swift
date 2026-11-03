@@ -1,0 +1,124 @@
+import Foundation
+
+/// The bundle's embedding table (`host/embedding`), memory-mapped and dequantized one row at a time, as the
+/// prototype's `EmbeddingTable`: MLX's affine codes, LSB-first in uint32 words, times their group's scale plus its
+/// bias, in float32; or a float table as stored.
+final class EmbeddingTable {
+    struct Stored {
+        let dtype: String
+        let shape: [Int]
+        let offset: Int
+    }
+
+    let data: Data
+    let tensors: [String: Stored]
+    let names: [String]
+    let kind: String
+    let bits: Int
+    let groupSize: Int
+    /// The table's rows (the vocabulary) and their width.
+    let rows: Int
+    let width: Int
+
+    init(directory: URL) throws {
+        let describedURL = directory.appendingPathComponent("embedding.json")
+        let described: JSON
+        do {
+            described = try JSON.parse(Array(try Data(contentsOf: describedURL)))
+        } catch let e as SolitonError {
+            throw e.within(describedURL.path)
+        } catch {
+            throw SolitonError.io("\(describedURL.path): cannot be read (\(error.localizedDescription))")
+        }
+        let url = directory.appendingPathComponent("embedding.safetensors")
+        do {
+            data = try Data(contentsOf: url, options: .alwaysMapped)
+        } catch {
+            throw SolitonError.io("\(url.path): cannot be read (\(error.localizedDescription))")
+        }
+        guard data.count >= 8 else { throw SolitonError.format("\(url.path): not a safetensors file") }
+        let n = data.withUnsafeBytes { Int(UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self))) }
+        guard 8 + n <= data.count, case .object(let header) = try JSON.parse(Array(data[8..<8 + n])) else {
+            throw SolitonError.format("\(url.path): not a safetensors file")
+        }
+        var tensors: [String: Stored] = [:]
+        for (name, h) in header where name != "__metadata__" {
+            guard let dtype = h["dtype"]?.string, let shape = h["shape"]?.array?.compactMap(\.int),
+                  let offsets = h["data_offsets"]?.array?.compactMap(\.int), offsets.count == 2 else {
+                throw SolitonError.format("\(url.path): tensor \(name) has no dtype, shape or offsets")
+            }
+            let size = ["U32": 4, "I32": 4, "F32": 4, "F16": 2, "BF16": 2][dtype]
+            guard let size, offsets[1] - offsets[0] == shape.reduce(size, *), 8 + n + offsets[1] <= data.count else {
+                throw SolitonError.format("\(url.path): tensor \(name) (\(dtype), \(shape)) does not fit its bytes")
+            }
+            tensors[name] = Stored(dtype: dtype, shape: shape, offset: 8 + n + offsets[0])
+        }
+        self.tensors = tensors
+        names = described["tensors"]?.array?.compactMap(\.string) ?? []
+        kind = described["format"]?["kind"]?.string ?? ""
+        bits = described["format"]?["bits"]?.int ?? 0
+        groupSize = described["format"]?["group_size"]?.int ?? 0
+        guard let first = names.first, let table = tensors[first], table.shape.count == 2 else {
+            throw SolitonError.format("\(directory.path): no two-dimensional table")
+        }
+        rows = table.shape[0]
+        if kind == "affine" {
+            guard names.count == 3, names.allSatisfy({ tensors[$0] != nil }), [2, 4, 8].contains(bits), groupSize > 0,
+                  groupSize % (32 / bits) == 0, table.dtype == "U32",
+                  tensors[names[1]]!.shape == tensors[names[2]]!.shape else {
+                throw SolitonError.format("\(directory.path): an affine table needs uint32 codes, scales and biases")
+            }
+            width = table.shape[1] * (32 / bits)
+            guard tensors[names[1]]!.shape == [rows, width / groupSize] else {
+                throw SolitonError.format("\(directory.path): the scales do not match \(width / groupSize) groups")
+            }
+        } else {
+            guard ["F16", "F32", "BF16"].contains(table.dtype) else {
+                throw SolitonError.format("\(directory.path): a \(table.dtype) table is not one the runtime reads")
+            }
+            width = table.shape[1]
+        }
+    }
+
+    /// The row of `id` as float32, into `out` (width values).
+    func row(_ id: Int, into out: UnsafeMutablePointer<Float>) throws {
+        guard id >= 0 && id < rows else {
+            throw SolitonError.invalid("token \(id) is outside the embedding table's \(rows) rows")
+        }
+        data.withUnsafeBytes { raw in
+            let base = raw.baseAddress!
+            if kind != "affine" {
+                let t = tensors[names[0]]!
+                for d in 0..<width { out[d] = EmbeddingTable.float(base, t, id * width + d) }
+                return
+            }
+            let codes = tensors[names[0]]!, scales = tensors[names[1]]!, biases = tensors[names[2]]!
+            let perWord = 32 / bits, mask = UInt32((1 << bits) - 1), groups = width / groupSize
+            let words = base + codes.offset + 4 * id * (width / perWord)
+            for g in 0..<groups {
+                let scale = EmbeddingTable.float(base, scales, id * groups + g)
+                let bias = EmbeddingTable.float(base, biases, id * groups + g)
+                for w in g * groupSize / perWord..<(g + 1) * groupSize / perWord {
+                    let word = UInt32(littleEndian: words.loadUnaligned(fromByteOffset: 4 * w, as: UInt32.self))
+                    for k in 0..<perWord {
+                        let q = (word >> UInt32(k * bits)) & mask
+                        let scaled = Float(q) * scale         // two roundings, as NumPy's product, then its sum
+                        out[w * perWord + k] = scaled + bias
+                    }
+                }
+            }
+        }
+    }
+
+    /// Element `i` of a stored float tensor as float32 (bf16 by its bit pattern).
+    static func float(_ base: UnsafeRawPointer, _ t: Stored, _ i: Int) -> Float {
+        switch t.dtype {
+        case "BF16": Float(bitPattern: UInt32(UInt16(littleEndian: (base + t.offset).loadUnaligned(fromByteOffset: 2 * i,
+                                                                                                    as: UInt16.self))) << 16)
+        case "F16": Float(Float16(bitPattern: UInt16(littleEndian: (base + t.offset).loadUnaligned(fromByteOffset: 2 * i,
+                                                                                                  as: UInt16.self))))
+        default: Float(bitPattern: UInt32(littleEndian: (base + t.offset).loadUnaligned(fromByteOffset: 4 * i,
+                                                                                      as: UInt32.self)))
+        }
+    }
+}

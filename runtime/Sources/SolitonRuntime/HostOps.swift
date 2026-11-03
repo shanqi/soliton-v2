@@ -1,0 +1,241 @@
+import Foundation
+
+/// The host ops (11-runtime.md's HostOps): each computes what the compiler's interpreter computes for it
+/// (`soliton.interp.lowered`, ADR-034), value for value, from its attributes and its arguments, into output tensors
+/// the session keeps from step to step.
+enum HostOps {
+    static let names: Set<String> = ["host.embedding_lookup", "host.rope_tables", "host.make_mask", "host.row_mask",
+                                     "host.conv_select", "host.kv_store", "host.logits_merge", "host.sample"]
+    /// The additive mask value of host-built masks, as the interpreter's.
+    static let masked: Float = -40000
+
+    /// What host ops need from their session: the embedding table and the sampler of `host.sample`.
+    struct Environment {
+        let table: EmbeddingTable?
+        let sample: (UnsafeBufferPointer<Float>) throws -> Int32
+    }
+
+    /// The dtype and shape of each output of `op` on `args`; a KV store's output is its cache, not a new tensor.
+    static func outputs(_ op: String, _ args: [Tensor], _ attrs: [String: JSON], table: EmbeddingTable?) throws
+        -> [(DType, [Int])] {
+        let dtype = try DType(manifest: attrs["dtype"]?.string ?? (op == "host.logits_merge" ? "fp32" : "fp16"))
+        switch op {
+        case "host.embedding_lookup":
+            guard let table else { throw SolitonError.runtime("no embedding table") }
+            return [(dtype, [1, table.width, 1, try arg(args, 0).count])]
+        case "host.rope_tables":
+            let s = try attrs["chunk"].map { try int($0, "chunk") } ?? arg(args, 0).count
+            let shape = [1, 1, try int(attrs["dims"], "dims"), s]
+            return [(dtype, shape), (dtype, shape)]
+        case "host.make_mask":
+            let t = try int(attrs["capacity"], "capacity"), s = try int(attrs["chunk"], "chunk")
+            return [(dtype, [1, t + s, 1, s])]
+        case "host.row_mask":
+            return [(dtype, [1, 1, 1, try int(attrs["chunk"], "chunk")])]
+        case "host.conv_select":
+            let w = try int(attrs["window"], "window"), s = try int(attrs["chunk"], "chunk")
+            let taps = try attrs["taps"].map { try int($0, "taps") } ?? w
+            return [(dtype, [1, 1, w + s, taps])]
+        case "host.kv_store":
+            return []
+        case "host.logits_merge":
+            guard let first = args.first, first.shape.count == 4 else {
+                throw SolitonError.runtime("logits_merge takes shards of rank 4")
+            }
+            let s = first.shape[3]
+            guard args.allSatisfy({ $0.shape.count == 4 && $0.shape[0] == 1 && $0.shape[2] == 1 && $0.shape[3] == s })
+            else { throw SolitonError.runtime("logits_merge takes shards (1, V, 1, \(s)), not \(args.map(\.shape))") }
+            return [(dtype, [s, args.reduce(0) { $0 + $1.shape[1] }])]
+        case "host.sample":
+            let logits = try arg(args, 0)
+            guard logits.shape.count == 2 else { throw SolitonError.runtime("sample takes logits (S, V)") }
+            return [(.int32, [logits.shape[0]])]
+        default:
+            throw SolitonError.format("host op \(op) is not one the runtime implements")
+        }
+    }
+
+    /// Runs `op` on `args` into `outputs` (allocated as `outputs(...)` describes); returns the step's results.
+    static func run(_ op: String, _ args: [Tensor], _ attrs: [String: JSON], into outputs: [Tensor],
+                    _ env: Environment) throws -> [Tensor] {
+        switch op {
+        case "host.embedding_lookup": try embeddingLookup(args, outputs[0], env)
+        case "host.rope_tables": try ropeTables(args, attrs, outputs[0], outputs[1])
+        case "host.make_mask": try makeMask(args, attrs, outputs[0])
+        case "host.row_mask": try rowMask(args, attrs, outputs[0])
+        case "host.conv_select": try convSelect(args, attrs, outputs[0])
+        case "host.kv_store": return [try kvStore(args)]
+        case "host.logits_merge": logitsMerge(args, outputs[0])
+        case "host.sample": try sample(args, outputs[0], env)
+        default: throw SolitonError.format("host op \(op) is not one the runtime implements")
+        }
+        return outputs
+    }
+
+    static func arg(_ args: [Tensor], _ i: Int) throws -> Tensor {
+        guard i < args.count else { throw SolitonError.runtime("argument \(i) is missing") }
+        return args[i]
+    }
+
+    static func int(_ value: JSON?, _ name: String) throws -> Int {
+        guard let n = value?.int else { throw SolitonError.format("attribute \(name) is missing or not an integer") }
+        return n
+    }
+
+    static func double(_ value: JSON?, _ name: String) throws -> Double {
+        guard let x = value?.double else { throw SolitonError.format("attribute \(name) is missing or not a number") }
+        return x
+    }
+
+    /// Writes `values(i)` to element `i` of `out` in its dtype, rounding a Double once (to fp16 directly, as NumPy's
+    /// `astype` from float64).
+    @inline(__always)
+    static func store(_ out: Tensor, _ i: Int, _ value: Double) {
+        switch out.dtype {
+        case .float16: out.halves()[i] = Float16(value)
+        case .float32: out.floats()[i] = Float(value)
+        case .int32: out.ints()[i] = Int32(value)
+        }
+    }
+
+    @inline(__always)
+    static func store(_ out: Tensor, _ i: Int, _ value: Float) {
+        switch out.dtype {
+        case .float16: out.halves()[i] = Float16(value)
+        case .float32: out.floats()[i] = value
+        case .int32: out.ints()[i] = Int32(value)
+        }
+    }
+
+    /// The token rows (S,) as a BC1S input (1, D, 1, S).
+    static func embeddingLookup(_ args: [Tensor], _ out: Tensor, _ env: Environment) throws {
+        guard let table = env.table else { throw SolitonError.runtime("no embedding table") }
+        let ids = try arg(args, 0), s = ids.count, width = table.width
+        var row = [Float](repeating: 0, count: width)
+        for j in 0..<s {
+            let id = ids.dtype == .int32 ? Int(ids.ints()[j]) : Int(ids.float(at: j))
+            try row.withUnsafeMutableBufferPointer { try table.row(id, into: $0.baseAddress!) }
+            for d in 0..<width { store(out, d * s + j, row[d]) }
+        }
+    }
+
+    /// cos and sin (1, 1, dims, S) at offset + 0 … chunk − 1 (or at the positions given), each half repeated for the
+    /// rotate-half form, from float64.
+    static func ropeTables(_ args: [Tensor], _ attrs: [String: JSON], _ cos: Tensor, _ sin: Tensor) throws {
+        let first = try arg(args, 0)
+        let positions: [Int]
+        if let chunk = attrs["chunk"] {
+            let offset = try first.scalar()
+            positions = (0..<(try int(chunk, "chunk"))).map { offset + $0 }
+        } else {
+            positions = (0..<first.count).map { first.dtype == .int32 ? Int(first.ints()[$0]) : Int(first.float(at: $0)) }
+        }
+        let dims = try int(attrs["dims"], "dims"), half = dims / 2, s = positions.count
+        guard dims % 2 == 0 else { throw SolitonError.format("RoPE over \(dims) dimensions, an odd number") }
+        let base = try double(attrs["base"], "base"), scale = attrs["scale"]?.double ?? 1.0
+        let inverse = (0..<half).map { Foundation.pow(base, Double(-2 * $0) / Double(dims)) }
+        for (j, p) in positions.enumerated() {
+            let scaled = Double(p) * scale
+            for c in 0..<half {
+                let theta = scaled * inverse[c]
+                let (cv, sv) = (Foundation.cos(theta), Foundation.sin(theta))
+                store(cos, c * s + j, cv)
+                store(cos, (c + half) * s + j, cv)
+                store(sin, c * s + j, sv)
+                store(sin, (c + half) * s + j, sv)
+            }
+        }
+    }
+
+    /// Query i (at position offset + i) reads the cache columns before the offset and the real new rows up to i:
+    /// `readonly_io` keys are [T cache columns ; S new rows]. (1, T + S, 1, S).
+    static func makeMask(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor) throws {
+        let offset = try arg(args, 0).scalar(), t = try int(attrs["capacity"], "capacity")
+        let s = try int(attrs["chunk"], "chunk")
+        let length = args.count > 1 ? try args[1].scalar() : s
+        guard attrs["pattern"]?.string == "readonly_io" else {
+            throw SolitonError.format("the runtime builds readonly_io masks, not \(BundleSchema.python(attrs["pattern"]))")
+        }
+        for j in 0..<(t + s) {
+            for i in 0..<s {
+                let keep = j < t ? j < offset : (j - t <= i && j - t < length)
+                store(out, j * s + i, keep ? Float(0) : masked)
+            }
+        }
+    }
+
+    /// 1 for a chunk's real rows (below the length), 0 for its padding: (1, 1, 1, S).
+    static func rowMask(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor) throws {
+        let length = try arg(args, 0).scalar()
+        for i in 0..<(try int(attrs["chunk"], "chunk")) { store(out, i, i < length ? Float(1) : Float(0)) }
+    }
+
+    /// The one-hot (1, 1, K − 1 + S, taps) that picks the next conv window from [old window ; chunk rows], the taps
+    /// rows ending at the real length.
+    static func convSelect(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor) throws {
+        let w = try int(attrs["window"], "window"), s = try int(attrs["chunk"], "chunk")
+        let taps = try attrs["taps"].map { try int($0, "taps") } ?? w
+        let end = min(max(try arg(args, 0).scalar(), 0), s)
+        for i in 0..<out.count { store(out, i, Float(0)) }
+        for c in 0..<taps {
+            let row = end + w - taps + c
+            if row >= 0 { store(out, row * taps + c, Float(1)) }
+        }
+    }
+
+    /// The `readonly_io` write of new columns (…, S) into the cache (…, T) from the offset, skipping padded columns
+    /// past the length; in place, as the cache is the session's.
+    static func kvStore(_ args: [Tensor]) throws -> Tensor {
+        let cache = try arg(args, 0), new = try arg(args, 1), offset = try arg(args, 2).scalar()
+        guard let t = cache.shape.last, let s = new.shape.last, cache.shape.dropLast() == new.shape.dropLast() else {
+            throw SolitonError.runtime("a KV store of new columns \(new.shape) into a cache \(cache.shape)")
+        }
+        let n = args.count > 3 ? try args[3].scalar() : s
+        guard n >= 0 && n <= s && offset >= 0 else {
+            throw SolitonError.runtime("a KV store of \(n) of \(s) columns at \(offset)")
+        }
+        guard offset + n <= t else {
+            throw SolitonError.capacity("the KV cache holds \(t) positions; writing \(n) at \(offset) overflows it")
+        }
+        guard cache.dtype == .float16 else { throw SolitonError.runtime("a KV cache of \(cache.dtype), not fp16") }
+        let rows = cache.count / max(t, 1), dst = cache.halves()
+        for r in 0..<rows {
+            switch new.dtype {
+            case .float16:
+                let src = new.halves()
+                for k in 0..<n { dst[r * t + offset + k] = src[r * s + k] }
+            default:
+                for k in 0..<n { dst[r * t + offset + k] = Float16(new.float(at: r * s + k)) }
+            }
+        }
+        return cache
+    }
+
+    /// Shards' logits (1, V_j, 1, S) to (S, V).
+    static func logitsMerge(_ args: [Tensor], _ out: Tensor) {
+        let s = out.shape[0], v = out.shape[1]
+        var start = 0
+        for shard in args {
+            let width = shard.shape[1]
+            if s == 1 && shard.dtype == .float16 && out.dtype == .float32 {
+                let src = shard.halves(), dst = out.floats()
+                for k in 0..<width { dst[start + k] = Float(src[k]) }
+            } else {
+                for k in 0..<width {
+                    for i in 0..<s { store(out, i * v + start + k, shard.float(at: k * s + i)) }
+                }
+            }
+            start += width
+        }
+    }
+
+    /// The next token of each row of logits (S, V): the session's sampler.
+    static func sample(_ args: [Tensor], _ out: Tensor, _ env: Environment) throws {
+        let logits = try arg(args, 0)
+        guard logits.dtype == .float32 else { throw SolitonError.runtime("sample takes float32 logits") }
+        let s = logits.shape[0], v = logits.shape[1], values = logits.floats()
+        for i in 0..<s {
+            out.ints()[i] = try env.sample(UnsafeBufferPointer(rebasing: values[i * v..<(i + 1) * v]))
+        }
+    }
+}
