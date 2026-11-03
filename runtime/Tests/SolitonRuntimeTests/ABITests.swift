@@ -118,7 +118,15 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     stats = soliton_step_stats()
     stats.size = 8                                           // a caller's struct that ends before `position`
     stats.position = 12345
-    #expect(soliton_stats(session, &stats) == SOLITON_OK && stats.position == 12345)
+    #expect(soliton_stats(session, &stats) == SOLITON_OK && stats.position == 12345 && stats.size == 8)
+    var larger = [UInt8](repeating: 0xAB, count: 256)         // a newer caller's larger struct: size says what was written
+    larger.withUnsafeMutableBytes { raw in
+        raw.storeBytes(of: UInt32(256), as: UInt32.self)
+        #expect(soliton_stats(session, raw.baseAddress!.assumingMemoryBound(to: soliton_step_stats.self)) == SOLITON_OK)
+    }
+    let written = MemoryLayout<soliton_step_stats>.size
+    #expect(larger.withUnsafeBytes { $0.load(as: UInt32.self) } == UInt32(written))
+    #expect(larger[written...].allSatisfy { $0 == 0xAB })
     #expect(soliton_reset(session) == SOLITON_OK && soliton_reset(nil) == SOLITON_E_INVALID)
     soliton_session_destroy(session)
 }

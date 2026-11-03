@@ -196,7 +196,7 @@ public func soliton_stats(_ s: OpaquePointer?, _ out: UnsafeMutablePointer<solit
         let size = Int(UnsafeRawPointer(out).load(as: UInt32.self))
         let st = session.stats
         var stats = soliton_step_stats()
-        stats.size = UInt32(size)
+        stats.size = UInt32(min(size, MemoryLayout<soliton_step_stats>.size))
         stats.position = UInt64(session.position)
         stats.decode_steps = UInt64(st.decodeSteps)
         stats.prefill_tokens = UInt64(st.prefillTokens)

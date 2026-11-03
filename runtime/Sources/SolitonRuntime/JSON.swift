@@ -168,7 +168,7 @@ public enum JSON: Equatable, Sendable {
         var depth = 0
         /// Nesting past this is refused rather than recursed into, which would overflow a thread's stack first (a
         /// manifest nests a handful of levels).
-        static let maxDepth = 100
+        static let maxDepth = 64
 
         func error(_ what: String) -> SolitonError { .format("invalid JSON at byte \(at): \(what)") }
 

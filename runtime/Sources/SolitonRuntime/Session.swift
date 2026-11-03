@@ -423,10 +423,10 @@ public final class Session {
         defer {
             predictNanos += Clock.now() - start
             stats.predictions += 1
+            stats.kvHandOvers += site.handOvers
             runtime.signposter.endInterval("predict", interval)
         }
         try site.run(state: state)
-        stats.kvHandOvers += site.handOvers
         return results
     }
 

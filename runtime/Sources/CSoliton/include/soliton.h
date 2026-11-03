@@ -69,7 +69,7 @@ typedef struct soliton_session_opts {
 } soliton_session_opts;
 
 /* Diagnostics only: the harness takes its timings with its own driver. Counts run from the session's creation or
- * its last reset. */
+ * its last reset. On return, `size` holds the bytes this library wrote (no more than the caller's size). */
 typedef struct soliton_step_stats {
     uint32_t size;
     uint32_t reserved;

@@ -94,7 +94,7 @@ final class CoreMLFunction: LoadedFunction {
     func makeState() throws -> FunctionState { CoreMLState(model.makeState(), key: key) }
 
     func bind(inputs bound: [String: Tensor], outputs backings: [String: Tensor]) throws -> CallSite {
-        var features: [String: MLFeatureValue] = [:], conversions: [(Tensor, Tensor)] = []
+        var features: [String: MLFeatureValue] = [:], conversions: [(Tensor, Tensor)] = [], surfaces: [Tensor] = []
         for (port, (dtype, shape)) in inputs {
             guard var tensor = bound[port] else { throw SolitonError.runtime("\(key): input \(port) is not bound") }
             guard tensor.shape == shape else {
@@ -106,6 +106,7 @@ final class CoreMLFunction: LoadedFunction {
                 tensor = converted
             }
             features[port] = MLFeatureValue(multiArray: try tensor.multiArray)
+            if tensor.isSurface && !surfaces.contains(where: { $0 === tensor }) { surfaces.append(tensor) }
         }
         let options = MLPredictionOptions()
         var written: [(String, Tensor)] = []
@@ -117,10 +118,6 @@ final class CoreMLFunction: LoadedFunction {
             written.append((port, tensor))
         }
         options.outputBackings = Dictionary(uniqueKeysWithValues: try written.map { ($0.0, try $0.1.multiArray) })
-        var surfaces: [Tensor] = []
-        for tensor in bound.values where tensor.isSurface && !surfaces.contains(where: { $0 === tensor }) {
-            surfaces.append(tensor)
-        }
         return CoreMLCallSite(function: self, provider: try MLDictionaryFeatureProvider(dictionary: features),
                               options: options, conversions: conversions, outputs: written, surfaces: surfaces)
     }

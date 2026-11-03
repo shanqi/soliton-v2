@@ -211,9 +211,9 @@ func theRuntimeRefusesWhatItDoesNotImplement(change: String, message: String) th
 @Test func deepNestingIsRefused() throws {
     let deep = String(repeating: "[", count: 50_000) + String(repeating: "]", count: 50_000)
     #expect(throws: SolitonError.self) { _ = try JSON.parse(Array(deep.utf8)) }
-    let deepObject = String(repeating: #"{"a": "#, count: 101) + "1" + String(repeating: "}", count: 101)
+    let deepObject = String(repeating: #"{"a": "#, count: 65) + "1" + String(repeating: "}", count: 65)
     #expect(throws: SolitonError.self) { _ = try JSON.parse(Array(deepObject.utf8)) }
-    let fine = String(repeating: "[", count: 100) + String(repeating: "]", count: 100)
+    let fine = String(repeating: "[", count: 64) + String(repeating: "]", count: 64)
     #expect(try JSON.parse(Array(fine.utf8)).array != nil)
 }
 

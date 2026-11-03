@@ -121,6 +121,8 @@ func digest(_ tensors: [Tensor]) -> String {
     try t.reclaimForHost()
     try t.reclaimForHost()
     #expect(Tensor.surface([5]) == nil && Tensor.surface([1, 0, 1, 4]) == nil)
+    #expect(Tensor.surface([1, 1 << 62, 1, 16]) == nil)     // an overflowing shape: the page-aligned init refuses it
+    #expect(throws: SolitonError.self) { _ = try Tensor(.float16, [1, 1 << 62, 1, 16]) }
     // The tiny bundle's caches (the binding's tests) and the 27B's get surfaces.
     #expect(Tensor.surface([1, 128, 1, 128])?.isSurface == true && Tensor.surface([1, 1024, 1, 8192])?.isSurface == true)
 }

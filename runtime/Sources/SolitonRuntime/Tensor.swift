@@ -97,7 +97,13 @@ public final class Tensor {
     /// or nil where the buffer would not hold the tensor contiguously (a padded row, a rank below 2).
     public static func surface(_ shape: [Int]) -> Tensor? {
         guard shape.count >= 2, let width = shape.last, width > 0, shape.allSatisfy({ $0 > 0 }) else { return nil }
-        let height = shape.reduce(1, *) / width
+        var elements = 1
+        for d in shape {
+            let (product, overflow) = elements.multipliedReportingOverflow(by: d)
+            if overflow { return nil }                      // the page-aligned init refuses the shape
+            elements = product
+        }
+        let height = elements / width
         var buffer: CVPixelBuffer?
         let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
         guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_OneComponent16Half, attributes,
