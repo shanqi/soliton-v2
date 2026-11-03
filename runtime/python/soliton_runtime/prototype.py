@@ -244,6 +244,9 @@ def unsupported(component):
             if op == "host.kv_store" and step.get("pattern") != "readonly_io" or \
                     op == "host.make_mask" and attrs.get("pattern") != "readonly_io":
                 out.add(f"{op} pattern {step.get('pattern', attrs.get('pattern'))}")
+            if op == "host.kv_store" and not isinstance(step.get("out"), dict) and \
+                    _bindings(step.get("out")) not in ([], _bindings(step.get("in"))[:1]):
+                out.add("host.kv_store results bound to another name than their cache")   # an alias of it per chunk
     return sorted(out)
 
 
@@ -339,14 +342,18 @@ class Session:
                 self.mlstates[ident] = maker, {b: held.read_state(port["name"])
                                                for port, b in zip(ports, ident[1], strict=True)}
 
+    def _eager(self, name):
+        """The eager functions that step program `name` calls."""
+        return {s["function"] for s in self.programs[name] if s["op"] == "predict"
+                and self.runtime.functions[s["function"]]["load"] == "eager"}
+
     def prepare(self, name):
-        """Ready step program `name`: the other functions released and its eager ones loaded (a run loads them as it
-        calls them), so that its first run is timed like the rest."""
-        keys = {s["function"] for s in self.programs[name] if s["op"] == "predict"}
+        """Ready step program `name`: every other function released and its eager ones loaded (a run loads the rest
+        as it calls them), so that its first run is timed like the rest."""
+        keys = self._eager(name)
         self.runtime.hold(keys)
         for key in sorted(keys):
-            if self.runtime.functions[key]["load"] == "eager":
-                self.runtime.model(key)
+            self.runtime.model(key)
 
     def run(self, name, inputs):
         """One run of step program `name` on the session's inputs, the runtime holding only the functions it calls;
@@ -361,8 +368,7 @@ class Session:
         The run first releases every loaded function but the eager ones it calls, so an on-demand function that a
         failed run left loaded is not held beside the next."""
         program = self.programs[name]
-        self.runtime.hold({s["function"] for s in program if s["op"] == "predict"
-                           and self.runtime.functions[s["function"]]["load"] == "eager"})
+        self.runtime.hold(self._eager(name))
         if name not in self.staged:
             self.staged[name] = stages(program, self.persistent)
         order = [(n, c, s) for n, group in enumerate(self.staged[name]) for c in range(len(chunks)) for s in group]
@@ -403,7 +409,8 @@ class Session:
 
     def prefill(self, ids):
         """Every token of `ids` into the states: the prefill program over the prompt's chunks, stage by stage (by
-        decode steps without one)."""
+        decode steps without one). A call that fails leaves the states part-way through the prompt, and the session
+        cannot go on."""
         self._room(len(ids))
         name = f"prefill_t{self.capacity}"
         if name not in self.programs:

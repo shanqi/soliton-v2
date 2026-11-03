@@ -340,9 +340,10 @@ def random_program(rng):
         kind, reads = rng.random(), [str(b) for b in rng.choice(available + ["kv[0]", "kv[1]"], rng.integers(1, 4))]
         outs = list(dict.fromkeys([f"v{i}", *([str(rng.choice(available))] if rng.random() < 0.2 else [])]))
         if kind < 0.35:
+            writes = outs + ([f"kv[{rng.integers(2)}]"] if rng.random() < 0.1 else [])     # some write a cache
             steps.append({"op": "predict", "function": f"f{rng.integers(4)}", "id": i,
                           "in": {f"i{k}": b for k, b in enumerate(reads)},
-                          "out": {f"o{k}": b for k, b in enumerate(outs)},
+                          "out": {f"o{k}": b for k, b in enumerate(writes)},
                           "states": [s for s in ("s[0]", "s[1]") if rng.random() < 0.4]})
         elif kind < 0.6:
             rebind = bool(rng.random() < 0.5)
@@ -394,12 +395,13 @@ def test_a_staged_run_ends_as_the_program_run_chunk_by_chunk(monkeypatch):
                 assert not any(got), program
             assert session.runtime.most <= 1, program
         staged += len(session.staged["p"]) > 1
-    assert staged > 300, staged                     # most programs run in more than one stage
+    assert staged > 200, staged                     # 283 of them run in more than one stage
 
 
 def test_a_failed_run_leaves_no_on_demand_function_beside_the_next():
     """A run that fails in its second function's stage leaves that function loaded; the next run releases it before
-    it loads its first, so no two on-demand functions are loaded at once."""
+    it loads its first, so no two on-demand functions are loaded at once. (The failed run leaves the states part-way,
+    so only the memory rule is checked.)"""
     runtime = FakeRuntime({"f1": "on_demand", "f3": "on_demand"})
     session = FakeSession(runtime, [
         {"op": "predict", "function": "f1", "id": 0, "in": {"x": "tokens"}, "out": {"y": "h"}, "states": []},
@@ -591,6 +593,7 @@ def test_a_state_group_bound_again_differently_is_refused(tiny, tmp_path):
     (lambda c: state(c, "recurrent").update(decay="scaled"), "scaled decay"),
     (lambda c: step(c, "host.kv_store").update(pattern="state_blend"), "host.kv_store pattern state_blend"),
     (lambda c: step(c, "host.logits_merge").update({"in": {"a": "h_out"}}), "named host-step bindings"),
+    (lambda c: step(c, "host.kv_store").update(out=["alias"]), "host.kv_store results bound to another name"),
 ])
 def test_a_runtime_refuses_what_it_does_not_implement(tiny, tmp_path, change, message):
     path, _, _ = tiny
