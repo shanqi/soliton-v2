@@ -62,8 +62,8 @@
       }
     },
     "eos_token_ids": {
-      "description": "The checkpoint's end-of-text token ids: generation stops at them and at the tokenizer's end token.",
-      "type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/count"}
+      "description": "The checkpoint's end-of-text token ids: generation stops at them and at the tokenizer's end token. Written by every writer since the field was defined, empty where the checkpoint names none; a bundle without it is older.",
+      "type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/count"}
     },
     "content_hash": {"$ref": "#/$defs/sha256"}
   },

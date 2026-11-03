@@ -553,5 +553,6 @@
     "top_p": 0.95,
     "top_k": 20
   },
+  "eos_token_ids": [248044, 248046],
   "content_hash": "sha256:1e6ed65d77d6364eeaed5a745ba5c4985ae2b700dd85d7cf7f027bdf294a33fc"
 }

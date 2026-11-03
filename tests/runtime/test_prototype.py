@@ -546,6 +546,7 @@ def test_soliton_run(tiny, tmp_path, capsys):
     code, out = cli("--prompt", words(PROMPT), "--max-tokens", 4)
     assert code == 0 and out.out == tokenizer.decode(want) + "\n", out
     assert f"[{len(PROMPT)} prompt tokens, {len(want)} generated, ending at " in out.err
+    assert "packaged before" not in out.err       # its manifest records the checkpoint's (no) end-of-text ids
     code, out = cli("--prompt", words((PROMPT * 2)[:126]), "--max-tokens", 8)
     assert code == 0 and "3 generated, ending at the KV capacity (128 positions)" in out.err, out
     code, greedy = cli("--prompt", words(PROMPT), "--max-tokens", 4)
@@ -571,6 +572,10 @@ def test_soliton_run(tiny, tmp_path, capsys):
     out = capsys.readouterr()
     assert out.out == tokenizer.decode(tokens[:tokens.index(tokens[1])]) + "\n", out
     assert "ending at the end of text" in out.err
+    del manifest["eos_token_ids"]                   # as a bundle packaged before the field
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    assert run("run", copy, "--units", "cpu_only", "--prompt", words(PROMPT), "--max-tokens", 1) == 0
+    assert "was packaged before bundles recorded the checkpoint's end-of-text ids" in capsys.readouterr().err
 
 
 def predict(component):

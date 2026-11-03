@@ -97,6 +97,7 @@ def test_the_manifest_matches_its_schema_and_names_every_function(packaged, lowe
     manifest = json.loads((packaged / "manifest.json").read_text())
     jsonschema.validate(manifest, SCHEMA)
     assert manifest["status"] == "converted" and manifest["fidelity"]["mode"] == "exact"
+    assert manifest["eos_token_ids"] == []          # the tiny checkpoint names none
     component = manifest["components"][0]
     functions = {(f["package"].rsplit("/", 1)[1], f["name"]): f for f in component["functions"]}
     assert set(functions) == {("sb00.mlpackage", "decode_t128"), ("sb00.mlpackage", "prefill_t128"),
@@ -273,18 +274,27 @@ def test_sampling_defaults_come_from_the_authored_generation_config(lowered, tmp
 
 
 def test_the_end_of_text_ids_are_mlx_lms(tmp_path):
-    """As mlx-lm's `load` takes them: generation_config.json's `eos_token_id` where it names one, else config.json's,
-    none without either (the tiny checkpoint, and the 0.8B); a file that is not the authored one is refused."""
+    """As mlx-lm's `load` takes them: config.json's top-level `eos_token_id` (0 too), replaced by
+    generation_config.json's where that names one; none without either (the tiny checkpoint, and the 0.8B, whose config
+    names one only in its text config); a file that is not the authored one is refused."""
     def source(*names):
         return {"files": {n: {"sha256": "sha256:" + bundle.file_digest(tmp_path / n)} for n in names}}
 
+    def write(name, config):
+        (tmp_path / name).write_text(json.dumps(config))
+
     assert bundle._eos_ids(source(), tmp_path) == []
-    (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": 3}))
+    write("config.json", {"text_config": {"eos_token_id": 3}})
+    assert bundle._eos_ids(source("config.json"), tmp_path) == []
+    write("config.json", {"eos_token_id": 0})
+    assert bundle._eos_ids(source("config.json"), tmp_path) == [0]
+    write("config.json", {"eos_token_id": 3})
     assert bundle._eos_ids(source("config.json"), tmp_path) == [3]
-    (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": [7, 1, 7]}))
+    write("generation_config.json", {"eos_token_id": [7, 1, 7]})
     assert bundle._eos_ids(source("config.json", "generation_config.json"), tmp_path) == [1, 7]
-    (tmp_path / "generation_config.json").write_text(json.dumps({"temperature": 0.6}))
-    assert bundle._eos_ids(source("config.json", "generation_config.json"), tmp_path) == [3]
+    for unnamed in ({"temperature": 0.6}, {"eos_token_id": 0}, {"eos_token_id": []}):
+        write("generation_config.json", unnamed)
+        assert bundle._eos_ids(source("config.json", "generation_config.json"), tmp_path) == [3], unnamed
     with pytest.raises(bundle.BundleError, match="not the file the workspace was authored from"):
         bundle._eos_ids(source("generation_config.json"), tmp_path)
 

@@ -118,14 +118,16 @@ def _sampling(source, directory):
 
 def _eos_ids(source, directory):
     """The checkpoint's end-of-text ids, which generation stops at beside the tokenizer's end token, as mlx-lm's
-    `load` takes them: generation_config.json's `eos_token_id` where it names one, else config.json's; [] without
-    either. Each file read must be the authored one."""
+    `load` takes them: config.json's top-level `eos_token_id`, replaced by generation_config.json's where that names
+    one (a non-empty value); [] without either. (mlx-lm falls back to a model module's tokenizer defaults where
+    neither names any; qwen3_5 has none.) Each file read must be the authored one."""
     ids = []
     for name in ("config.json", "generation_config.json"):
         path = pathlib.Path(directory) / name
         if path.exists():
             _authored(source, path)
-            if found := json.loads(path.read_text()).get("eos_token_id"):
+            found = json.loads(path.read_text()).get("eos_token_id")
+            if found or found is not None and name == "config.json":
                 ids = [found] if isinstance(found, int) else list(found)
     return sorted(set(ids))
 
@@ -409,7 +411,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
                                     **({"rope": {"partial_dims": rope["dims"], "theta": rope["base"]}} if rope
                                        else {})}}],
             **({"sampling_defaults": sampling} if sampling else {}),
-            **({"eos_token_ids": eos} if eos else {}),
+            "eos_token_ids": eos,                       # [] for none, so that a bundle without it is an older one
             "content_hash": ""}
         (partial / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         manifest["content_hash"] = content_hash(partial)
