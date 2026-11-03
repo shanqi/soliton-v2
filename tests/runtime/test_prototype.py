@@ -3,6 +3,7 @@ step run by the compiler's interpreter in float32, the bundle's step programs, t
 (prefill chunks, KV stores, states carried from prefill to decode) give MLX's logits; on Core ML's CPU, in fp16, they
 stay within fp16's error. Nothing runs on the Neural Engine here."""
 import argparse
+import collections
 import json
 import shutil
 
@@ -212,6 +213,7 @@ def test_a_prefill_runs_each_stage_over_every_chunk(two_segments, monkeypatch):
         runtime.model = watched
         session = prototype.Session(runtime)
         session.prefill(ids[:-1])
+        assert not runtime.models                   # each prefill function released after its last call
         prefill = list(loads)
         logits, _ = session.decode(ids[-1])
         held = {b: v for b, v in session.persistent.items() if b.startswith("kv_")}
@@ -229,8 +231,10 @@ def test_a_prefill_runs_each_stage_over_every_chunk(two_segments, monkeypatch):
 
 
 def test_stages_keep_the_order_each_chunk_sees():
-    """A host step that needs no call runs first, and a KV store with the call it follows; a KV cache stored in one
-    stage and read in another, or a state group that two calls bind, leaves the program a single stage."""
+    """A host step that needs no call runs first, and a KV store with the call it follows, or with the call that reads
+    the cache it writes; a KV cache stored in one stage and read in another (whether or not its store names it as its
+    output), a state group that two calls bind, or draws from the sampler in two stages leave the program a single
+    stage, and draws in one stage keep their order."""
     def host(op, inputs, outputs):
         return {"op": op, "in": inputs, "out": outputs}
 
@@ -250,9 +254,172 @@ def test_stages_keep_the_order_each_chunk_sees():
     assert order() == [[0, 2], [1, 4], [3, 5]]
     program[3]["in"]["k0"] = "kv[0]"                # b reads the cache stored in a's stage
     assert order() == [list(range(6))]
+    del program[4]["out"]                           # the store writes it in place all the same
+    assert order() == [list(range(6))]
     del program[3]["in"]["k0"]
+    program[4]["in"][1] = "mask"                    # columns no call made, stored after a reads the cache
+    assert order() == [[0, 2], [1, 4], [3, 5]]
     program[3]["states"] = ["s[0]"]                 # b binds a's state group
     assert order() == [list(range(6))]
+    program[3]["states"] = []
+    program += [host("host.sample", ["h2"], ["t2"]), host("host.sample", ["h1"], ["t1"])]
+    assert order() == [[0, 2], [1, 4], [3, 5, 6, 7]]
+    program[6:] = program[7:5:-1]                   # a draw in a's stage, then one in b's
+    assert order() == [list(range(8))]
+
+
+def mixed(seed, values):
+    """An integer that depends on a seed and on values, in order."""
+    for v in values:
+        seed = (seed * 31 + int(np.asarray(v).reshape(-1)[0])) % 1_000_003
+    return seed
+
+
+class FakeRuntime:
+    """Functions that load as named, recording the most on-demand ones loaded at once; nothing runs."""
+
+    def __init__(self, loads):
+        self.functions, self.models, self.most = {f: {"load": load} for f, load in loads.items()}, {}, 0
+
+    def model(self, key):
+        self.models[key] = key
+        self.most = max(self.most, sum(self.functions[k]["load"] == "on_demand" for k in self.models))
+        return key
+
+    def hold(self, keys):
+        for key in [k for k in self.models if k not in keys]:
+            del self.models[key]
+
+
+class FakeSession(prototype.Session):
+    """A session of one step program on a fake runtime: a call's results, and its states' next values, are integers
+    mixed from its inputs and states, which are held in `persistent`; the sampler draws an integer from a counter."""
+
+    def __init__(self, runtime, program, persistent):
+        self.runtime, self.programs, self.mlstates, self.staged, self.draws = runtime, {"p": program}, {}, {}, 0
+        self.persistent = {k: v.copy() for k, v in persistent.items()}
+
+    def sampler(self, logits):
+        self.draws += 1
+        return np.array([mixed(self.draws, [logits])])
+
+    def predict(self, step, bindings):
+        self.runtime.model(step["function"])
+        return called(self, step, bindings)
+
+
+def called(session, step, bindings):
+    seed = mixed(step["id"], [*(bindings[b] for b in step["in"].values()),
+                              *(session.persistent[s] for s in step["states"])])
+    for s in step["states"]:
+        session.persistent[s] = np.array([mixed(seed, [session.persistent[s]])])
+    return {b: np.array([seed + k]) for k, b in enumerate(step["out"].values())}
+
+
+def in_order(session, chunks):
+    """The program as written, chunk by chunk: each chunk's bindings, those it writes that persist written there."""
+    out = []
+    for inputs in chunks:
+        local = dict(inputs)
+        for step in session.programs["p"]:
+            bindings = collections.ChainMap(local, session.persistent)
+            results = called(session, step, bindings).items() if step["op"] == "predict" else \
+                zip(step.get("out", []), prototype.HOST[step["op"]](session, [bindings[b] for b in step["in"]],
+                                                                     step.get("attrs", {})), strict="out" in step)
+            for b, r in results:
+                (session.persistent if b in session.persistent else local)[b] = r
+        out.append(local)
+    return out
+
+
+def random_program(rng):
+    """2 to 9 steps over the inputs, two KV caches and two states: calls of four functions (some called twice), KV
+    stores in place or rebinding their cache, host steps that mix bindings and draws, some rebinding a binding."""
+    available, steps = ["tokens", "position"], []
+    for i in range(rng.integers(2, 10)):
+        kind, reads = rng.random(), [str(b) for b in rng.choice(available + ["kv[0]", "kv[1]"], rng.integers(1, 4))]
+        outs = list(dict.fromkeys([f"v{i}", *([str(rng.choice(available))] if rng.random() < 0.2 else [])]))
+        if kind < 0.35:
+            steps.append({"op": "predict", "function": f"f{rng.integers(4)}", "id": i,
+                          "in": {f"i{k}": b for k, b in enumerate(reads)},
+                          "out": {f"o{k}": b for k, b in enumerate(outs)},
+                          "states": [s for s in ("s[0]", "s[1]") if rng.random() < 0.4]})
+        elif kind < 0.6:
+            rebind = bool(rng.random() < 0.5)
+            steps.append({"op": "host.kv_store", "in": [f"kv[{rng.integers(2)}]", str(rng.choice(available))],
+                          "attrs": {"id": i, "rebind": rebind}})
+            if rebind or rng.random() < 0.5:
+                steps[-1]["out"] = steps[-1]["in"][:1]
+            outs = []
+        elif kind < 0.7:
+            steps.append({"op": "host.sample", "in": [str(rng.choice(available))], "out": outs[:1]})
+            outs = outs[:1]
+        else:
+            steps.append({"op": "host.mix", "in": reads, "out": outs, "attrs": {"id": i, "n": len(outs)}})
+        available += [b for b in outs if b not in available]
+    return steps
+
+
+def test_a_staged_run_ends_as_the_program_run_chunk_by_chunk(monkeypatch):
+    """1,000 random step programs on a fake runtime, each over 1 to 4 chunks: run stage by stage, keeping each chunk's
+    bindings or not, every persistent binding and every kept binding ends as the program run as written, chunk by
+    chunk, leaves it; not kept, no chunk's binding is left; and no two on-demand functions are ever loaded at once."""
+    def kv_store(session, args, attrs):
+        value = mixed(attrs["id"], args)
+        if attrs["rebind"]:
+            return [np.array([value])]
+        args[0][...] = value
+        return [args[0]]
+
+    monkeypatch.setitem(prototype.HOST, "host.kv_store", kv_store)
+    monkeypatch.setitem(prototype.HOST, "host.mix", lambda session, args, attrs: [
+        np.array([mixed(attrs["id"] + k, args)]) for k in range(attrs["n"])])
+    persistent = {b: np.array([k + 1]) for k, b in enumerate(["kv[0]", "kv[1]", "s[0]", "s[1]"])}
+    loads = {f"f{k}": "on_demand" if k % 2 else "eager" for k in range(4)}
+    rng, staged = np.random.default_rng(0), 0
+    for _ in range(1000):
+        program = random_program(rng)
+        chunks = [{"tokens": np.array([100 + c]), "position": np.array([64 * c])} for c in range(rng.integers(1, 5))]
+        reference = FakeSession(FakeRuntime(loads), program, persistent)
+        want = in_order(reference, chunks)
+        for keep in (True, False):
+            session = FakeSession(FakeRuntime(loads), program, persistent)
+            got = [{b: v for b, v in values.items() if b not in persistent}
+                   for values in session._run("p", chunks, keep=keep)]
+            assert all(np.array_equal(session.persistent[b], reference.persistent[b]) for b in persistent), program
+            if keep:
+                assert all(g.keys() == w.keys() and all(np.array_equal(g[b], w[b]) for b in w)
+                           for g, w in zip(got, want, strict=True)), program
+            else:
+                assert not any(got), program
+            assert session.runtime.most <= 1, program
+        staged += len(session.staged["p"]) > 1
+    assert staged > 300, staged                     # most programs run in more than one stage
+
+
+def test_a_failed_run_leaves_no_on_demand_function_beside_the_next():
+    """A run that fails in its second function's stage leaves that function loaded; the next run releases it before
+    it loads its first, so no two on-demand functions are loaded at once."""
+    runtime = FakeRuntime({"f1": "on_demand", "f3": "on_demand"})
+    session = FakeSession(runtime, [
+        {"op": "predict", "function": "f1", "id": 0, "in": {"x": "tokens"}, "out": {"y": "h"}, "states": []},
+        {"op": "predict", "function": "f3", "id": 1, "in": {"x": "h"}, "out": {"y": "h2"}, "states": []}], {})
+    chunks, calls = [{"tokens": np.array([c])} for c in range(2)], []
+
+    def failing(step, bindings):
+        calls.append(step["function"])
+        if len(calls) == 3:
+            runtime.model(step["function"])         # loaded, then its call fails
+            raise RuntimeError("the call failed")
+        return FakeSession.predict(session, step, bindings)
+
+    session.predict = failing
+    with pytest.raises(RuntimeError, match="the call failed"):
+        session._run("p", chunks)
+    assert calls == ["f1", "f1", "f3"] and set(runtime.models) == {"f3"}
+    del session.predict
+    session._run("p", chunks)
+    assert runtime.most == 1 and not runtime.models
 
 
 def test_releasing_functions_changes_no_result(tiny):

@@ -11,9 +11,9 @@ tokens and parity runs.
   chunks of its prefill program, then decodes token by token, never interleaving the two (EXP-0035).
 - Each function wires its own copy of its weights, apart from its package siblings', and on a 24 GB machine the
   27B's two entry points do not fit together, nor its 16 prefill functions beside anything else (EXP-0036). So a step
-  program's run first releases every loaded function it does not call. A function loads when first called (or when
-  `Session.prepare` readies its program): an eager one (decode) stays loaded until another program runs, and one
-  that loads on demand (prefill) is released when the run next calls another function. A prefill runs each stage
+  program's run first releases every loaded function but the eager ones it calls. A function loads when first called
+  (or when `Session.prepare` readies its program): an eager one (decode) stays loaded until another program runs, and
+  one that loads on demand (prefill) is released when the run next calls another function. A prefill runs each stage
   over all of the prompt's chunks before the next stage, so each prefill function loads once per prompt, not once
   per chunk.
   Before a function is released, every session on the runtime reads out the states in the MLStates it made; the next
@@ -251,12 +251,22 @@ def _bindings(value):
     return [] if value is None else [value] if isinstance(value, str) else list(value)
 
 
+SAMPLER = "<sampler>"                           # the session's sampler, whose state each `host.sample` draw changes
+
+
 def _footprint(step):
-    """The bindings a step reads and those it writes; a `predict` step's states are both."""
+    """The bindings a step reads and those it writes. A `predict` step's states are both, as are a KV store's cache,
+    which it writes in place whether it names it as its output or not, and the sampler of a `host.sample` step."""
     if step["op"] == "predict":
         states = set(step.get("states") or ())
         return set(step["in"].values()) | states, set(step["out"].values()) | states
-    return set(_bindings(step.get("in"))), set(_bindings(step.get("out")))
+    reads, writes = set(_bindings(step.get("in"))), set(_bindings(step.get("out")))
+    if step["op"] == "host.kv_store":
+        writes.add(_bindings(step["in"])[0])
+    if step["op"] == "host.sample":
+        reads.add(SAMPLER)
+        writes.add(SAMPLER)
+    return reads, writes
 
 
 def stages(steps, persistent):
@@ -266,9 +276,9 @@ def stages(steps, persistent):
     - A step depends on an earlier one that writes a binding it reads or writes, or reads one it writes. Each step goes
       in the earliest stage after every step it depends on, and a stage keeps the program's order, so each chunk's
       steps see the bindings they would see in order.
-    - A binding in `persistent` (a KV cache or a state) carries from chunk to chunk. If the program writes one that
-      steps in two stages touch, a chunk's later stage would run after the next chunk's earlier one; the program is
-      then a single stage, run chunk by chunk."""
+    - A binding in `persistent` (a KV cache or a state) carries from chunk to chunk, as does the sampler. If the
+      program writes one that steps in two stages touch, a chunk's later stage would run after the next chunk's
+      earlier one; the program is then a single stage, run chunk by chunk."""
     footprints = [_footprint(s) for s in steps]
     stage, calls = [], 0
     for j, (reads, writes) in enumerate(footprints):
@@ -278,7 +288,7 @@ def stages(steps, persistent):
             continue
         stage.append(max((stage[i] for i, (r, w) in enumerate(footprints[:j]) if w & (reads | writes) or r & writes),
                          default=0))
-    for b in persistent:
+    for b in {*persistent, SAMPLER}:
         touched = {n for n, (r, w) in zip(stage, footprints, strict=True) if b in r | w}
         if len(touched) > 1 and any(b in w for _, w in footprints):
             return [list(steps)]
@@ -347,9 +357,12 @@ class Session:
         """Step program `name` over `chunks` (each chunk's inputs), each of its stages over every chunk before the
         next, so that a function loads once for all of them; one that loads on demand is released when the run next
         calls another. Returns each chunk's bindings. Without `keep`, a chunk's bindings that no later stage reads are
-        dropped when it finishes a stage, as a long prompt's chunks would otherwise hold every segment's results."""
+        dropped when it finishes a stage, as a long prompt's chunks would otherwise hold every segment's results.
+        The run first releases every loaded function but the eager ones it calls, so an on-demand function that a
+        failed run left loaded is not held beside the next."""
         program = self.programs[name]
-        self.runtime.hold({s["function"] for s in program if s["op"] == "predict"})
+        self.runtime.hold({s["function"] for s in program if s["op"] == "predict"
+                           and self.runtime.functions[s["function"]]["load"] == "eager"})
         if name not in self.staged:
             self.staged[name] = stages(program, self.persistent)
         order = [(n, c, s) for n, group in enumerate(self.staged[name]) for c in range(len(chunks)) for s in group]
