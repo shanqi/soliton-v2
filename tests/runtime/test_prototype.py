@@ -526,9 +526,10 @@ def test_the_sampler_draws_from_the_tokens_it_keeps():
 
 
 def test_soliton_run(tiny, tmp_path, capsys):
-    """`soliton run` prints the greedy continuation without its stop token, and at the KV capacity what it generated;
-    it samples, or wraps the prompt in the chat template, on request; it refuses an empty prompt, one longer than the
-    capacity and a path that is not a bundle, before loading anything."""
+    """`soliton run` prints the greedy continuation without its stop token (the tokenizer's end token or one of the
+    manifest's end-of-text ids), and at the KV capacity what it generated; it samples, or wraps the prompt in the chat
+    template, on request; it refuses an empty prompt, one longer than the capacity and a path that is not a bundle,
+    before loading anything."""
     path, _, _ = tiny
     tokenizer = load_tokenizer(path / "tokenizer")
     stop = set(tokenizer.eos_token_ids)
@@ -558,6 +559,18 @@ def test_soliton_run(tiny, tmp_path, capsys):
     code, out = cli("--prompt", words((PROMPT * 2)[:129]))
     assert code == 1 and "the prompt is 129 tokens" in out.err
     assert run("run", tmp_path / "none.soliton", "--prompt", "w5") == 1
+    tokens, _ = prototype.Session(prototype.Runtime(path, "cpu_only")).generate(PROMPT, 4)
+    assert not set(tokens[:2]) & stop               # so the manifest's id, not the tokenizer's, stops it
+    copy = tmp_path / "eos.soliton"
+    shutil.copytree(path, copy)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    manifest["eos_token_ids"] = [tokens[1]]
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    capsys.readouterr()
+    assert run("run", copy, "--units", "cpu_only", "--prompt", words(PROMPT), "--max-tokens", 4) == 0
+    out = capsys.readouterr()
+    assert out.out == tokenizer.decode(tokens[:tokens.index(tokens[1])]) + "\n", out
+    assert "ending at the end of text" in out.err
 
 
 def predict(component):

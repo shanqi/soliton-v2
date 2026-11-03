@@ -395,7 +395,8 @@ def run_bundle(args):
         bundle = Bundle(args.bundle)                    # refused before anything loads
         if not (args.bundle / "tokenizer").is_dir():
             raise BundleError(f"{args.bundle}: no tokenizer/")
-        tokenizer = load_tokenizer(args.bundle / "tokenizer", {"local_files_only": True})
+        tokenizer = load_tokenizer(args.bundle / "tokenizer", {"local_files_only": True},    # stops as mlx-lm's load
+                                   eos_token_ids=bundle.manifest.get("eos_token_ids"))
         prompt = list(tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}],
                                                     add_generation_prompt=True)
                       if args.chat else tokenizer.encode(args.prompt))

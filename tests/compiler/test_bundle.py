@@ -244,8 +244,8 @@ def test_the_harness_digests_a_package_as_the_bundle_writer_does(lowered):
 
 
 def test_sampling_defaults_come_from_the_authored_generation_config(lowered, tmp_path, capsys):
-    """generation_config.json gives the manifest's sampling defaults when it was authored; one added, changed or
-    removed since is refused. The sample step names no method: the session's sampler applies."""
+    """generation_config.json gives the manifest's sampling defaults and end-of-text ids when it was authored; one
+    added, changed or removed since is refused. The sample step names no method: the session's sampler applies."""
     work, checkpoint = lowered
     added = checkpoint / "generation_config.json"
     added.write_text(json.dumps({"temperature": 1.5}))
@@ -254,12 +254,14 @@ def test_sampling_defaults_come_from_the_authored_generation_config(lowered, tmp
         assert "was added after the workspace was authored" in capsys.readouterr().err
     finally:
         added.unlink()
-    config = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "do_sample": True}
+    config = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "do_sample": True, "eos_token_id": [7, 1]}
     work, checkpoint = workspace(tmp_path / "g", "decode=1,128", "head=1",
                                  files={"generation_config.json": json.dumps(config)})
     assert package(work, tmp_path / "g.soliton", residency(work)) == 0
     manifest = json.loads((tmp_path / "g.soliton" / "manifest.json").read_text())
+    jsonschema.validate(manifest, SCHEMA)
     assert manifest["sampling_defaults"] == {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+    assert manifest["eos_token_ids"] == [1, 7]
     sample = manifest["components"][0]["step_programs"]["decode_t128"][-1]
     assert sample == {"op": "host.sample", "in": "logits", "out": "next_token"}
     (checkpoint / "generation_config.json").write_text(json.dumps({**config, "temperature": 1.5}))
@@ -268,6 +270,23 @@ def test_sampling_defaults_come_from_the_authored_generation_config(lowered, tmp
     (checkpoint / "generation_config.json").unlink()
     assert package(work, tmp_path / "g.soliton", residency(work)) == 1
     assert "was removed after the workspace was authored" in capsys.readouterr().err
+
+
+def test_the_end_of_text_ids_are_mlx_lms(tmp_path):
+    """As mlx-lm's `load` takes them: generation_config.json's `eos_token_id` where it names one, else config.json's,
+    none without either (the tiny checkpoint, and the 0.8B); a file that is not the authored one is refused."""
+    def source(*names):
+        return {"files": {n: {"sha256": "sha256:" + bundle.file_digest(tmp_path / n)} for n in names}}
+
+    assert bundle._eos_ids(source(), tmp_path) == []
+    (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": 3}))
+    assert bundle._eos_ids(source("config.json"), tmp_path) == [3]
+    (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": [7, 1, 7]}))
+    assert bundle._eos_ids(source("config.json", "generation_config.json"), tmp_path) == [1, 7]
+    (tmp_path / "generation_config.json").write_text(json.dumps({"temperature": 0.6}))
+    assert bundle._eos_ids(source("config.json", "generation_config.json"), tmp_path) == [3]
+    with pytest.raises(bundle.BundleError, match="not the file the workspace was authored from"):
+        bundle._eos_ids(source("generation_config.json"), tmp_path)
 
 
 def test_a_palettized_bundle_records_its_mode_and_calibration(tmp_path, capsys):

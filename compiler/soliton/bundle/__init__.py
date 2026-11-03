@@ -7,8 +7,8 @@ bundle directory.
   `tokenizer/` the checkpoint's tokenizer files and chat template; `provenance/` the authored source and spec, the
   toolchain, the device and the calibration statistics palettized weights were weighted by; `reports/` the planned
   residency and each weight's encoding; the manifest's sampling defaults come from the checkpoint's
-  `generation_config.json`. All of it must still be the authored checkpoint's (the digests `authored/source.json`
-  records).
+  `generation_config.json`, and its end-of-text ids from there or `config.json`. All of it must still be the
+  authored checkpoint's (the digests `authored/source.json` records).
 - The manifest's step programs are the lowered step programs (ADR-033), one per entry point and KV capacity
   (`decode_t8192`, `prefill_t8192`), each host op with its attributes (ADR-034), each call a `predict` step whose
   bindings are its ports: a value's binding is its id within its program (prefixed with the program's name), a
@@ -114,6 +114,20 @@ def _sampling(source, directory):
     _authored(source, path)
     config = json.loads(path.read_text())
     return {k: config[k] for k in ("temperature", "top_p", "top_k") if config.get(k) is not None} or None
+
+
+def _eos_ids(source, directory):
+    """The checkpoint's end-of-text ids, which generation stops at beside the tokenizer's end token, as mlx-lm's
+    `load` takes them: generation_config.json's `eos_token_id` where it names one, else config.json's; [] without
+    either. Each file read must be the authored one."""
+    ids = []
+    for name in ("config.json", "generation_config.json"):
+        path = pathlib.Path(directory) / name
+        if path.exists():
+            _authored(source, path)
+            if found := json.loads(path.read_text()).get("eos_token_id"):
+                ids = [found] if isinstance(found, int) else list(found)
+    return sorted(set(ids))
 
 
 def _embedding(store, parameter, directory, source):
@@ -331,7 +345,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
                     entry["states"] = io_in(desc["states"])
                 functions.append(entry)
         host_bytes, fmt = _embedding(store, embedding, partial / "host" / "embedding", source)
-        sampling = _sampling(source, store.directory)
+        sampling, eos = _sampling(source, store.directory), _eos_ids(source, store.directory)
         tokenizer = partial / "tokenizer"
         tokenizer.mkdir()
         for name in dict.fromkeys([*source.get("host", {}).get("tokenizer", []), source["host"]["chat_template"]]):
@@ -395,6 +409,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
                                     **({"rope": {"partial_dims": rope["dims"], "theta": rope["base"]}} if rope
                                        else {})}}],
             **({"sampling_defaults": sampling} if sampling else {}),
+            **({"eos_token_ids": eos} if eos else {}),
             "content_hash": ""}
         (partial / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         manifest["content_hash"] = content_hash(partial)
