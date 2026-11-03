@@ -134,12 +134,38 @@ public final class Tensor {
     /// Takes a surface tensor back for the host after a call.
     func reclaimForHost() throws {
         guard let surface, !lockedForHost else { return }
-        guard CVPixelBufferLockBaseAddress(surface, []) == kCVReturnSuccess,
-              let base = CVPixelBufferGetBaseAddress(surface) else {
+        guard CVPixelBufferLockBaseAddress(surface, []) == kCVReturnSuccess else {
             throw SolitonError.runtime("cannot lock a tensor's pixel buffer for the host")
+        }
+        guard let base = CVPixelBufferGetBaseAddress(surface) else {
+            CVPixelBufferUnlockBaseAddress(surface, [])
+            throw SolitonError.runtime("a tensor's pixel buffer has no base address")
         }
         pointer = base
         lockedForHost = true
+    }
+
+    /// Whether the host may touch the tensor's memory now (always, for page-aligned memory).
+    var isLockedForHost: Bool { surface == nil || lockedForHost }
+
+    /// Before host code writes the tensor: a surface whose taking back failed after a call is locked again, or the
+    /// write is refused.
+    func ensureHostAccess() throws {
+        if !isLockedForHost { try reclaimForHost() }
+    }
+
+    /// Runs `body` (a call) with `tensors` handed to the device, then takes every one back for the host, even when
+    /// `body` or one of the locks fails; the body's error wins, then the first lock's.
+    static func handedToDevice<R>(_ tensors: [Tensor], _ body: () throws -> R) throws -> R {
+        for tensor in tensors { tensor.releaseToDevice() }
+        let result = Result { try body() }
+        var failure: Error?
+        for tensor in tensors {
+            do { try tensor.reclaimForHost() } catch { failure = failure ?? error }
+        }
+        let value = try result.get()
+        if let failure { throw failure }
+        return value
     }
 
     /// The Core ML view of this tensor's memory.

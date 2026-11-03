@@ -167,9 +167,24 @@ def content_hash(tmp):
             "sha256": writer.content_hash(tmp)}
 
 
+def floats():
+    """Floats as Python's `repr` writes them (the content hash dumps the manifest's floats so): around the switches to
+    exponent notation (1e16 and 1e-4), 2^53, the extremes, and seeded values across every magnitude, each with its
+    bit pattern."""
+    values = [0.1, 1 / 3, 2 / 3, 1.5, 100.0, 123456789.0, 1e7, 9.5e15, 1e16, 9999999999999998.0, 1e17, 1e22, 1e23,
+              2.0**53, 2.0**53 + 2, 2.0**60, 1e-4, 9.99e-5, 1e-5, 1.5e-7, 5e-324, 2.2250738585072014e-308,
+              1.7976931348623157e308, 256.0, 0.95, 1e-06, 123.456, 4.35]
+    for v in (1e16, 1e-4):
+        values += [float(np.nextafter(v, 0)), float(np.nextafter(v, np.inf))]
+    rng = np.random.default_rng(11)
+    values += [float(m * 10.0 ** e) for m, e in zip(rng.uniform(1, 10, 120), rng.integers(-30, 30, 120), strict=True)]
+    values += [-v for v in values[:12]]
+    return [{"bits": str(struct.unpack("<Q", struct.pack("<d", v))[0]), "repr": repr(v)} for v in values]
+
+
 def fixtures(tmp):
     return {"host_ops.json": {"cases": host_ops(), "embedding": embedding_cases(), "digests": digests()},
-            "content_hash.json": content_hash(tmp)}
+            "content_hash.json": content_hash(tmp), "floats.json": floats()}
 
 
 def text(value):

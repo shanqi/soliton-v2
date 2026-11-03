@@ -95,8 +95,40 @@ public enum JSON: Equatable, Sendable {
         if ["NaN", "Infinity", "-Infinity"].contains(text) { return text }
         if text.allSatisfy({ $0 == "-" || $0.isASCII && $0.isNumber }) { return text == "-0" ? "0" : text }
         guard let value = Double(text) else { return text }
+        return pythonRepr(value)
+    }
+
+    /// A float as Python's `repr` writes it: the shortest digits that read back as the value, in positional notation
+    /// when the decimal point falls within 16 digits before or 4 after them, else in exponent notation with at least two
+    /// exponent digits.
+    static func pythonRepr(_ value: Double) -> String {
+        if value.isNaN { return "NaN" }
         if value.isInfinite { return value < 0 ? "-Infinity" : "Infinity" }
-        return value.description
+        if value == 0 { return value.sign == .minus ? "-0.0" : "0.0" }
+        var text = value.magnitude.description              // Swift's shortest digits, in its own notation
+        var exponent = 0
+        if let e = text.firstIndex(where: { $0 == "e" || $0 == "E" }) {
+            exponent = Int(text[text.index(after: e)...]) ?? 0
+            text = String(text[..<e])
+        }
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        var digits = parts.joined()
+        var point = parts[0].count + exponent               // the decimal point's place after the first digit
+        while digits.first == "0" {
+            digits.removeFirst()
+            point -= 1
+        }
+        while digits.last == "0" { digits.removeLast() }
+        let sign = value < 0 ? "-" : ""
+        if point > -4 && point <= 16 {
+            if point <= 0 { return sign + "0." + String(repeating: "0", count: -point) + digits }
+            if point >= digits.count { return sign + digits + String(repeating: "0", count: point - digits.count) + ".0" }
+            let at = digits.index(digits.startIndex, offsetBy: point)
+            return sign + digits[..<at] + "." + digits[at...]
+        }
+        let e = point - 1, magnitude = String(abs(e))
+        let mantissa = digits.count > 1 ? String(digits.first!) + "." + digits.dropFirst() : digits
+        return sign + mantissa + "e" + (e < 0 ? "-" : "+") + (magnitude.count < 2 ? "0" + magnitude : magnitude)
     }
 
     static func quote(_ s: String, into out: inout String) {

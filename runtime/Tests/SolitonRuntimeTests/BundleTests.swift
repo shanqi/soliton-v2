@@ -168,3 +168,40 @@ func theRuntimeRefusesWhatItDoesNotImplement(change: String, message: String) th
     #expect(try t.scalar() == 7)
     #expect(saturating(.nan) == 0 && saturating(.infinity) == .max && saturating(-1e20) == .min)
 }
+
+/// Floats dump as Python's `repr` writes them, from the shortest digits: positional notation up to 16 digits before
+/// the point (9.5e15 is 9500000000000000.0) or 4 after it, exponent notation beyond.
+@Test func floatsDumpAsPythonsRepr() throws {
+    for f in try Fixtures.json("floats.json").array! {
+        let value = Double(bitPattern: UInt64(f["bits"]!.string!)!), repr = f["repr"]!.string!
+        #expect(JSON.pythonRepr(value) == repr, "\(value)")
+        #expect(JSON.pythonNumber(repr) == repr)
+    }
+}
+
+/// Sizes that overflow (a shape's product, the offsets' difference, an affine table's width) and entries that are
+/// not integers are refused, not trapped.
+@Test func anEmbeddingHeaderThatOverflowsIsRefused() throws {
+    let scratch = try Scratch()
+    func table(_ header: String, data: Int = 8) -> Data {
+        var bytes = Data()
+        withUnsafeBytes(of: UInt64(header.utf8.count).littleEndian) { bytes.append(contentsOf: $0) }
+        return bytes + Data(header.utf8) + Data(count: data)
+    }
+    let float = #"{"format": {"kind": "fp16"}, "tensors": ["e"]}"#
+    let affine = #"{"format": {"kind": "affine", "bits": 2, "group_size": 64}, "tensors": ["e", "s", "b"]}"#
+    for (described, header) in [
+        (float, #"{"e": {"dtype": "F16", "shape": [4611686018427387904, 4], "data_offsets": [0, 8]}}"#),
+        (float, #"{"e": {"dtype": "F16", "shape": [2, 2], "data_offsets": [2, -9223372036854775807]}}"#),
+        (float, #"{"e": {"dtype": "F16", "shape": [2, "x", 2], "data_offsets": [0, 8]}}"#),
+        (float, #"{"e": {"dtype": "F16", "shape": [2, 2], "data_offsets": [0, 8.5]}}"#),
+        (affine, #"{"e": {"dtype": "U32", "shape": [0, 4611686018427387904], "data_offsets": [0, 0]}, "#
+            + #""s": {"dtype": "F16", "shape": [0, 0], "data_offsets": [0, 0]}, "b": {"dtype": "F16", "shape": [0, 0], "data_offsets": [0, 0]}}"#),
+    ] {
+        try scratch.write("t/embedding.json", described)
+        try scratch.write("t/embedding.safetensors", table(header))
+        #expect(throws: SolitonError.self, "\(header)") {
+            _ = try EmbeddingTable(directory: scratch.url.appendingPathComponent("t"))
+        }
+    }
+}

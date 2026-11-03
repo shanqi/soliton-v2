@@ -44,12 +44,22 @@ final class EmbeddingTable {
         }
         var tensors: [String: Stored] = [:]
         for (name, h) in header where name != "__metadata__" {
-            guard let dtype = h["dtype"]?.string, let shape = h["shape"]?.array?.compactMap(\.int),
-                  let offsets = h["data_offsets"]?.array?.compactMap(\.int), offsets.count == 2 else {
+            guard let dtype = h["dtype"]?.string, let shapeValues = h["shape"]?.array,
+                  let offsetValues = h["data_offsets"]?.array, offsetValues.count == 2 else {
                 throw SolitonError.format("\(url.path): tensor \(name) has no dtype, shape or offsets")
             }
+            let shape = shapeValues.compactMap(\.int), offsets = offsetValues.compactMap(\.int)
+            guard shape.count == shapeValues.count, offsets.count == 2 else {
+                throw SolitonError.format("\(url.path): tensor \(name) has a shape or offsets that are not integers")
+            }
             let size = ["U32": 4, "I32": 4, "F32": 4, "F16": 2, "BF16": 2][dtype]
-            guard let size, shape.allSatisfy({ $0 >= 0 }), offsets[0] >= 0, offsets[1] - offsets[0] == shape.reduce(size, *),
+            var bytes = size ?? 0
+            for d in shape {
+                let (product, overflow) = bytes.multipliedReportingOverflow(by: d)
+                guard d >= 0, !overflow else { bytes = -1; break }
+                bytes = product
+            }
+            guard size != nil, bytes >= 0, offsets[0] >= 0, offsets[1] >= offsets[0], offsets[1] - offsets[0] == bytes,
                   offsets[1] <= data.count - 8 - n else {
                 throw SolitonError.format("\(url.path): tensor \(name) (\(dtype), \(shape)) does not fit its bytes")
             }
@@ -70,7 +80,9 @@ final class EmbeddingTable {
                   tensors[names[1]]!.shape == tensors[names[2]]!.shape else {
                 throw SolitonError.format("\(directory.path): an affine table needs uint32 codes, scales and biases")
             }
-            width = table.shape[1] * (32 / bits)
+            let (scaled, overflow) = table.shape[1].multipliedReportingOverflow(by: 32 / bits)
+            guard !overflow else { throw SolitonError.format("\(directory.path): a table of \(table.shape[1]) words") }
+            width = scaled
             guard tensors[names[1]]!.shape == [rows, width / groupSize] else {
                 throw SolitonError.format("\(directory.path): the scales do not match \(width / groupSize) groups")
             }

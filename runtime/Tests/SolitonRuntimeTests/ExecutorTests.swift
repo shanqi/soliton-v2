@@ -1,3 +1,4 @@
+import CoreML
 import Foundation
 @testable import SolitonRuntime
 import Testing
@@ -15,6 +16,8 @@ final class FakeFunction: LoadedFunction {
     var binds = 0
     var calls = 0
     var fails = false
+    /// Its call sites hold only their inputs' Core ML arrays, as Core ML's do, not the tensors.
+    var arraysOnly = false
 
     init(_ spec: FunctionSpec) {
         self.spec = spec
@@ -30,6 +33,9 @@ final class FakeFunction: LoadedFunction {
     func bind(inputs: [String: Tensor], outputs: [String: Tensor]) throws -> CallSite {
         binds += 1
         for port in spec.inputs where inputs[port.name] == nil { throw SolitonError.runtime("\(port.name) is not bound") }
+        if arraysOnly {
+            return FakeSite(function: self, inputs: [:], arrays: try inputs.mapValues { try $0.multiArray }, outputs: outputs)
+        }
         return FakeSite(function: self, inputs: inputs, outputs: outputs)
     }
 }
@@ -45,12 +51,21 @@ final class FakeState: FunctionState {
 final class FakeSite: CallSite {
     let function: FakeFunction
     let inputs: [String: Tensor]
+    let arrays: [String: MLMultiArray]
     let outputs: [String: Tensor]
 
-    init(function: FakeFunction, inputs: [String: Tensor], outputs: [String: Tensor]) {
+    init(function: FakeFunction, inputs: [String: Tensor], arrays: [String: MLMultiArray] = [:],
+         outputs: [String: Tensor]) {
         self.function = function
         self.inputs = inputs
+        self.arrays = arrays
         self.outputs = outputs
+    }
+
+    /// An int32 input's value, from its tensor or, for an arrays-only site, from the memory its array holds.
+    func value(_ port: String) -> Int {
+        if let t = inputs[port] { return Int(t.ints()[0]) }
+        return Int(arrays[port]!.withUnsafeBytes { $0.load(as: Int32.self) })
     }
 
     func run(state: FunctionState?) throws {
@@ -61,8 +76,8 @@ final class FakeSite: CallSite {
         function.calls += 1
         let states = function.spec.states.map(\.name), fake = state as? FakeState
         if outputs.values.allSatisfy({ $0.dtype == .int32 }) {
-            let ports = inputs.keys.sorted { Int($0.dropFirst())! < Int($1.dropFirst())! }
-            var seed = mixed(function.index, ports.map { Int(inputs[$0]!.ints()[0]) })
+            let ports = Set(inputs.keys).union(arrays.keys).sorted { Int($0.dropFirst())! < Int($1.dropFirst())! }
+            var seed = mixed(function.index, ports.map(value))
             seed = mixed(seed, states.map { Int(fake?.values[$0] ?? 0) })
             for p in states { fake?.values[p] = Float(mixed(seed, [Int(fake?.values[p] ?? 0)])) }
             for (port, t) in outputs { t.ints()[0] = Int32(seed + Int(port.dropFirst())!) }
@@ -80,12 +95,14 @@ final class FakeLoader: FunctionLoader {
     var onLoad: ((FunctionSpec) -> Void)?
     /// Functions whose first call fails.
     var failing: Set<String> = []
+    var arraysOnly = false
 
     func load(_ spec: FunctionSpec, bundle: URL) throws -> LoadedFunction {
         onLoad?(spec)
         loads.append(spec.key)
         let f = FakeFunction(spec)
         f.fails = failing.remove(spec.key) != nil
+        f.arraysOnly = arraysOnly
         made.append((spec.key, { [weak f] in f }))
         return f
     }
@@ -452,4 +469,31 @@ func twoSegments(_ scratch: Scratch, secondDecodeState: String = "conv[1]") thro
     let (stopped, _) = try runtime.session().generate([1, 2, 3], maxTokens: 4, stop: [tokens[0]])
     #expect(stopped == [tokens[0]])
     #expect(throws: SolitonError.self) { _ = try runtime.session().generate([], maxTokens: 1) }
+}
+
+final class Held: @unchecked Sendable {
+    var tensor: Tensor?
+}
+
+/// A decode program's cached call site never runs on an input tensor that was replaced: a site holds only its inputs'
+/// arrays (as Core ML's does), and the session's check of what a site was bound to must hold even when the old input
+/// is freed just before its replacement is allocated, at what may be the same address.
+@Test func aCachedCallSiteIsRebuiltForAReplacedInput() throws {
+    let program = [step(0, op: "host.mix", inputs: ["tokens"], outputs: ["x"], attrs: ["id": .number("1"), "n": .number("1")]),
+                   step(1, op: "predict", function: "pkg.f2", named: [("i0", "x")], out: [("o0", "y")])]
+    let (runtime, loader) = mixingRuntime(program)
+    loader.arraysOnly = true
+    let previous = Held()
+    let mix = runtime.hostOverride!
+    runtime.hostOverride = { session, step, args in
+        if step.op == "host.mix" { previous.tensor = nil }   // the last run's input freed, unless the site holds it
+        return try mix(session, step, args)
+    }
+    let session = try mixingSession(runtime)
+    for i in 0..<64 {
+        previous.tensor = session.frames["p"]?["x"]
+        session.frames["p"]?["x"] = nil
+        let y = try session.run("p", [["tokens": try int(100 + i)]], keep: true)[0]["y"]!
+        #expect(Int(y.ints()[0]) == mixed(2, [mixed(1, [100 + i])]), "run \(i)")
+    }
 }

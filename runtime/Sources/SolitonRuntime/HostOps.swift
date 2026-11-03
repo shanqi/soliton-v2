@@ -198,6 +198,7 @@ enum HostOps {
             throw SolitonError.capacity("the KV cache holds \(t) positions; writing \(n) at \(offset) overflows it")
         }
         guard cache.dtype == .float16 else { throw SolitonError.runtime("a KV cache of \(cache.dtype), not fp16") }
+        try cache.ensureHostAccess()
         let rows = cache.count / max(t, 1), dst = cache.halves()
         for r in 0..<rows {
             switch new.dtype {

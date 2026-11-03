@@ -238,7 +238,10 @@ public final class Session {
     public func reset() throws {
         runtime.lock.lock()
         defer { runtime.lock.unlock() }
-        for tensor in persistent.values { tensor.zero() }
+        for tensor in persistent.values {
+            try tensor.ensureHostAccess()
+            tensor.zero()
+        }
         groups = [:]
         sampler.reseed()
         position = 0
@@ -350,6 +353,7 @@ public final class Session {
         }
         let target = try persistent[binding] ?? value(binding, [:])
         if target === tensor { return }
+        try target.ensureHostAccess()
         guard target.shape == tensor.shape else {
             throw SolitonError.runtime("a \(tensor.shape) result for state \(binding) of shape \(target.shape)")
         }

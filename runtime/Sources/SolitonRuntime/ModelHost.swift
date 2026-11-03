@@ -143,24 +143,19 @@ final class CoreMLCallSite: CallSite {
         for (source, converted) in conversions {
             for i in 0..<source.count { HostOps.store(converted, i, source.float(at: i)) }
         }
-        for tensor in surfaces { tensor.releaseToDevice() }
-        var reclaimed = false
-        defer { if !reclaimed { for tensor in surfaces { try? tensor.reclaimForHost() } } }
-        let result: MLFeatureProvider
-        do {
-            if let state {
-                guard let state = state as? CoreMLState else { throw SolitonError.runtime("a state of another loader") }
-                result = try function.model.prediction(from: provider, using: state.state, options: options)
-            } else {
-                result = try function.model.prediction(from: provider, options: options)
+        let result: MLFeatureProvider = try Tensor.handedToDevice(surfaces) {
+            do {
+                if let state {
+                    guard let state = state as? CoreMLState else { throw SolitonError.runtime("a state of another loader") }
+                    return try function.model.prediction(from: provider, using: state.state, options: options)
+                }
+                return try function.model.prediction(from: provider, options: options)
+            } catch let e as SolitonError {
+                throw e.within(function.key)
+            } catch {
+                throw SolitonError.runtime("\(function.key): the prediction failed (\(error.localizedDescription))")
             }
-        } catch let e as SolitonError {
-            throw e.within(function.key)
-        } catch {
-            throw SolitonError.runtime("\(function.key): the prediction failed (\(error.localizedDescription))")
         }
-        reclaimed = true
-        for tensor in surfaces { try tensor.reclaimForHost() }
         for (port, tensor) in outputs {                 // an output Core ML did not write to its backing
             guard let array = result.featureValue(for: port)?.multiArrayValue else {
                 throw SolitonError.runtime("\(function.key): no output \(port)")

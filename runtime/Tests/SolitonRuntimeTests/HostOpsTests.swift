@@ -1,3 +1,4 @@
+import CoreVideo
 import CryptoKit
 import Foundation
 @testable import SolitonRuntime
@@ -122,4 +123,26 @@ func digest(_ tensors: [Tensor]) -> String {
     #expect(Tensor.surface([5]) == nil && Tensor.surface([1, 0, 1, 4]) == nil)
     // The tiny bundle's caches (the binding's tests) and the 27B's get surfaces.
     #expect(Tensor.surface([1, 128, 1, 128])?.isSurface == true && Tensor.surface([1, 1024, 1, 8192])?.isSurface == true)
+}
+
+/// A call holds its surface inputs unlocked (Core ML sees the host's writes), and every one is locked for the host
+/// again afterwards, when the call throws as when it returns, a tensor bound twice included; host writes check it.
+@Test func aCallHandsItsSurfacesToTheDeviceAndBack() throws {
+    let a = try #require(Tensor.surface([1, 8, 1, 64])), b = try #require(Tensor.surface([1, 4, 1, 128]))
+    func unlocked(_ t: Tensor) -> Bool { !t.isLockedForHost && CVPixelBufferGetBaseAddress(t.surface!) == nil }
+    let seen = try Tensor.handedToDevice([a, b, a]) { (unlocked(a), unlocked(b)) }
+    #expect(seen == (true, true))
+    #expect(a.isLockedForHost && b.isLockedForHost && CVPixelBufferGetBaseAddress(a.surface!) == UnsafeMutableRawPointer(a.pointer))
+    #expect(throws: SolitonError(.runtime, "the call failed")) {
+        try Tensor.handedToDevice([a, b]) { () -> Int in
+            #expect(unlocked(a) && unlocked(b))
+            throw SolitonError(.runtime, "the call failed")
+        }
+    }
+    #expect(a.isLockedForHost && b.isLockedForHost)
+    a.releaseToDevice()                                      // as if taking it back had failed after a call
+    try a.ensureHostAccess()
+    #expect(a.isLockedForHost)
+    let plain = try Tensor(.float16, [1, 4, 1, 16])
+    #expect(plain.isLockedForHost && !plain.isSurface)
 }
