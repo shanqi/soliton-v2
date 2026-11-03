@@ -43,19 +43,17 @@ def tokenizer_files():
     return {"tokenizer.json": tokenizer.to_str(), "tokenizer_config.json": json.dumps(config)}
 
 
-@pytest.fixture(scope="module")
-def tiny(tmp_path_factory):
-    """A tiny checkpoint packaged as a bundle (its functions planned on the CPU, so degraded), its workspace, and
-    MLX's model of it in float32."""
-    root = tmp_path_factory.mktemp("runtime")
+def packaged(root, capacity=128, **text):
+    """The tiny checkpoint (its text config changed by `text`) packaged as a bundle at KV capacity `capacity`, its
+    functions planned on the CPU (so degraded): the bundle, its workspace and the checkpoint."""
     (root / "tiny").mkdir()
-    checkpoint = write_tiny(root / "tiny", mx.bfloat16)
-    for name, text in tokenizer_files().items():
-        (checkpoint / name).write_text(text)
+    checkpoint = write_tiny(root / "tiny", mx.bfloat16, **text)
+    for name, contents in tokenizer_files().items():
+        (checkpoint / name).write_text(contents)
     work = root / "w"
     assert run("author", checkpoint, "-w", work) == 0
-    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,128", "--shape", "prefill=64,128",
-               "--shape", "head=1") == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", f"decode=1,{capacity}", "--shape",
+               f"prefill=64,{capacity}", "--shape", "head=1") == 0
     assert run("lower", work) == 0
     coreml = work / "lowered" / "coreml"
     index = json.loads((coreml / "functions.json").read_text())
@@ -65,9 +63,24 @@ def tiny(tmp_path_factory):
     (root / "residency.json").write_text(json.dumps(plan))
     assert run("package", work, "-o", root / "tiny.soliton", "--residency", root / "residency.json",
                "--allow-degraded") == 0
+    return root / "tiny.soliton", work, checkpoint
+
+
+@pytest.fixture(scope="module")
+def tiny(tmp_path_factory):
+    """The tiny checkpoint packaged as a bundle, its workspace, and MLX's model of it in float32."""
+    path, work, checkpoint = packaged(tmp_path_factory.mktemp("runtime"))
     model, _ = load_model(checkpoint)
     model.set_dtype(mx.float32)
-    return root / "tiny.soliton", work, model
+    return path, work, model
+
+
+@pytest.fixture(scope="module")
+def two_segments(tmp_path_factory):
+    """The tiny model at 8 layers, two periods of its schedule and so two segments, each with a prefill function,
+    packaged at KV capacity 256."""
+    return packaged(tmp_path_factory.mktemp("segments"), 256, num_hidden_layers=8,
+                    layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 2)[0]
 
 
 def errors(model, prompt, tokens, logits):
@@ -172,8 +185,74 @@ def test_a_session_holds_one_entry_points_functions_at_a_time(tiny):
     for function, models in loads:
         assert models == {function} if function in prefill else not models & prefill, (function, models)
     counts = {f: sum(g == f for g, _ in loads) for f in runtime.functions}
-    assert counts == {f: 3 if f in prefill else 2 for f in runtime.functions}, counts   # a load per call; decode's
-    assert not prefill & set(runtime.models)                                             # again after each prefill
+    assert counts == {f: 2 for f in runtime.functions}, counts      # a load per prefill, however many chunks it has;
+    assert not prefill & set(runtime.models)                        # decode's again after each prefill
+
+
+def test_a_prefill_runs_each_stage_over_every_chunk(two_segments, monkeypatch):
+    """A 150-token prefill (chunks of 64, 64 and 22) through two segments runs in three stages, each over every chunk:
+    the host steps that need no call, then each segment's function with its KV stores. Each prefill function loads
+    once, alone, where run chunk by chunk it loads for each chunk; the states, the KV caches and the next logits are
+    bitwise those of the run chunk by chunk (Core ML's CPU is deterministic)."""
+    ids = [int(t) for t in np.random.default_rng(1).integers(2, VOCAB, 151)]
+    runs = []
+    for staged in (True, False):
+        if not staged:
+            monkeypatch.setattr(prototype, "stages", lambda steps, persistent: [list(steps)])
+        runtime = prototype.Runtime(two_segments, "cpu_only")
+        loads, model = [], runtime.model
+
+        def watched(key, runtime=runtime, model=model, loads=loads):
+            new = key not in runtime.models
+            out = model(key)
+            if new:
+                loads.append((key, set(runtime.models)))
+            return out
+
+        runtime.model = watched
+        session = prototype.Session(runtime)
+        session.prefill(ids[:-1])
+        prefill = list(loads)
+        logits, _ = session.decode(ids[-1])
+        held = {b: v for b, v in session.persistent.items() if b.startswith("kv_")}
+        for (_, bindings), (maker, state) in session.mlstates.items():
+            ports = [s["name"] for s in runtime.functions[maker]["states"]]
+            held |= state if isinstance(state, dict) else {b: state.read_state(n)
+                                                           for n, b in zip(ports, bindings, strict=True)}
+        runs.append((prefill, logits, held, session))
+    (loads, a, held_a, session), (chunked, b, held_b, _) = runs
+    assert [len(group) for group in session.staged["prefill_t256"]] == [6, 3, 3]
+    functions = ["sb00.prefill_t256", "sb01.prefill_t256"]
+    assert loads == [(f, {f}) for f in functions] and [f for f, _ in chunked] == functions * 3, (loads, chunked)
+    assert np.array_equal(a, b) and held_a.keys() == held_b.keys()
+    assert all(np.array_equal(np.asarray(held_a[k], np.float32), np.asarray(held_b[k], np.float32)) for k in held_a)
+
+
+def test_stages_keep_the_order_each_chunk_sees():
+    """A host step that needs no call runs first, and a KV store with the call it follows; a KV cache stored in one
+    stage and read in another, or a state group that two calls bind, leaves the program a single stage."""
+    def host(op, inputs, outputs):
+        return {"op": op, "in": inputs, "out": outputs}
+
+    def call(function, inputs, outputs, states=()):
+        return {"op": "predict", "function": function, "in": inputs, "out": outputs, "states": list(states)}
+
+    program = [host("host.embedding_lookup", "tokens", "h"),
+               call("a.f", {"x": "h", "k": "kv[0]"}, {"y": "h1", "n": "new0"}, ["s[0]"]),
+               host("host.make_mask", ["position"], ["mask"]),
+               call("b.f", {"x": "h1", "m": "mask", "k": "kv[1]"}, {"y": "h2", "n": "new1"}),
+               host("host.kv_store", ["kv[0]", "new0", "position"], ["kv[0]"]),
+               host("host.kv_store", ["kv[1]", "new1", "position"], ["kv[1]"])]
+
+    def order():
+        return [[program.index(s) for s in group] for group in prototype.stages(program, {"kv[0]", "kv[1]", "s[0]"})]
+
+    assert order() == [[0, 2], [1, 4], [3, 5]]
+    program[3]["in"]["k0"] = "kv[0]"                # b reads the cache stored in a's stage
+    assert order() == [list(range(6))]
+    del program[3]["in"]["k0"]
+    program[3]["states"] = ["s[0]"]                 # b binds a's state group
+    assert order() == [list(range(6))]
 
 
 def test_releasing_functions_changes_no_result(tiny):

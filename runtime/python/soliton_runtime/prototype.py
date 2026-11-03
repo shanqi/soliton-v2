@@ -1,11 +1,11 @@
 """The prototype runtime (step 1.7; 11-runtime.md): a bundle's step programs on coremltools, model-agnostic, for first
 tokens and parity runs.
 
-- A step program runs in order. A `predict` step calls a package's function on the bindings it names, with one
-  MLState for the states it names, which the package's functions share; a host step runs its op on its attributes as
-  the compiler's interpreter does (the vocabulary below, each contract-tested against the interpreter's reference).
-  What the prototype does not implement (`repeat`, the `state_blend` pattern, scaled decay, named host bindings) is
-  refused at load.
+- A step program runs in its stages (`stages`), which keep every step after the steps it depends on. A `predict`
+  step calls a package's function on the bindings it names, with one MLState for the states it names, which the
+  package's functions share; a host step runs its op on its attributes as the compiler's interpreter does (the
+  vocabulary below, each contract-tested against the interpreter's reference). What the prototype does not implement
+  (`repeat`, the `state_blend` pattern, scaled decay, named host bindings) is refused at load.
 - A session holds the persistent states: the KV caches and any state a function takes as an input are host buffers,
   updated in place by the KV stores; the conv and recurrent states live in the MLStates. It prefills a prompt in
   chunks of its prefill program, then decodes token by token, never interleaving the two (EXP-0035).
@@ -13,11 +13,14 @@ tokens and parity runs.
   27B's two entry points do not fit together, nor its 16 prefill functions beside anything else (EXP-0036). So a step
   program's run first releases every loaded function it does not call. A function loads when first called (or when
   `Session.prepare` readies its program): an eager one (decode) stays loaded until another program runs, and one
-  that loads on demand (prefill) is released after each call.
+  that loads on demand (prefill) is released when the run next calls another function. A prefill runs each stage
+  over all of the prompt's chunks before the next stage, so each prefill function loads once per prompt, not once
+  per chunk.
   Before a function is released, every session on the runtime reads out the states in the MLStates it made; the next
   function to use them writes them into a new MLState of its own.
 - A session's position never passes its KV capacity: a prefill or decode step that would is refused before it runs.
 - The embedding table is memory-mapped and dequantized one row at a time."""
+import collections
 import json
 import pathlib
 import struct
@@ -248,6 +251,40 @@ def _bindings(value):
     return [] if value is None else [value] if isinstance(value, str) else list(value)
 
 
+def _footprint(step):
+    """The bindings a step reads and those it writes; a `predict` step's states are both."""
+    if step["op"] == "predict":
+        states = set(step.get("states") or ())
+        return set(step["in"].values()) | states, set(step["out"].values()) | states
+    return set(_bindings(step.get("in"))), set(_bindings(step.get("out")))
+
+
+def stages(steps, persistent):
+    """A step program's steps in stages, each of which can run over all of a prompt's chunks before the next stage
+    runs: first the host steps that need no call, then each `predict` step with the later host steps that depend on it
+    but on no later call.
+    - A step depends on an earlier one that writes a binding it reads or writes, or reads one it writes. Each step goes
+      in the earliest stage after every step it depends on, and a stage keeps the program's order, so each chunk's
+      steps see the bindings they would see in order.
+    - A binding in `persistent` (a KV cache or a state) carries from chunk to chunk. If the program writes one that
+      steps in two stages touch, a chunk's later stage would run after the next chunk's earlier one; the program is
+      then a single stage, run chunk by chunk."""
+    footprints = [_footprint(s) for s in steps]
+    stage, calls = [], 0
+    for j, (reads, writes) in enumerate(footprints):
+        if steps[j]["op"] == "predict":
+            calls += 1                              # after every earlier stage
+            stage.append(calls)
+            continue
+        stage.append(max((stage[i] for i, (r, w) in enumerate(footprints[:j]) if w & (reads | writes) or r & writes),
+                         default=0))
+    for b in persistent:
+        touched = {n for n, (r, w) in zip(stage, footprints, strict=True) if b in r | w}
+        if len(touched) > 1 and any(b in w for _, w in footprints):
+            return [list(steps)]
+    return [group for n in range(calls + 1) if (group := [s for s, m in zip(steps, stage, strict=True) if m == n])]
+
+
 class Session:
     """One conversation's state on a runtime, at KV capacity `capacity` (the largest bucket by default)."""
 
@@ -256,7 +293,7 @@ class Session:
         kv = next((s for s in runtime.component["states"] if s["kind"] == "kv"), None)
         self.capacity = capacity or (max(kv["buckets"]) if kv else None)
         self.programs = runtime.component["step_programs"]
-        self.persistent, self.mlstates = {}, {}
+        self.persistent, self.mlstates, self.staged = {}, {}, {}
         runtime.sessions.add(self)
         for s in runtime.component["states"]:
             shape = [self.capacity if d == "T" else d for d in s["shape_per_layer"]]
@@ -304,16 +341,43 @@ class Session:
     def run(self, name, inputs):
         """One run of step program `name` on the session's inputs, the runtime holding only the functions it calls;
         returns its bindings."""
-        self.runtime.hold({s["function"] for s in self.programs[name] if s["op"] == "predict"})
-        bindings = {**self.persistent, **inputs}
-        for step in self.programs[name]:
+        return self._run(name, [inputs])[0]
+
+    def _run(self, name, chunks, keep=True):
+        """Step program `name` over `chunks` (each chunk's inputs), each of its stages over every chunk before the
+        next, so that a function loads once for all of them; one that loads on demand is released when the run next
+        calls another. Returns each chunk's bindings. Without `keep`, a chunk's bindings that no later stage reads are
+        dropped when it finishes a stage, as a long prompt's chunks would otherwise hold every segment's results."""
+        program = self.programs[name]
+        self.runtime.hold({s["function"] for s in program if s["op"] == "predict"})
+        if name not in self.staged:
+            self.staged[name] = stages(program, self.persistent)
+        order = [(n, c, s) for n, group in enumerate(self.staged[name]) for c in range(len(chunks)) for s in group]
+        last = {b: n for n, group in enumerate(self.staged[name]) for s in group for b in _footprint(s)[0]}
+        released, after = set(), None
+        for i in reversed(range(len(order))):
+            step = order[i][2]
             if step["op"] == "predict":
-                bindings.update(self.predict(step, bindings))
-                continue
-            results = HOST[step["op"]](self, [bindings[b] for b in _bindings(step.get("in"))], step.get("attrs", {}))
-            for b, r in zip(_bindings(step.get("out")), results, strict="out" in step):    # a KV store may name none
-                bindings[b] = r
-        return bindings
+                if step["function"] != after and self.runtime.functions[step["function"]]["load"] == "on_demand":
+                    released.add(i)
+                after = step["function"]
+        local = [dict(inputs) for inputs in chunks]
+        for i, (n, c, step) in enumerate(order):
+            bindings = collections.ChainMap(local[c], self.persistent)
+            if step["op"] == "predict":
+                results = self.predict(step, bindings).items()
+                if i in released:
+                    self.runtime.hold(set(self.runtime.models) - {step["function"]})
+            else:
+                results = zip(_bindings(step.get("out")),                           # a KV store may name none
+                              HOST[step["op"]](self, [bindings[b] for b in _bindings(step.get("in"))],
+                                               step.get("attrs", {})), strict="out" in step)
+            for b, r in results:
+                (self.persistent if b in self.persistent else local[c])[b] = r
+            if not keep and (i + 1 == len(order) or order[i + 1][:2] != (n, c)):    # chunk c's stage n is done
+                for b in [b for b in local[c] if last.get(b, -1) <= n]:
+                    del local[c][b]
+        return [{**self.persistent, **values} for values in local]
 
     def predict(self, step, bindings):
         """A `predict` step's outputs by binding: its function run by Core ML, on its package's MLState."""
@@ -322,27 +386,27 @@ class Session:
         model = self.runtime.model(key)
         out = model.predict(feed, state=self.state(key, step["states"])) if step.get("states") else \
             model.predict(feed)
-        del model                                   # so that a release frees it
-        if self.runtime.functions[key]["load"] == "on_demand":
-            self.runtime.hold(set(self.runtime.models) - {key})
         return {b: out[n] for n, b in step["out"].items()}
 
     def prefill(self, ids):
-        """Every token of `ids` into the states, in chunks of the prefill program (by decode steps without one)."""
+        """Every token of `ids` into the states: the prefill program over the prompt's chunks, stage by stage (by
+        decode steps without one)."""
         self._room(len(ids))
         name = f"prefill_t{self.capacity}"
         if name not in self.programs:
             for token in ids:
                 self.decode(token)
             return
-        chunk = self.programs[name][0]["attrs"]["shape"][-1]
+        chunk, chunks = self.programs[name][0]["attrs"]["shape"][-1], []
         for start in range(0, len(ids), chunk):
             part = np.asarray(ids[start:start + chunk], np.int32)
             tokens = np.zeros(chunk, np.int32)
             tokens[:len(part)] = part
-            self.run(name, {"tokens": tokens, "position": np.array(self.position, np.int32),
-                            "lengths": np.array([len(part)], np.int32)})
-            self.position += len(part)
+            chunks.append({"tokens": tokens, "position": np.array(self.position + start, np.int32),
+                           "lengths": np.array([len(part)], np.int32)})
+        if chunks:
+            self._run(name, chunks, keep=False)
+        self.position += len(ids)
 
     def decode(self, token):
         """One decode step of `token` at the session's position: (logits (V,), the next token)."""
