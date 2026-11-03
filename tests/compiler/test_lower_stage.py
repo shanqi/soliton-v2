@@ -4,6 +4,7 @@ packages, one per segment instance and head shard, compiled; a new run replaces 
 with nothing traced, or a checkpoint other than the authored one, is refused with a message. Core ML runs on the CPU
 only here."""
 import argparse
+import hashlib
 import json
 import pathlib
 import subprocess
@@ -15,6 +16,7 @@ import jsonschema
 import mlx.core as mx
 import numpy as np
 import pytest
+from safetensors.numpy import save_file
 
 from soliton import cli, ir
 from soliton.backends import coreml
@@ -43,7 +45,7 @@ def traced_work(tmp_path_factory):
     return work
 
 
-@pytest.mark.parametrize("mode", ["exact", "fp16"])
+@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32"])
 def test_lower_writes_a_verified_program_per_traced_module(traced_work, mode, capsys):
     assert run("lower", traced_work, "--mode", mode, "--head-shards", "4") == 0
     out = capsys.readouterr().out
@@ -63,7 +65,47 @@ def test_lower_writes_a_verified_program_per_traced_module(traced_work, mode, ca
     decode = ir.loads((lowered / "decode@S1,T128.ir.json").read_text())
     kinds = Counter(op.kind for f in decode.functions[1:] for op in f.ops)
     assert ("ne.grouped_conv1x1" in kinds) == (mode == "exact")
+    assert any(v.dtype == "uint4" for f in decode.functions[1:] for v in f.values) == (mode == "lut4-g32")
     assert sorted(p.name for p in traced_work.iterdir()) == ["authored", "lowered", "traced"]
+
+
+def calibration_file(path, work, drop=None, **metadata):
+    """A soliton-calibration file of random mean squares for every projection the workspace's traced modules hold."""
+    widths = {}
+    for module in (ir.loads(p.read_text()) for p in (work / "traced" / "text").glob("*.ir.json")):
+        for w in module.weights:
+            if w.source_format["kind"] == "affine":
+                widths[w.path] = w.shape[1] * 32 // w.source_format["bits"]
+    rng = np.random.default_rng(0)
+    save_file({p: rng.uniform(0, 4, n).astype(np.float32) ** 2 for p, n in sorted(widths.items()) if p != drop}, path,
+              metadata={"format": "soliton-calibration", "format_version": "1", "statistic": "mean_square",
+                        "dataset": "random", **metadata})
+    return path
+
+
+def test_lower_weights_a_lut_modes_tables_by_its_calibration(traced_work, tmp_path, capsys):
+    """functions.json records the statistics (with the file's digest); a file that is not one, one without a
+    palettized weight, or statistics for a mode with no tables are refused."""
+    stats = calibration_file(tmp_path / "stats.safetensors", traced_work)
+    assert run("lower", traced_work, "--mode", "lut4-g32", "--calibration", stats) == 0
+    index = json.loads((traced_work / "lowered" / "coreml" / "functions.json").read_text())
+    assert index["calibration"]["sha256"] == "sha256:" + hashlib.sha256(stats.read_bytes()).hexdigest()
+    assert index["calibration"]["statistic"] == "mean_square" and index["calibration"]["dataset"] == "random"
+    capsys.readouterr()
+    path = "language_model.model.layers.0.mlp.down_proj.weight"
+    assert run("lower", traced_work, "--mode", "lut4-g32", "--calibration",
+               calibration_file(tmp_path / "short.safetensors", traced_work, drop=path)) == 1
+    assert f"no entry for {path}" in capsys.readouterr().err
+    assert run("lower", traced_work, "--mode", "lut4-g32", "--calibration",
+               calibration_file(tmp_path / "other.safetensors", traced_work, statistic="max_abs")) == 1
+    assert "not soliton-calibration mean squares" in capsys.readouterr().err
+    assert run("lower", traced_work, "--mode", "exact", "--calibration", stats) == 2
+    assert "takes none" in capsys.readouterr().err
+    (tmp_path / "junk.safetensors").write_bytes(b"not a file")
+    assert run("lower", traced_work, "--mode", "lut4-g32", "--calibration", tmp_path / "junk.safetensors") == 1
+    assert "not a calibration file" in capsys.readouterr().err
+    assert run("lower", traced_work, "--mode", "lut4-g32") == 0
+    assert json.loads((traced_work / "lowered" / "coreml" / "functions.json").read_text())["calibration"] is None
 
 
 def test_lower_takes_entry_points_at_several_kv_capacities(tmp_path, capsys):

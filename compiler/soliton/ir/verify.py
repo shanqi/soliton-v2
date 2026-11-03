@@ -7,6 +7,7 @@ import numpy as np
 
 from .module import DEVICES, DTYPES, ENTRIES, NAMESPACES, STAGES, STATE_KINDS
 from .typerules import TypeRuleError, infer, matches
+from .views import lut_encoding
 
 NE_VALUES = frozenset({"fp16"})
 NE_MAX_RANK = 5
@@ -208,16 +209,30 @@ def _types(op, values, functions, where, problems):
 
 def _view_problem(v, ref):
     """Why constant v's declared shape and dtype are not what its views make of its weight's stored array, or None:
-    `rows` within the stored rows, then the whole affine codes (uint32), an `exact` part, or a dense array transposed
+    `rows` within the stored rows (whole tables of a palettized weight), then the whole affine codes (uint32), an
+    `exact` part, a palettized weight's indices (uint<bits>, read whole with unit axes), or a dense array transposed
     by `perm` and given unit axes."""
     stored = list(ref.shape)
     fmt = ref.source_format
+    lut = lut_encoding(ref.target_encoding)
     if "rows" in v.const:
         lo, hi = v.const["rows"]
         if not 0 <= lo < hi <= stored[0]:
             return f"takes rows [{lo}, {hi}) of {ref.id}, which has {stored[0]}"
+        if lut and "exact" not in v.const and (lo % lut[1] or hi % lut[1]):
+            return f"takes rows [{lo}, {hi}) of {ref.id}, whose tables ({ref.target_encoding}) span {lut[1]} rows each"
         stored[0] = hi - lo
     affine = fmt.get("kind") == "affine"
+    if "exact" not in v.const and (lut or v.dtype == "uint4"):
+        if not lut or v.dtype != f"uint{lut[0]}":
+            return f"is declared {v.dtype}; {ref.id} is encoded {ref.target_encoding}, whose constants are " + \
+                (f"uint{lut[0]} indices" if lut else "not palettized")
+        if "perm" in v.const:
+            return f"declares a perm; palettized {ref.id} is read in its stored layout"
+        decoded = [stored[0], stored[1] * 32 // fmt["bits"]] if affine else stored
+        if not v.shape or v.shape[0] != decoded[0] or [d for d in decoded if d != 1] != [d for d in v.shape if d != 1]:
+            return f"is declared {list(v.shape)}, which no unit axes make of {ref.id}'s indices {decoded}"
+        return None
     if "exact" in v.const:
         if not affine:
             return f"is an exact {v.const['exact']} view of {ref.id}, which is not an MLX affine weight"

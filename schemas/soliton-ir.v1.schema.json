@@ -79,6 +79,7 @@
           ]
         },
         "target_encoding": {
+          "description": "The weight's encoding on the device (08-weights.md), null until P5 chooses it: 'fp16' dense; 'exact' an MLX affine weight as stored, read through its exact views; 'lut4-gN' palettized, one 16-entry fp16 table per N output channels, its constants the uint4 indices (O, I) in their consumer's shape, a rows view taking whole tables.",
           "oneOf": [
             {"type": "null"},
             {"enum": ["fp16", "exact", "int4-pc", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc"]}

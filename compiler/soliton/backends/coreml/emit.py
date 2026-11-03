@@ -14,7 +14,10 @@ step program calls, as a MIL program whose one function is `main`.
   results for one state, with Core ML states in a build that is not fp16, or that writes a state Core ML does not
   hold as one (state_blend's KV caches, ADR-029), is refused. Constants are fp16 (fp32 in the check); an `exact`
   codes view is a `constexpr_blockwise_shift_scale` over its signed int4 or int8 codes with one scale per output
-  channel, read only by its conv (EXP-0005).
+  channel, and a palettized constant (uint4) a `constexpr_lut_to_dense` over its indices with one table per group of
+  output channels, each read only by its conv (EXP-0005, EXP-0028). Core ML's CPU computes an fp16 conv over tables of
+  32 rows wrong when S > 1, while 8, 16 and 64 rows are right and the Neural Engine computes 32 and 16 rows alike, bit
+  for bit and as fast (EXP-0040), so a table of 32 rows is written twice, as two of 16.
 
 The check (step 1.5): the float32 program run on the CPU equals the interpreter."""
 import coremltools as ct
@@ -25,6 +28,7 @@ from coremltools.converters.mil.mil import Function, Program, types
 from soliton.ir import views
 
 OPSET = ct.target.iOS18
+CPU_FAULTY_LUT_ROWS = 32    # Core ML's CPU computes an fp16 conv over tables of 32 rows wrong when S > 1 (EXP-0040)
 CORE_ML_STATES = frozenset({"conv", "recurrent"})
 BINARY = {"ne.add": "add", "ne.sub": "sub", "ne.mul": "mul", "ne.real_div": "real_div", "ne.maximum": "maximum",
           "ne.minimum": "minimum"}
@@ -119,6 +123,12 @@ def emit(module, name, weights, instance=None, precision="fp16", states="mlstate
             storage = types.np_int4_dtype if v.dtype == "int4" else np.int8
             return mb.constexpr_blockwise_shift_scale(data=kernel.astype(storage), scale=scale.astype(float_np),
                                                       name=f"w_{len(env)}")
+        if v.dtype == "uint4":
+            indices, tables = views.palettized(v, data)
+            if tables.shape[0] * CPU_FAULTY_LUT_ROWS == indices.shape[0]:
+                tables = np.repeat(tables, 2, axis=0)           # each table twice, one per 16 rows (EXP-0040)
+            return mb.constexpr_lut_to_dense(indices=indices.astype(types.np_uint4_dtype),
+                                             lut=tables.astype(float_np), name=f"w_{len(env)}")
         return views.dense(v, data, fmt).astype(float_np)
 
     written = [p.state for p in f.results if p.state is not None and any(q.state == p.state and q.value in held

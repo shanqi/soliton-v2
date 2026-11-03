@@ -6,6 +6,7 @@ import pytest
 
 from soliton import interp, ir
 from soliton.backends import coreml
+from soliton.ir import views
 from soliton.lower import stage
 from soliton.lower import weights as P5
 
@@ -35,7 +36,7 @@ def calls(module, weights, rng):
                                                                       op.operands, strict=True)}) for op in predicts]
 
 
-@pytest.mark.parametrize("mode", ["fp16", "exact"])
+@pytest.mark.parametrize("mode", ["fp16", "exact", "lut4-g32"])
 @pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/deep", "prefill/mixed", "head/mixed",
                                    "decode/gdn", "prefill/hd256", "prefill/bf16", "decode/hd256", "head/bf16",
                                    "prefill/deep", "decode/mixed"])
@@ -100,6 +101,30 @@ def test_a_slice_of_the_whole_value_is_the_value_by_python_bounds(end, stride):
     assert "slice_by_index" not in [op.op_type for op in program.functions["main"].operations]
     x = np.random.default_rng(6).standard_normal((1, 4, 1, 8)).astype(np.float32)
     np.testing.assert_allclose(_run(module, {"x": x})["z"], 2 * x, rtol=1e-6)
+
+
+@pytest.mark.parametrize("rows", [16, 32, 64])
+def test_a_palettized_kernel_computes_on_the_cpu_in_fp16_as_its_tables_say(rows):
+    """Core ML's CPU computes an fp16 conv over tables of 32 rows wrong when S > 1 (EXP-0040: by its whole size, as
+    here without the emitter's rewrite); written as twice as many tables of 16, it holds the same weights and is right.
+    Other table sizes are written as they are."""
+    rng = np.random.default_rng(7)
+    data = views.Palettized(rng.integers(0, 16, (128, 64), dtype=np.uint8),
+                            np.sort(rng.standard_normal((128 // rows, 16)), 1).astype(np.float16).astype(np.float32))
+    values = [ir.Value("x", (1, 64, 1, 4), "fp16", "bc1s"),
+              ir.Value("w", (128, 64, 1, 1), "uint4", "bc1s", const={"weight": "w"}),
+              ir.Value("y", (1, 128, 1, 4), "fp16", "bc1s")]
+    f = ir.Function("f", "block", [ir.Port("x", "hidden")], [ir.Port("y", "hidden_out")], [], values,
+                    [ir.Op("op0", "ne.conv1x1", ["x", "w"], ["y"])])
+    module = ir.Module("lowered", {}, [f], [ir.WeightRef("w", "w", (128, 64), {"kind": "fp32"}, f"lut4-g{rows}",
+                                                         "sha256:" + "0" * 64)])
+    program = coreml.emit(module, "f", {"w": data})
+    lut = next(op for op in program.functions["main"].operations if op.op_type == "constexpr_lut_to_dense")
+    assert lut.lut.shape[0] == 128 // (16 if rows == 32 else rows)
+    x = rng.standard_normal((1, 64, 1, 4)).astype(np.float16)
+    got = coreml.convert(program, "fp16").predict({"hidden": x})["hidden_out"]
+    want = data.dense() @ x[0, :, 0, :].astype(np.float32)
+    np.testing.assert_allclose(got[0, :, 0, :], want, rtol=0, atol=5e-3 * np.abs(want).max())
 
 
 def test_outputs_may_be_an_input_or_a_constant_and_names_stay_unique():

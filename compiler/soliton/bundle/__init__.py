@@ -5,9 +5,10 @@ bundle directory.
   across volumes, so a bundle beside its workspace takes no second copy of the weights); `host/embedding/` the
   embedding table as the checkpoint stores it (an affine weight's codes, scales and biases, byte for byte);
   `tokenizer/` the checkpoint's tokenizer files and chat template; `provenance/` the authored source and spec, the
-  toolchain and the device; `reports/` the planned residency and each weight's encoding; the manifest's sampling
-  defaults come from the checkpoint's `generation_config.json`. All of it must still be the authored checkpoint's
-  (the digests `authored/source.json` records).
+  toolchain, the device and the calibration statistics palettized weights were weighted by; `reports/` the planned
+  residency and each weight's encoding; the manifest's sampling defaults come from the checkpoint's
+  `generation_config.json`. All of it must still be the authored checkpoint's (the digests `authored/source.json`
+  records).
 - The manifest's step programs are the lowered step programs (ADR-033), one per entry point and KV capacity
   (`decode_t8192`, `prefill_t8192`), each host op with its attributes (ADR-034), each call a `predict` step whose
   bindings are its ports: a value's binding is its id within its program (prefixed with the program's name), a
@@ -247,6 +248,13 @@ def _footprint(modules, embedding_bytes, weights_bytes):
             "fixed_state_bytes": fixed}
 
 
+def _mode(encodings):
+    """The bundle's fidelity mode from its weights' target encodings: a palettized encoding, `exact`, or `fp16` when
+    every weight is; `mixed` when the projections take more than one of the first two."""
+    kinds = {e["target_encoding"] for e in encodings} - {"fp16"}
+    return "fp16" if not kinds else kinds.pop() if len(kinds) == 1 else "mixed"
+
+
 def _package_bytes(path):
     return sum(p.stat().st_size for p in pathlib.Path(path).rglob("*") if p.is_file() and "weights" in p.parts)
 
@@ -334,6 +342,9 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
         for name in ("source.json", "spec.json"):
             shutil.copy2(work / "authored" / name, provenance / name)
         (provenance / "toolchain.json").write_text(json.dumps(toolchain, indent=2, sort_keys=True) + "\n")
+        if index.get("calibration"):
+            (provenance / "calibration.json").write_text(json.dumps(index["calibration"], indent=2, sort_keys=True)
+                                                         + "\n")
         (provenance / "device-profile.json").write_text(json.dumps(device or {}, indent=2, sort_keys=True) + "\n")
         reports = partial / "reports"
         reports.mkdir()
@@ -374,8 +385,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
             "model": {"family": spec["family"], "source": spec["source"]["repo"],
                       "revision": spec["source"]["revision"]},
             "backend": {"kind": "coreml", "min_os": MIN_OS},
-            "fidelity": {"mode": "exact" if any(w["target_encoding"] == "exact" for w in encodings.values())
-                         else "fp16", "encodings": "reports/weights.json"},
+            "fidelity": {"mode": _mode(encodings.values()), "encodings": "reports/weights.json"},
             "footprint": _footprint(modules, host_bytes, weights_bytes),
             "components": [{"name": COMPONENT, "kind": "decoder", "compute_policy": "ne",
                             "dims": {k: v for k, v in component["dims"].items() if isinstance(v, int)},

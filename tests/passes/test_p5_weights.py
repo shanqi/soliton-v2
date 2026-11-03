@@ -1,11 +1,13 @@
 """P5 `weights`: target encodings by fidelity mode. `exact` keeps every MLX affine weight as stored; fp16 holds a
 bfloat16 value exactly unless it is below fp16's normal range, so a bfloat16 checkpoint, as the real ones are stored,
-moves by little more than float32 rounding; a float32 one moves within the fp16 budget."""
+moves by little more than float32 rounding; a float32 one moves within the fp16 budget; `lut4-gN` palettizes the
+projections, computing exactly what its tables hold, within its budget of the source."""
 import numpy as np
 import pytest
 from equivalence import random_inputs, runs
 
 from soliton import interp, ir, quant
+from soliton.ir import views
 from soliton.lower import canonicalize, hoist, raising
 from soliton.lower import weights as P5
 
@@ -65,8 +67,71 @@ def test_the_modes_record_their_encodings(traced):
     assert not any(v.dtype == "uint32" for v in f.values)
     assert not any("bits" in op.attrs for op in f.ops if op.kind.startswith("soliton."))
     assert any(v.dtype == "uint32" for v in exact.function("block_linear").values)
-    with pytest.raises(ValueError, match="no weights pass yet"):
-        P5.run(before, "lut4-g16")
+    with pytest.raises(ValueError, match="no weights pass"):
+        P5.run(before, "lut4-g64")
+
+
+def test_lut_mode_palettizes_the_projections_whose_rows_split_into_its_tables(traced):
+    """Every affine weight of 32k rows becomes lut4-g32, read as its (O, I) uint4 indices; the DeltaNet's gate
+    projections (one row per value head, 6 here) and every unquantized weight are fp16, the gates decoded."""
+    module, _ = traced["decode"]
+    after = P5.run(lowered(module), "lut4-g32")
+    assert ir.verify(after) == []
+    encodings = {w.path.rsplit(".", 2)[-2]: w.target_encoding for w in after.weights
+                 if w.source_format["kind"] == "affine"}
+    assert {k for k, e in encodings.items() if e == "fp16"} == {"in_proj_a", "in_proj_b"}
+    assert {e for k, e in encodings.items() if k not in ("in_proj_a", "in_proj_b")} == {"lut4-g32"}
+    assert {w.target_encoding for w in after.weights if w.source_format["kind"] != "affine"} == {"fp16"}
+    refs = {w.id: w for w in after.weights}
+    for f in after.functions:
+        for v in f.values:
+            if v.weight is not None and refs[v.weight].target_encoding == "lut4-g32":
+                assert v.dtype == "uint4" and v.shape == (refs[v.weight].shape[0], refs[v.weight].shape[1] * 8)
+        assert not any("bits" in op.attrs for op in f.ops if op.kind.startswith("soliton."))
+
+
+@pytest.mark.parametrize("entry", ["decode", "prefill", "head"])
+def test_lut_mode_computes_what_its_tables_hold(traced, entry):
+    """The palettized module run on its encoded data equals the fp16 module run on the matrices the tables decode to,
+    bit for bit: the indices read in the stored layout, each row by its own table."""
+    module, _ = traced[entry]
+    before = lowered(module)
+    lut, fp16 = P5.run(before, "lut4-g32"), P5.run(before, "fp16")
+    palettized = P5.bind(lut, traced["store"])
+    decoded = {**P5.bind(fp16, traced["store"]),
+               **{k: v.dense() for k, v in palettized.items() if isinstance(v, views.Palettized)}}
+    assert len(decoded) > sum(isinstance(v, views.Palettized) for v in palettized.values()) > 0
+    for a, b in zip(_outputs(lut, palettized), _outputs(fp16, decoded), strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("entry", ["decode", "prefill", "head", "prefill/bf16"])
+def test_lut_mode_moves_the_tiny_model_within_its_budget(traced, entry):
+    """A 16-entry table per 32 rows re-encodes the MLX weights: the tiny random model's outputs move by at most 15% of
+    their largest value (measured below 7%); a wrong index order or table would move them by their whole size."""
+    module, weights = traced[entry]
+    before = lowered(module)
+    after = P5.run(before, "lut4-g32")
+    suffix = entry[entry.index("/"):] if "/" in entry else ""
+    for a, b in zip(_outputs(before, weights), _outputs(after, P5.bind(after, traced["store" + suffix])), strict=True):
+        assert np.abs(a - b).max() <= 0.15 * np.abs(a).max(), np.abs(a - b).max() / np.abs(a).max()
+
+
+def test_lut_mode_weights_its_tables_by_the_calibration_statistics(traced):
+    module, _ = traced["decode"]
+    after = P5.run(lowered(module), "lut4-g32")
+    palettized = [w for w in after.weights if w.target_encoding == "lut4-g32"]
+    store = traced["store"]
+    widths = {w.path: store.load(w.path)[0].shape[1] * 8 for w in palettized}
+    rng = np.random.default_rng(0)
+    importance = {path: rng.uniform(0, 1, width) ** 8 for path, width in widths.items()}
+    plain, weighted = P5.bind(after, store), P5.bind(after, store, importance)
+    w = palettized[0]
+    assert not np.array_equal(plain[w.id].tables, weighted[w.id].tables)
+    np.testing.assert_array_equal(weighted[w.id].indices, quant.palettize(
+        quant.affine_to_dense(*store.load(w.path), 4, 64), 32, importance[w.path])[0])
+    with pytest.raises(ValueError, match="no entry for"):
+        P5.bind(after, store, {k: v for k, v in importance.items() if k != w.path})
 
 
 def test_the_encoder_decodes_mlx_affine_as_the_interpreter_does():

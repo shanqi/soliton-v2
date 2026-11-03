@@ -123,7 +123,12 @@ def add_lower(subparsers):
                                             "segments, head shards and step programs, the device's precision, and "
                                             "the back end's packages")
     p.add_argument("work", type=pathlib.Path, help="the conversion's workspace directory")
-    p.add_argument("--mode", choices=["exact", "fp16"], default="exact", help="the fidelity mode of the weights")
+    p.add_argument("--mode", choices=["exact", "fp16", "lut4-g8", "lut4-g16", "lut4-g32"], default="exact",
+                   help="the fidelity mode of the weights (08-weights.md)")
+    p.add_argument("--calibration", type=pathlib.Path,
+                   help="a lut4 mode's calibration statistics: a safetensors file of each projection's input mean "
+                        "squares by weight path (format soliton-calibration), which its tables are weighted by; "
+                        "without it they weigh every value alike")
     p.add_argument("--head-shards", type=int, default=4,
                    help="vocabulary shards of the LM head (default 4, the fastest of 4, 8 and 16 on M5: EXP-0022)")
     p.add_argument("--periods", type=int, default=1, help="schedule periods per segment function (default 1)")
@@ -155,14 +160,42 @@ def weight_store(work, checkpoint=None):
     return ir.WeightStore(directory, spec.quantization or {})
 
 
-def coreml_backend(work, checkpoint=None):
+def calibration(path):
+    """(each weight path's input mean squares, the statistics' record) from a `soliton-calibration` safetensors file:
+    one float32 vector per projection weight, its metadata naming the statistic and the dataset; the record adds the
+    file's sha256. ValueError for any other file."""
+    import hashlib
+
+    import numpy as np
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(str(path), "numpy") as f:
+            meta = f.metadata() or {}
+            stats = {k: f.get_tensor(k) for k in f.keys()}
+    except (SafetensorError, OSError) as e:
+        raise ValueError(f"{path}: not a calibration file ({e})") from None
+    if meta.get("format") != "soliton-calibration" or meta.get("statistic") != "mean_square":
+        raise ValueError(f"{path}: not soliton-calibration mean squares (its metadata: {meta})")
+    bad = [k for k, v in stats.items() if v.ndim != 1 or not np.isfinite(v).all() or (v < 0).any()]
+    if bad:
+        raise ValueError(f"{path}: {bad[0]} holds no vector of finite, non-negative mean squares")
+    digest = hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+    return stats, {**meta, "file": pathlib.Path(path).name, "sha256": f"sha256:{digest}"}
+
+
+def coreml_backend(work, checkpoint=None, statistics=None):
     """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint and
-    held to the content hash the trace recorded (the spec pins the checkpoint's path and config, not its bytes)."""
+    held to the content hash the trace recorded (the spec pins the checkpoint's path and config, not its bytes); a
+    palettized weight's tables weighted by `statistics` (calibration()'s), which functions.json records. A package's
+    entry points share their weights, so each is encoded once."""
     from soliton.backends import coreml
     from soliton.lower import weights as P5
 
+    importance, record = statistics or (None, None)
+
     def write(directory, modules):
-        store, hashes = weight_store(work, checkpoint), {}
+        store, hashes, last = weight_store(work, checkpoint), {}, {}
 
         def bind(module, ids):
             refs = [w for w in module.weights if w.id in ids]
@@ -172,8 +205,14 @@ def coreml_backend(work, checkpoint=None):
                 if hashes[w.path] != w.content_hash:
                     raise ValueError(f"{w.path}: the checkpoint's bytes are not the ones traced (its content hash "
                                      "differs); re-run soliton author and soliton trace")
-            return P5.bind(dataclasses.replace(module, weights=refs), store)
-        coreml.build(modules, directory / "coreml", bind)
+            keys = {w.id: (w.path, w.target_encoding) for w in refs}
+            fresh = [w for w in refs if keys[w.id] not in last]
+            made = P5.bind(dataclasses.replace(module, weights=fresh), store, importance)
+            now = {k: last[k] for k in keys.values() if k in last} | {keys[w.id]: made[w.id] for w in fresh}
+            last.clear()
+            last.update(now)                    # the last call's weights: the package's next entry point reads them
+            return {w.id: now[keys[w.id]] for w in refs}
+        coreml.build(modules, directory / "coreml", bind, calibration=record)
     return write
 
 
@@ -184,8 +223,12 @@ def lower(args):
     if args.head_shards < 1 or args.periods < 1:
         print("soliton lower: --head-shards and --periods take a positive number", file=sys.stderr)
         return 2
+    if args.calibration is not None and not args.mode.startswith("lut"):
+        print(f"soliton lower: --calibration weights a lut4 mode's tables; {args.mode} takes none", file=sys.stderr)
+        return 2
     try:
-        backend = coreml_backend(args.work, args.checkpoint) if args.backend == "coreml" else None
+        statistics = calibration(args.calibration) if args.calibration is not None else None
+        backend = coreml_backend(args.work, args.checkpoint, statistics) if args.backend == "coreml" else None
         stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend)
     except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton lower: {e}", file=sys.stderr)

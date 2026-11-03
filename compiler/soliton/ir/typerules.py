@@ -14,6 +14,7 @@ from .module import DTYPES
 RULES = {}
 FLOATS = ("fp16", "bf16", "fp32")
 PACKED = "uint32"
+PALETTIZED = "uint4"
 MASKED = -40000.0          # the additive mask value of host-built masks (kb/neural-engine/attention.md)
 
 
@@ -111,12 +112,14 @@ def scalar(x, what):
 
 
 def matrix(w, attrs, what="weight"):
-    """(out, in) of a projection weight: dense (O, I), or MLX affine codes (O, I * bits / 32) uint32."""
+    """(out, in) of a projection weight: dense (O, I), MLX affine codes (O, I * bits / 32) uint32, or a palettized
+    weight's indices (O, I) uint4, each standing for its row's table entry (P5's lut4 modes)."""
     rank_of(w, 2)
     if w.dtype == PACKED:
         need("bits" in attrs and "group_size" in attrs, f"an affine {what} needs the bits and group_size attrs")
         return w.shape[0], w.shape[1] * 32 // attrs["bits"] if known(w.shape[1]) else None
-    need(is_float(w), f"{what} must be float or affine codes, not {w.dtype}")
+    need(is_float(w) or w.dtype == PALETTIZED, f"{what} must be float, affine codes or palettized indices, not "
+                                               f"{w.dtype}")
     return tuple(w.shape)
 
 

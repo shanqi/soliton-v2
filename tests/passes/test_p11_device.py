@@ -1,8 +1,8 @@
 """P11's device build (fp16, the conv and recurrent states as Core ML states), as the Neural Engine takes it, run by
 Core ML on the CPU only: within fp16's budget of the interpreter's declared rounding, which rounds every value to its
 declared dtype and flushes subnormals, with the states read back after the step; in `exact`, each codes view is one
-compressed int4 or int8 kernel. Every new graph runs here before any Neural Engine run. Nothing runs on the Neural
-Engine here."""
+compressed int4 or int8 kernel, in `lut4-g32` each palettized constant one table lookup. Every new graph runs here
+before any Neural Engine run. Nothing runs on the Neural Engine here."""
 import numpy as np
 import pytest
 from test_p11_emit import calls, mil_ops, store
@@ -16,7 +16,7 @@ BUDGET = 2e-2      # of each output's largest value, the end-to-end test's fp16 
                    # prefill; decode 6.5e-3, the head shards 4.3e-3)
 
 
-@pytest.mark.parametrize("mode", ["exact", "fp16"])
+@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32"])
 @pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/gdn", "prefill/gdn", "decode/hd256",
                                    "prefill/hd256", "prefill/bf16", "decode/deep", "prefill/mixed", "head/mixed"])
 def test_each_called_function_runs_on_the_cpu_in_fp16_as_the_declared_rounding_does(traced, entry, mode):
@@ -29,6 +29,9 @@ def test_each_called_function_runs_on_the_cpu_in_fp16_as_the_declared_rounding_d
         if mode == "exact":
             codes = sum(1 for v in f.values if (v.const or {}).get("exact") == "codes")
             assert mil_ops(model).count("constexpr_blockwise_shift_scale") == codes > 0, name
+        if mode == "lut4-g32":
+            palettized = sum(1 for v in f.values if v.dtype == "uint4")
+            assert mil_ops(model).count("constexpr_lut_to_dense") == palettized > 0, name
         held = {s.name for s in model.get_spec().description.state}
         kinds = {s.name: s.kind for s in module.states}
         assert held == {n for p, n in zip(f.args, coreml.names(f.args), strict=True)

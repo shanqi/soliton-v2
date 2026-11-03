@@ -32,8 +32,9 @@ def run(*argv):
     return args.handler(args)
 
 
-def workspace(root, *shapes, check=True, files=None, **config):
-    """A tiny checkpoint (with `files` added before authoring) authored, traced and lowered in root/w."""
+def workspace(root, *shapes, check=True, files=None, lower=(), **config):
+    """A tiny checkpoint (with `files` added before authoring) authored, traced and lowered in root/w (with the
+    `lower` options)."""
     (root / "tiny").mkdir(parents=True)
     checkpoint = write_tiny(root / "tiny", mx.bfloat16, **config)
     for name, text in (files or {}).items():
@@ -42,7 +43,7 @@ def workspace(root, *shapes, check=True, files=None, **config):
     assert run("author", checkpoint, "-w", work) == 0
     assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s)),
                *(() if check else ("--no-check",))) == 0
-    assert run("lower", work) == 0
+    assert run("lower", work, *lower) == 0
     return work, checkpoint
 
 
@@ -267,3 +268,29 @@ def test_sampling_defaults_come_from_the_authored_generation_config(lowered, tmp
     (checkpoint / "generation_config.json").unlink()
     assert package(work, tmp_path / "g.soliton", residency(work)) == 1
     assert "was removed after the workspace was authored" in capsys.readouterr().err
+
+
+def test_a_palettized_bundle_records_its_mode_and_calibration(tmp_path, capsys):
+    """The manifest's fidelity mode is the lowering's, every projection taller than 32k rows palettized and the
+    DeltaNet gates fp16 in reports/weights.json; provenance/ holds the calibration statistics' record."""
+    from test_lower_stage import calibration_file
+
+    root = tmp_path / "lut"
+    work, _ = workspace(root, "decode=1,128", "prefill=64,128", "head=1")
+    stats = calibration_file(tmp_path / "stats.safetensors", work)
+    assert run("lower", work, "--mode", "lut4-g32", "--calibration", stats) == 0
+    out = tmp_path / "lut.soliton"
+    assert package(work, out, residency(work)) == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    jsonschema.validate(manifest, SCHEMA)
+    assert manifest["fidelity"]["mode"] == "lut4-g32"
+    encodings = json.loads((out / manifest["fidelity"]["encodings"]).read_text()).values()
+    affine = {e["path"].rsplit(".", 2)[-2]: e["target_encoding"] for e in encodings
+              if e["source_format"]["kind"] == "affine"}
+    assert {k for k, v in affine.items() if v == "fp16"} == {"in_proj_a", "in_proj_b"}
+    assert set(affine.values()) == {"lut4-g32", "fp16"}
+    record = json.loads((out / "provenance" / "calibration.json").read_text())
+    assert record["format"] == "soliton-calibration" and record["file"] == "stats.safetensors"
+    assert bundle.verify(out) == []
+    assert bundle._mode([{"target_encoding": e} for e in ("fp16", "exact", "lut4-g32")]) == "mixed"
+    assert bundle._mode([{"target_encoding": "fp16"}]) == "fp16"

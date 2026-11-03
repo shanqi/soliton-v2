@@ -1,15 +1,45 @@
 """A weight constant's data in its declared views (05-ir-and-passes.md, `Value`): packaging builds each constant so from
 the stored array, and the interpreter and the back ends read it so. `rows` [lo, hi] first takes those rows of the
-stored array (of an MLX affine weight's codes, scales and biases); a dense array is then transposed by `perm` and given
-the declared shape by adding or removing unit axes; an affine weight is read whole (its codes as stored, uint32) or as
-one part of its `exact` decomposition (08-weights.md): with signed codes q' = q − 2^(bits − 1), `codes` is a grouped
-conv's kernel (I/G · O, G, 1, 1) whose row g·O + r holds row r's group-g codes, scaled per output channel by s[r, g],
-and `bias` the (O, I/G, 1, 1) kernel b[r, g] + 2^(bits − 1)·s[r, g] for the group sums."""
+stored array (of an MLX affine weight's codes, scales and biases; of a palettized weight's indices, with their
+tables); a dense array is then transposed by `perm` and given the declared shape by adding or removing unit axes; an
+affine weight is read whole (its codes as stored, uint32) or as one part of its `exact` decomposition (08-weights.md):
+with signed codes q' = q − 2^(bits − 1), `codes` is a grouped conv's kernel (I/G · O, G, 1, 1) whose row g·O + r holds
+row r's group-g codes, scaled per output channel by s[r, g], and `bias` the (O, I/G, 1, 1) kernel
+b[r, g] + 2^(bits − 1)·s[r, g] for the group sums. A weight encoded `lut<b>-g<N>` is bound as Palettized data, which a
+`uint<b>` constant reads whole, in its declared shape: each index stands for its row's table entry."""
+import dataclasses
+import re
+
 import numpy as np
+
+LUT = re.compile(r"lut(\d)-g(\d+)")
 
 
 class ViewError(ValueError):
     """A constant whose views do not fit the data it is bound to."""
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Palettized:
+    """A palettized weight's data (08-weights.md, `lut4-gN`): `indices` (O, I) uint8 into one table per `rows` output
+    channels, `tables` (O / rows, 2^bits) float32 holding fp16 values."""
+    indices: np.ndarray
+    tables: np.ndarray
+
+    @property
+    def rows(self):
+        return self.indices.shape[0] // self.tables.shape[0]
+
+    def dense(self):
+        """The float32 (O, I) matrix it stands for."""
+        table = np.repeat(np.asarray(self.tables, np.float32), self.rows, 0)
+        return np.take_along_axis(table, np.asarray(self.indices, np.int64), 1)
+
+
+def lut_encoding(target):
+    """(bits, output channels per table) of a palettized target encoding such as `lut4-g32`; None for any other."""
+    m = LUT.fullmatch(target or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
 
 
 def unpack(codes, bits):
@@ -21,10 +51,15 @@ def unpack(codes, bits):
 
 
 def stored(value, data):
-    """The bound data with the constant's `rows` taken."""
+    """The bound data with the constant's `rows` taken (whole tables of a palettized weight)."""
     if "rows" not in value.const:
         return data
     lo, hi = value.const["rows"]
+    if isinstance(data, Palettized):
+        if lo % data.rows or hi % data.rows:
+            raise ViewError(f"constant {value.id} takes rows [{lo}, {hi}) of {value.weight}, which has a table per "
+                            f"{data.rows} rows")
+        return Palettized(data.indices[lo:hi], data.tables[lo // data.rows:hi // data.rows])
     return tuple(np.asarray(d)[lo:hi] for d in data) if isinstance(data, tuple) else np.asarray(data)[lo:hi]
 
 
@@ -42,9 +77,30 @@ def _codes(value, data, fmt):
     return kernel, scales.T.reshape(ng * o, 1, 1, 1)
 
 
+def palettized(value, data):
+    """A palettized constant as constexpr_lut_to_dense takes it: (indices uint8 in the declared shape, the tables
+    (O / rows, 1, …, 1, 2^bits, 1) float32: one table per `rows` along the first axis, spanning every other)."""
+    return _palette(value, stored(value, data))
+
+
+def _palette(value, data):
+    if not isinstance(data, Palettized):
+        raise ViewError(f"constant {value.id} is {value.dtype}, which reads palettized data, but {value.weight} is "
+                        "not bound palettized")
+    if "perm" in value.const:
+        raise ViewError(f"constant {value.id} declares a perm; a palettized weight is read in its stored layout")
+    shape = tuple(value.shape)
+    if not shape or shape[0] != data.indices.shape[0] or \
+            [d for d in data.indices.shape if d != 1] != [d for d in shape if d != 1]:
+        raise ViewError(f"constant {value.id} is declared {list(shape)}, which no unit axes make of {value.weight}'s "
+                        f"{list(data.indices.shape)} indices")
+    tables = data.tables.reshape(data.tables.shape[0], *(1,) * (len(shape) - 1), data.tables.shape[1], 1)
+    return data.indices.reshape(shape), tables
+
+
 def dense(value, data, fmt):
-    """The constant's data as a float32 array in its declared shape: a dense weight's views, or an `exact` part
-    decoded (the codes times their scales)."""
+    """The constant's data as a float32 array in its declared shape: a dense weight's views, an `exact` part decoded
+    (the codes times their scales), or a palettized weight's table entries."""
     data = stored(value, data)
     view = value.const.get("exact")
     if view == "codes":
@@ -54,6 +110,8 @@ def dense(value, data, fmt):
         _, scales, biases = _affine(value, data, fmt)
         o, ng = scales.shape
         return (biases + float(2 ** (fmt["bits"] - 1)) * scales).reshape(o, ng, 1, 1)
+    if isinstance(data, Palettized):
+        return data.dense().reshape(_palette(value, data)[0].shape)
     if isinstance(data, tuple):
         raise ViewError(f"constant {value.id} reads affine weight {value.weight} whole; only its exact views are dense")
     array = np.asarray(data, np.float32)

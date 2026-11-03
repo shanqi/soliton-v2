@@ -23,6 +23,10 @@
     "path": "/stage",
     "keyword": "enum"
   },
+  "weight-encoding-unknown.json": {
+    "path": "/weights/0/target_encoding",
+    "keyword": "oneOf"
+  },
   "weight-rows-not-a-range.json": {
     "path": "/functions/0/values/15/const/rows",
     "keyword": "maxItems"

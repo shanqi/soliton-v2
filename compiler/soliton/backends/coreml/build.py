@@ -4,7 +4,8 @@ multifunction package per segment instance, `sb<NN>.mlpackage`, with that instan
 (`head`); each compiled to `compiled/<package>.mlmodelc`, a path that stays put across launches, as Core ML's
 specialization cache, keyed by path, needs; and `functions.json`: each module's calls in its step program's order, and
 each package's functions with the IR function and instance that run them and the model's port names: its inputs,
-outputs and Core ML states apart, and every argument's and result's name in the function's order."""
+outputs and Core ML states apart, and every argument's and result's name in the function's order; and the
+calibration statistics that palettized weights were weighted by."""
 import json
 import pathlib
 
@@ -56,13 +57,15 @@ def plan(modules):
     return packages, calls
 
 
-def build(modules, out, bind, precision="fp16", states="mlstate", log=print):
+def build(modules, out, bind, precision="fp16", states="mlstate", log=print, calibration=None):
     """Writes the back end's output at `out` (a new directory) for the lowered modules (by file name); `bind(module,
-    weight ids)` gives those weights' data in the module's encodings (P5.bind), one package's at a time. Returns the
-    index written as functions.json."""
+    weight ids)` gives those weights' data in the module's encodings (P5.bind), one package's at a time. `calibration`
+    records the statistics palettized weights were weighted by (None: none). Returns the index written as
+    functions.json."""
     out = pathlib.Path(out)
     packages, calls = plan(modules)
-    index = {"format": FORMAT, "format_version": 1, "precision": precision, "states": states, "packages": {},
+    index = {"format": FORMAT, "format_version": 1, "precision": precision, "states": states,
+             "calibration": calibration, "packages": {},
              "calls": {file: [{"package": p, "function": f} for p, f in c] for file, c in calls.items()}}
     (out / "compiled").mkdir(parents=True)
     for pkg, functions in sorted(packages.items()):

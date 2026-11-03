@@ -47,13 +47,14 @@ def from_port(array, value):
     return np.transpose(array[:, :, 0, :], (0, 2, 1)) if value.layout == "bc1s" else array
 
 
-@pytest.mark.parametrize("mode", ["fp16", "exact"])
+@pytest.mark.parametrize("mode", ["fp16", "exact", "lut4-g32"])
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry, mode):
     """Relative to each result's largest value: 5e-6 in float32; in bfloat16 1e-4, since a path through mlx-lm's cast
     back to bfloat16 may flip a rounding where the float32 arithmetic differs by an ulp. A bfloat16 reference gets
     RoPE's rounding, which MLX does and P6's cast back to the declared dtype does too (with_rope_rounding). In `exact`
-    mode the 4-bit projections take the decomposition, which only reorders the sums."""
+    mode the 4-bit projections take the decomposition, which only reorders the sums; in `lut4-g32` they are 1×1 convs
+    over the palettized kernels, as over dense ones."""
     module, _ = traced[entry]
     before = lowered(module, mode)
     after = layout.run(before)
@@ -195,6 +196,51 @@ def test_exact_mode_takes_each_layers_own_bits_and_group_size(traced, entry):
     assert kernels == ({("int8", 32)} if entry.startswith("head") else {("int8", 128), ("int4", 64)}), kernels
 
 
+@pytest.mark.parametrize("entry", ["decode", "prefill", "head"])
+def test_lut_mode_reads_its_palettized_kernels_only_as_conv_weights(traced, entry):
+    """Every palettized constant is a 1×1 conv's (O, I, 1, 1) kernel, read directly (no run-time op between a
+    compressed constant and its consumer, EXP-0005); the module validates against the format's schema."""
+    import json
+    import pathlib
+
+    import jsonschema
+
+    after = layout.run(lowered(traced[entry][0], "lut4-g32"), head_shards=4 if entry == "head" else 1)
+    refs = {w.id: w for w in after.weights}
+    for f in after.functions:
+        if f.entry == "reference":
+            continue
+        assert not {"soliton.linear", "soliton.glu_mlp"} & {op.kind for op in f.ops}, f.name
+        palettized = {v.id: v for v in f.values if v.dtype == "uint4"}
+        reads = [(op.kind, i) for op in f.ops for i, o in enumerate(op.operands) if o in palettized]
+        assert reads and set(reads) == {("ne.conv1x1", 1)}, (f.name, reads)
+        for v in palettized.values():
+            assert len(v.shape) == 4 and v.shape[2:] == (1, 1)
+            assert refs[v.weight].target_encoding == "lut4-g32"
+            assert "rows" not in v.const or all(r % 32 == 0 for r in v.const["rows"])
+    schema = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json")
+                        .read_text())
+    jsonschema.validate(ir.to_dict(after), schema)
+
+
+def test_head_shards_of_a_palettized_head_hold_whole_tables():
+    """Five shards of 96 rows in tables of 32: the bounds fall on table boundaries, every shard non-empty; more shards
+    than tables are refused."""
+    b = Builder()
+    x = b.value((1, 2, 8))
+    w = b.weight("head.weight", (96, 8), "uint4")
+    b.op("soliton.linear", x, w)
+    module = b.module([x], [b.values[-1].id], roles=["hidden"])
+    module.functions[0].results[0].role = "logits"
+    module.weights[0].target_encoding = "lut4-g32"
+    module.stage = "raised"
+    for shards, rows in ((3, [[0, 32], [32, 64], [64, 96]]), (2, [[0, 32], [32, 96]])):
+        after = layout.run(module, head_shards=shards)
+        assert [v.const["rows"] for v in after.functions[0].values if v.dtype == "uint4" and "rows" in v.const] == rows
+    with pytest.raises(ValueError, match="in tables of 32"):
+        layout.run(module, head_shards=4)
+
+
 def test_the_verifier_checks_each_weight_view_against_its_stored_array():
     """A view's declared shape and dtype must be what its rows, exact part, perm and unit axes make of the stored
     array."""
@@ -205,17 +251,24 @@ def test_the_verifier_checks_each_weight_view_against_its_stored_array():
                   for i, (shape, dtype, const) in enumerate(consts)]
         f = ir.Function("f", "block", [], [ir.Port(v.id, f"r{i}") for i, v in enumerate(values)], [], values, [])
         refs = [ir.WeightRef("w", "w", (8, 16), affine, "exact", "sha256:" + "0" * 64),
-                ir.WeightRef("d", "d", (6, 4), {"kind": "fp32"}, "fp16", "sha256:" + "0" * 64)]
+                ir.WeightRef("d", "d", (6, 4), {"kind": "fp32"}, "fp16", "sha256:" + "0" * 64),
+                ir.WeightRef("p", "p", (64, 2), affine, "lut4-g32", "sha256:" + "0" * 64)]
         return ir.verify(ir.Module("lowered", {}, [f], refs))
     good = [((2 * 8, 64, 1, 1), "int4", {"weight": "w", "exact": "codes"}),
             ((8, 2, 1, 1), "fp16", {"weight": "w", "exact": "bias"}),
             ((2 * 3, 64, 1, 1), "int4", {"weight": "w", "rows": [5, 8], "exact": "codes"}),
-            ((4, 6, 1, 1), "fp16", {"weight": "d", "perm": [1, 0]}), ((8, 16), "uint32", {"weight": "w"})]
+            ((4, 6, 1, 1), "fp16", {"weight": "d", "perm": [1, 0]}), ((8, 16), "uint32", {"weight": "w"}),
+            ((64, 16, 1, 1), "uint4", {"weight": "p"}), ((32, 16), "uint4", {"weight": "p", "rows": [32, 64]})]
     assert module(*good) == []
     for bad, message in [(((8, 64, 1, 1), "int4", {"weight": "w", "exact": "codes"}), "exact codes view"),
                          (((2 * 8, 64, 1, 1), "int8", {"weight": "w", "exact": "codes"}), "exact codes view"),
                          (((3, 2, 1, 1), "fp16", {"weight": "w", "rows": [6, 9], "exact": "bias"}), "takes rows"),
                          (((6, 4, 1, 1), "fp16", {"weight": "d", "perm": [1, 0]}), "no unit axes make"),
-                         (((8, 2, 1, 1), "fp16", {"weight": "d", "exact": "bias"}), "not an MLX affine weight")]:
+                         (((8, 2, 1, 1), "fp16", {"weight": "d", "exact": "bias"}), "not an MLX affine weight"),
+                         (((32, 16, 1, 1), "uint4", {"weight": "p", "rows": [16, 48]}), "span 32 rows"),
+                         (((64, 16, 1, 1), "fp16", {"weight": "p"}), "uint4 indices"),
+                         (((6, 4, 1, 1), "uint4", {"weight": "d"}), "not palettized"),
+                         (((16, 64, 1, 1), "uint4", {"weight": "p"}), "no unit axes make"),
+                         (((16, 64, 1, 1), "uint4", {"weight": "p", "perm": [1, 0]}), "declares a perm")]:
         problems = module(bad)
         assert any(message in p for p in problems), (bad, problems)

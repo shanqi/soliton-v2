@@ -1,0 +1,117 @@
+"""soliton.quant's palettizing encoder (`lut4-gN`, 08-weights.md): one 16-entry table per N output channels, a weighted
+1-D k-means of the channels' values, every value its nearest entry, the entries fp16 with its subnormals zero."""
+import numpy as np
+import pytest
+
+from soliton import quant
+from soliton.ir import views
+
+rng = np.random.default_rng(0)
+
+
+def weighted_error(w, palette, importance):
+    return float(((palette.dense() - w) ** 2 * importance).sum())
+
+
+def lloyd(values, weights, k=16, iterations=200):
+    """Plain weighted 1-D Lloyd over the values themselves, from the same weighted quantiles: the k-means palettize()
+    approximates with its histogram."""
+    order = np.argsort(values)
+    v, wt = values[order], weights[order]
+    c = v[np.searchsorted(np.cumsum(wt), wt.sum() * (np.arange(k) + 0.5) / k)]
+    for _ in range(iterations):
+        a = np.searchsorted((c[1:] + c[:-1]) / 2, v)
+        sw = np.bincount(a, wt, k)
+        c = np.sort(np.where(sw > 0, np.bincount(a, wt * v, k) / np.where(sw > 0, sw, 1), c))
+    return c
+
+
+def test_a_table_per_group_of_rows_whose_entries_are_fp16_and_sorted():
+    w = rng.standard_normal((64, 48)).astype(np.float32) * 0.05
+    indices, tables = quant.palettize(w, 32)
+    assert indices.shape == (64, 48) and indices.dtype == np.uint8 and indices.max() < 16
+    assert tables.shape == (2, 16) and tables.dtype == np.float32
+    np.testing.assert_array_equal(tables, tables.astype(np.float16).astype(np.float32))
+    assert (np.diff(tables, axis=1) >= 0).all()
+
+
+def test_every_value_takes_its_nearest_entry():
+    w = rng.standard_normal((32, 40)).astype(np.float32)
+    palette = views.Palettized(*quant.palettize(w, 16))
+    table = np.repeat(palette.tables, 16, 0)
+    nearest = np.abs(w[:, :, None] - table[:, None, :]).min(-1)
+    np.testing.assert_array_equal(np.abs(palette.dense() - w), nearest)
+
+
+def test_sixteen_values_a_group_are_kept_exactly():
+    levels = np.sort(rng.choice(np.arange(-40, 40), 16, replace=False)).astype(np.float32) / 64
+    w = rng.choice(levels, (32, 24))
+    palette = views.Palettized(*quant.palettize(w, 32))
+    np.testing.assert_array_equal(palette.dense(), w)
+
+
+def test_entries_below_fp16s_smallest_normal_are_zero():
+    """The Neural Engine flushes fp16 subnormals, so a table holds none: a centroid of 3e-5 is zero."""
+    levels = np.array([3e-5, *np.arange(1, 16) / 8], np.float32)
+    _, tables = quant.palettize(np.random.default_rng(1).choice(levels, (32, 24)), 32)
+    np.testing.assert_array_equal(tables[0], [0, *np.arange(1, 16) / 8])
+
+
+def test_the_histogram_k_means_finds_what_lloyd_on_the_values_does():
+    local = np.random.default_rng(1)
+    w = (local.standard_t(4, (32, 256)) * 0.02).astype(np.float32)
+    importance = local.uniform(0.1, 3.0, 256) ** 4
+    palette = views.Palettized(*quant.palettize(w, 32, importance))
+    table = quant.to_fp16(lloyd(w.ravel().astype(np.float64), np.tile(importance, 32)))
+    reference = views.Palettized(np.searchsorted((table[1:] + table[:-1]) / 2, w).astype(np.uint8), table[None])
+    assert weighted_error(w, palette, importance) <= 1.01 * weighted_error(w, reference, importance)
+
+
+def test_importance_spends_the_entries_where_the_inputs_are_large():
+    """Weighted by its input channels' mean squares, the output error E‖(Ŵ − W)x‖² falls, here where one channel's
+    inputs are a hundred times the others'."""
+    local = np.random.default_rng(2)
+    w = local.standard_normal((32, 64)).astype(np.float32)
+    scale = np.ones(64)
+    scale[5] = 100.0
+    x = local.standard_normal((4000, 64)) * scale
+    importance = (x ** 2).mean(0)
+    plain = views.Palettized(*quant.palettize(w, 32)).dense()
+    weighted = views.Palettized(*quant.palettize(w, 32, importance)).dense()
+    assert np.linalg.norm(x @ (weighted - w).T) < 0.75 * np.linalg.norm(x @ (plain - w).T)
+
+
+def test_it_is_deterministic():
+    w = rng.standard_normal((96, 64)).astype(np.float32)
+    importance = rng.uniform(0, 2, 64)
+    a, b = quant.palettize(w, 32, importance), quant.palettize(w, 32, importance)
+    for x, y in zip(a, b, strict=True):
+        np.testing.assert_array_equal(x, y)
+
+
+def test_chunks_do_not_change_the_tables():
+    w = rng.standard_normal((128, 64)).astype(np.float32)
+    whole, chunked = quant.palettize(w, 32), quant.palettize(w, 32, chunk=32 * 64)
+    for x, y in zip(whole, chunked, strict=True):
+        np.testing.assert_array_equal(x, y)
+
+
+def test_what_it_refuses():
+    w = np.zeros((48, 8), np.float32)
+    with pytest.raises(ValueError, match="do not split"):
+        quant.palettize(w, 32)
+    for bad in (np.ones(7), -np.ones(8), np.zeros(8), np.full(8, np.nan)):
+        with pytest.raises(ValueError, match="importance"):
+            quant.palettize(w, 16, bad)
+    with pytest.raises(ValueError, match="no encoder"):
+        quant.encode(w, {"kind": "fp32"}, "lut4-g7")
+
+
+def test_an_affine_weight_is_palettized_from_the_matrix_it_stands_for():
+    codes = rng.integers(0, 2 ** 32, (32, 8), dtype=np.uint32)
+    scales, biases = rng.uniform(0.01, 0.02, (32, 1)), rng.uniform(-0.1, 0.1, (32, 1))
+    dense = quant.affine_to_dense(codes, scales, biases, 4, 64)
+    indices, tables = quant.encode((codes, scales, biases), {"kind": "affine", "bits": 4, "group_size": 64}, "lut4-g32")
+    np.testing.assert_array_equal(indices, quant.palettize(dense, 32)[0])
+    assert np.abs(views.Palettized(indices, tables).dense() - dense).max() < 0.25 * np.abs(dense).max()
+    assert quant.lut_format("lut4-g32") == (4, 32) and quant.lut_format("exact") is None

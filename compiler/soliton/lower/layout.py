@@ -9,11 +9,12 @@ BC1S values, converting each function's layout once, at its boundary.
 
 Both per-head standard layouts map to one BC1S value, so the transposes between them vanish; a reshape between rows
 and per-head values is a channel reshape, a split on the last axis a channel or head-dimension slice. Projections
-become 1×1 convs whose weights are declared (O, I, 1, 1); an MLX affine weight that `exact` keeps as stored takes
-M0's grouped-conv decomposition (EXP-0006), its signed codes and scales one compressed kernel and b + 2^(bits − 1)·s
-another; norms reduce over channels or a head's dimension in M0's fp16-safe form; RoPE rotates a head's
-dimension with the host's (1, 1, dims, S) tables as they come; sigmoid and SiLU take their composed forms
-(activations.py). Constants are stated at full precision and are weak in the ne rules.
+become 1×1 convs whose weights are declared (O, I, 1, 1), a palettized weight's uint4 indices among them (one
+compressed kernel); an MLX affine weight that `exact` keeps as stored takes M0's grouped-conv decomposition (EXP-0006),
+its signed codes and scales one compressed kernel and b + 2^(bits − 1)·s another; norms reduce over channels or a
+head's dimension in M0's fp16-safe form; RoPE rotates a head's dimension with the host's (1, 1, dims, S) tables as
+they come; sigmoid and SiLU take their composed forms (activations.py). Constants are stated at full precision and are
+weak in the ne rules.
 
 Ops a later pass lowers (attention P7, KV writes P8, the recurrence and the causal conv P8b) and anything this pass
 does not know keep their standard values, behind explicit bridges (`ne.transpose`, `ne.reshape`) that those passes
@@ -23,6 +24,7 @@ tolerance (the norms scale before they square)."""
 import math
 
 from soliton import ir
+from soliton.ir import views
 
 from . import activations
 from .rewrite import consistent, stamp, substitute
@@ -52,10 +54,11 @@ def bc_shape(shape, kind, form=ROWS):
 
 
 class Lowering:
-    def __init__(self, f, head_shards=1):
+    def __init__(self, f, head_shards=1, tables=None):
         self.f, self.values = f, {v.id: v for v in f.values}
         self.ops, self.bc, self.pending, self.n = [], {}, set(), 0
         self.shards, self.logits = head_shards, {p.value for p in f.results if p.role == "logits"}
+        self.tables = tables or {}          # weight id: output channels per table of a palettized weight
         self.did_shard = False
 
     # -- values and ops
@@ -121,15 +124,18 @@ class Lowering:
 
     def sharded(self, x, w, op):
         """The head's projection as `shards` projections over row ranges of its weight (within any rows it already
-        takes), concatenated over channels; P10 makes each one a function (09-partitioning.md, the LM head's shards)."""
+        takes), concatenated over channels; P10 makes each one a function (09-partitioning.md, the LM head's shards).
+        A palettized weight's shards hold whole tables."""
         v = self.values[w]
         rows, cols = v.shape
         if "perm" in v.const:
             raise ValueError(f"{op.id}: the logits' weight {w} is declared transposed; its rows cannot be sharded")
-        if self.shards > rows:
-            raise ValueError(f"{op.id}: {self.shards} head shards for {rows} rows of logits")
+        step = self.tables.get(v.weight, 1)
+        if self.shards > rows // step:
+            raise ValueError(f"{op.id}: {self.shards} head shards for {rows} rows of logits"
+                             + (f" in tables of {step}" if step > 1 else ""))
         base = v.const.get("rows", [0, rows])[0]
-        bounds = [rows * i // self.shards for i in range(self.shards + 1)]
+        bounds = [rows // step * i // self.shards * step for i in range(self.shards)] + [rows]
         parts = [self.project(x, self.weight_as(w, (hi - lo, cols), rows=[base + lo, base + hi]), op)
                  for lo, hi in zip(bounds, bounds[1:], strict=False)]
         self.did_shard = True
@@ -389,7 +395,8 @@ def run(module, head_shards=1):
     """P6 over every function of the module but the composites' reference functions; the projection that makes the
     logits in `head_shards` row shards."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
-    out = consistent(module, [f if f.name in references else Lowering(f, head_shards).run()
+    tables = {w.id: lut[1] for w in module.weights if (lut := views.lut_encoding(w.target_encoding))}
+    out = consistent(module, [f if f.name in references else Lowering(f, head_shards, tables).run()
                               for f in module.functions])
     out.stage = "lowered"
     return out
