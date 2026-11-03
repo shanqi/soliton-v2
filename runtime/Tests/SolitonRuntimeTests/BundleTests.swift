@@ -205,3 +205,49 @@ func theRuntimeRefusesWhatItDoesNotImplement(change: String, message: String) th
         }
     }
 }
+
+/// Nesting past the parser's limit is refused instead of recursed into until the stack overflows; real manifests nest a
+/// handful of levels.
+@Test func deepNestingIsRefused() throws {
+    let deep = String(repeating: "[", count: 50_000) + String(repeating: "]", count: 50_000)
+    #expect(throws: SolitonError.self) { _ = try JSON.parse(Array(deep.utf8)) }
+    let deepObject = String(repeating: #"{"a": "#, count: 101) + "1" + String(repeating: "}", count: 101)
+    #expect(throws: SolitonError.self) { _ = try JSON.parse(Array(deepObject.utf8)) }
+    let fine = String(repeating: "[", count: 100) + String(repeating: "]", count: 100)
+    #expect(try JSON.parse(Array(fine.utf8)).array != nil)
+}
+
+/// A table with no rows (whose width nothing bounds), an affine width that is not a multiple of its groups, tensors not
+/// named by strings and integer scales are refused.
+@Test func malformedTablesAreRefused() throws {
+    let scratch = try Scratch()
+    func write(_ described: String, _ header: String, data: Int) throws {
+        var bytes = Data()
+        withUnsafeBytes(of: UInt64(header.utf8.count).littleEndian) { bytes.append(contentsOf: $0) }
+        try scratch.write("t/embedding.json", described)
+        try scratch.write("t/embedding.safetensors", bytes + Data(header.utf8) + Data(count: data))
+    }
+    let float = #"{"format": {"kind": "fp16"}, "tensors": ["e"]}"#
+    func affine(groups: Int) -> String {
+        #"{"format": {"kind": "affine", "bits": 4, "group_size": \#(groups)}, "tensors": ["e", "s", "b"]}"#
+    }
+    let cases: [(String, String, Int)] = [
+        (float, #"{"e": {"dtype": "F16", "shape": [0, 4611686018427387904], "data_offsets": [0, 0]}}"#, 0),
+        (float, #"{"e": {"dtype": "F16", "shape": [4, 0], "data_offsets": [0, 0]}}"#, 0),
+        (#"{"format": {"kind": "fp16"}, "tensors": ["e", 3]}"#, #"{"e": {"dtype": "F16", "shape": [1, 4], "data_offsets": [0, 8]}}"#, 8),
+        // width 24 (3 words of 8 nibbles) in groups of 16
+        (affine(groups: 16), #"{"e": {"dtype": "U32", "shape": [1, 3], "data_offsets": [0, 12]}, "#
+            + #""s": {"dtype": "F16", "shape": [1, 1], "data_offsets": [12, 14]}, "b": {"dtype": "F16", "shape": [1, 1], "data_offsets": [14, 16]}}"#, 16),
+        // integer scales
+        (affine(groups: 8), #"{"e": {"dtype": "U32", "shape": [1, 1], "data_offsets": [0, 4]}, "#
+            + #""s": {"dtype": "U32", "shape": [1, 1], "data_offsets": [4, 8]}, "b": {"dtype": "F16", "shape": [1, 1], "data_offsets": [8, 10]}}"#, 10),
+    ]
+    for (described, header, data) in cases {
+        try write(described, header, data: data)
+        #expect(throws: SolitonError.self, "\(header)") { _ = try EmbeddingTable(directory: scratch.url.appendingPathComponent("t")) }
+    }
+    // The same affine table in groups of 8 reads.
+    try write(affine(groups: 8), #"{"e": {"dtype": "U32", "shape": [1, 3], "data_offsets": [0, 12]}, "#
+              + #""s": {"dtype": "F16", "shape": [1, 3], "data_offsets": [12, 18]}, "b": {"dtype": "F16", "shape": [1, 3], "data_offsets": [18, 24]}}"#, data: 24)
+    #expect(try EmbeddingTable(directory: scratch.url.appendingPathComponent("t")).width == 24)
+}

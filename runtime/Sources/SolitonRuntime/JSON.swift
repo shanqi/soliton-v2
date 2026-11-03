@@ -165,6 +165,10 @@ public enum JSON: Equatable, Sendable {
     struct Parser {
         let bytes: [UInt8]
         var at = 0
+        var depth = 0
+        /// Nesting past this is refused rather than recursed into, which would overflow a thread's stack first (a
+        /// manifest nests a handful of levels).
+        static let maxDepth = 100
 
         func error(_ what: String) -> SolitonError { .format("invalid JSON at byte \(at): \(what)") }
 
@@ -284,7 +288,14 @@ public enum JSON: Equatable, Sendable {
             return v
         }
 
+        mutating func nest() throws {
+            depth += 1
+            guard depth <= Parser.maxDepth else { throw error("nested deeper than \(Parser.maxDepth) levels") }
+        }
+
         mutating func array() throws -> JSON {
+            try nest()
+            defer { depth -= 1 }
             at += 1
             var items: [JSON] = []
             skipSpace()
@@ -306,6 +317,8 @@ public enum JSON: Equatable, Sendable {
         }
 
         mutating func object() throws -> JSON {
+            try nest()
+            defer { depth -= 1 }
             at += 1
             var fields: [String: JSON] = [:]
             skipSpace()

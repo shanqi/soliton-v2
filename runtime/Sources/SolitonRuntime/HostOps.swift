@@ -29,13 +29,17 @@ enum HostOps {
             return [(dtype, shape), (dtype, shape)]
         case "host.make_mask":
             let t = try int(attrs["capacity"], "capacity"), s = try int(attrs["chunk"], "chunk")
-            return [(dtype, [1, t + s, 1, s])]
+            let (keys, overflow) = t.addingReportingOverflow(s)
+            guard !overflow else { throw SolitonError.format("a mask of capacity \(t) and chunk \(s)") }
+            return [(dtype, [1, keys, 1, s])]
         case "host.row_mask":
             return [(dtype, [1, 1, 1, try int(attrs["chunk"], "chunk")])]
         case "host.conv_select":
             let w = try int(attrs["window"], "window"), s = try int(attrs["chunk"], "chunk")
             let taps = try attrs["taps"].map { try int($0, "taps") } ?? w
-            return [(dtype, [1, 1, w + s, taps])]
+            let (rows, overflow) = w.addingReportingOverflow(s)
+            guard !overflow else { throw SolitonError.format("a conv selection of window \(w) and chunk \(s)") }
+            return [(dtype, [1, 1, rows, taps])]
         case "host.kv_store":
             return []
         case "host.logits_merge":

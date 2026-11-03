@@ -82,6 +82,7 @@ typedef struct soliton_step_stats {
     uint64_t last_decode_ns;         /* the last decode step, start to end */
     uint64_t last_decode_predict_ns; /* the part of it inside Core ML calls */
     uint64_t last_prefill_ns;        /* the last prefill, start to end, its loads included */
+    uint64_t kv_handovers;           /* KV caches handed to Core ML without a copy (IOSurface-backed), over calls */
 } soliton_step_stats;
 
 /* The ABI version this library implements; bindings check it before any other call. */

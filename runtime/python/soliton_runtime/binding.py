@@ -47,7 +47,7 @@ class StepStats(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("reserved", ctypes.c_uint32)] + [
         (name, ctypes.c_uint64) for name in ("position", "decode_steps", "prefill_tokens", "predictions", "loads",
                                              "load_ns", "last_decode_ns", "last_decode_predict_ns",
-                                             "last_prefill_ns")]
+                                             "last_prefill_ns", "kv_handovers")]
 
 
 def library_path():

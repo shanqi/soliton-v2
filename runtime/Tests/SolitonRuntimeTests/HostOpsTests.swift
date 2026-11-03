@@ -130,11 +130,12 @@ func digest(_ tensors: [Tensor]) -> String {
 @Test func aCallHandsItsSurfacesToTheDeviceAndBack() throws {
     let a = try #require(Tensor.surface([1, 8, 1, 64])), b = try #require(Tensor.surface([1, 4, 1, 128]))
     func unlocked(_ t: Tensor) -> Bool { !t.isLockedForHost && CVPixelBufferGetBaseAddress(t.surface!) == nil }
-    let seen = try Tensor.handedToDevice([a, b, a]) { (unlocked(a), unlocked(b)) }
-    #expect(seen == (true, true))
+    var released = 0
+    let seen = try Tensor.handedToDevice([a, b, a], released: &released) { (unlocked(a), unlocked(b)) }
+    #expect(seen == (true, true) && released == 2)
     #expect(a.isLockedForHost && b.isLockedForHost && CVPixelBufferGetBaseAddress(a.surface!) == UnsafeMutableRawPointer(a.pointer))
     #expect(throws: SolitonError(.runtime, "the call failed")) {
-        try Tensor.handedToDevice([a, b]) { () -> Int in
+        try Tensor.handedToDevice([a, b], released: &released) { () -> Int in
             #expect(unlocked(a) && unlocked(b))
             throw SolitonError(.runtime, "the call failed")
         }
@@ -145,4 +146,38 @@ func digest(_ tensors: [Tensor]) -> String {
     #expect(a.isLockedForHost)
     let plain = try Tensor(.float16, [1, 4, 1, 16])
     #expect(plain.isLockedForHost && !plain.isSurface)
+}
+
+/// Host writes to a KV cache that a call left handed to the device lock it again first: the KV store, a session's
+/// reset and a result assigned to the cache.
+@Test func hostWritesTakeASurfaceCacheBack() throws {
+    let cache = try #require(Tensor.surface([1, 4, 1, 64])), new = try Tensor(.float16, [1, 4, 1, 1])
+    new.halves()[0] = 3
+    cache.releaseToDevice()
+    _ = try HostOps.kvStore([cache, new, try int(2, shape: [])])
+    #expect(cache.isLockedForHost && cache.halves()[2] == 3)
+    let scratch = try Scratch()
+    let runtime = try Runtime(url: try twoSegments(scratch), loader: FakeLoader())
+    let session = try runtime.session()
+    let state = try #require(Tensor.surface([1, 4, 1, 16]) ?? Tensor.surface([1, 4, 1, 64]))
+    session.persistent["kv_k[0]"] = state
+    state.releaseToDevice()
+    try session.reset()
+    #expect(state.isLockedForHost)
+    state.releaseToDevice()
+    var local: [String: Tensor] = [:]
+    try session.assign("kv_k[0]", try Tensor(.float16, state.shape), &local)
+    #expect(state.isLockedForHost)
+}
+
+/// Sizes that overflow are refused, not trapped: a tensor's, a mask's from its attributes.
+@Test func overflowingSizesAreRefused() throws {
+    #expect(throws: SolitonError.self) { _ = try Tensor(.float16, [4611686018427387904, 4]) }
+    #expect(throws: SolitonError.self) { _ = try Tensor(.float32, [1 << 61, 2]) }
+    #expect(throws: SolitonError.self) {
+        _ = try HostOps.outputs("host.make_mask", [], ["capacity": .number("\(Int.max)"), "chunk": .number("1")], table: nil)
+    }
+    #expect(throws: SolitonError.self) {
+        _ = try HostOps.outputs("host.conv_select", [], ["window": .number("\(Int.max)"), "chunk": .number("1")], table: nil)
+    }
 }

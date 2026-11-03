@@ -14,6 +14,12 @@ public protocol LoadedFunction: AnyObject {
 
 public protocol CallSite: AnyObject {
     func run(state: FunctionState?) throws
+    /// The KV caches its last run handed to the device without a copy (IOSurface-backed inputs).
+    var handOvers: Int { get }
+}
+
+extension CallSite {
+    public var handOvers: Int { 0 }
 }
 
 /// The values a function keeps between calls (Core ML's `MLState`), port by port.
@@ -128,6 +134,7 @@ final class CoreMLCallSite: CallSite {
     let outputs: [(String, Tensor)]
     /// The IOSurface-backed inputs, handed to the device for the call.
     let surfaces: [Tensor]
+    private(set) var handOvers = 0
 
     init(function: CoreMLFunction, provider: MLDictionaryFeatureProvider, options: MLPredictionOptions,
          conversions: [(Tensor, Tensor)], outputs: [(String, Tensor)], surfaces: [Tensor]) {
@@ -143,7 +150,7 @@ final class CoreMLCallSite: CallSite {
         for (source, converted) in conversions {
             for i in 0..<source.count { HostOps.store(converted, i, source.float(at: i)) }
         }
-        let result: MLFeatureProvider = try Tensor.handedToDevice(surfaces) {
+        let result: MLFeatureProvider = try Tensor.handedToDevice(surfaces, released: &handOvers) {
             do {
                 if let state {
                     guard let state = state as? CoreMLState else { throw SolitonError.runtime("a state of another loader") }

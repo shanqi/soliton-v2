@@ -57,6 +57,8 @@ public struct SessionStats: Sendable, Equatable {
     public var lastDecodeNanos: UInt64 = 0
     public var lastDecodePredictNanos: UInt64 = 0
     public var lastPrefillNanos: UInt64 = 0
+    /// KV caches handed to Core ML without a copy, summed over calls.
+    public var kvHandOvers = 0
 }
 
 /// One conversation's state on a runtime (11-runtime.md's Session and StateManager, with the StepExecutor):
@@ -238,10 +240,8 @@ public final class Session {
     public func reset() throws {
         runtime.lock.lock()
         defer { runtime.lock.unlock() }
-        for tensor in persistent.values {
-            try tensor.ensureHostAccess()
-            tensor.zero()
-        }
+        for tensor in persistent.values { try tensor.ensureHostAccess() }
+        for tensor in persistent.values { tensor.zero() }
         groups = [:]
         sampler.reseed()
         position = 0
@@ -426,6 +426,7 @@ public final class Session {
             runtime.signposter.endInterval("predict", interval)
         }
         try site.run(state: state)
+        stats.kvHandOvers += site.handOvers
         return results
     }
 

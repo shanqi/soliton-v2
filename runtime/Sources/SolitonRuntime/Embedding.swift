@@ -66,24 +66,30 @@ final class EmbeddingTable {
             tensors[name] = Stored(dtype: dtype, shape: shape, offset: 8 + n + offsets[0])
         }
         self.tensors = tensors
-        names = described["tensors"]?.array?.compactMap(\.string) ?? []
+        let listed = described["tensors"]?.array ?? []
+        names = listed.compactMap(\.string)
+        guard names.count == listed.count else {
+            throw SolitonError.format("\(directory.path): its tensors are not all named by strings")
+        }
         kind = described["format"]?["kind"]?.string ?? ""
         bits = described["format"]?["bits"]?.int ?? 0
         groupSize = described["format"]?["group_size"]?.int ?? 0
-        guard let first = names.first, let table = tensors[first], table.shape.count == 2 else {
-            throw SolitonError.format("\(directory.path): no two-dimensional table")
+        guard let first = names.first, let table = tensors[first], table.shape.count == 2, table.shape[0] > 0,
+              table.shape[1] > 0 else {
+            throw SolitonError.format("\(directory.path): no two-dimensional table with rows")
         }
         rows = table.shape[0]
         if kind == "affine" {
             guard names.count == 3, names.allSatisfy({ tensors[$0] != nil }), [2, 4, 8].contains(bits), groupSize > 0,
                   groupSize % (32 / bits) == 0, table.dtype == "U32",
-                  tensors[names[1]]!.shape == tensors[names[2]]!.shape else {
+                  tensors[names[1]]!.shape == tensors[names[2]]!.shape,
+                  names.dropFirst().allSatisfy({ ["F16", "BF16", "F32"].contains(tensors[$0]!.dtype) }) else {
                 throw SolitonError.format("\(directory.path): an affine table needs uint32 codes, scales and biases")
             }
             let (scaled, overflow) = table.shape[1].multipliedReportingOverflow(by: 32 / bits)
             guard !overflow else { throw SolitonError.format("\(directory.path): a table of \(table.shape[1]) words") }
             width = scaled
-            guard tensors[names[1]]!.shape == [rows, width / groupSize] else {
+            guard width % groupSize == 0, tensors[names[1]]!.shape == [rows, width / groupSize] else {
                 throw SolitonError.format("\(directory.path): the scales do not match \(width / groupSize) groups")
             }
         } else {

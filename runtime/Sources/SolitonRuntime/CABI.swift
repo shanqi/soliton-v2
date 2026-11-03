@@ -206,6 +206,7 @@ public func soliton_stats(_ s: OpaquePointer?, _ out: UnsafeMutablePointer<solit
         stats.last_decode_ns = st.lastDecodeNanos
         stats.last_decode_predict_ns = st.lastDecodePredictNanos
         stats.last_prefill_ns = st.lastPrefillNanos
+        stats.kv_handovers = UInt64(st.kvHandOvers)
         withUnsafeBytes(of: &stats) { bytes in
             UnsafeMutableRawPointer(out).copyMemory(from: bytes.baseAddress!, byteCount: min(size, bytes.count))
         }

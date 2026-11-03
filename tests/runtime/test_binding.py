@@ -61,7 +61,10 @@ def test_kv_caches_on_iosurfaces_or_host_memory_give_the_prototypes_logits(lib, 
     want_tokens, want_logits = prototype_run(path, PROMPT, 6)
     with binding.open(path, units="cpu_only", kv_buffers=kv_buffers) as bundle, bundle.session() as session:
         tokens, logits = session.generate(PROMPT, 6)
+        handovers = session.stats()["kv_handovers"]
     assert tokens == want_tokens and same(logits, want_logits)
+    # each of segment 0's 8 calls (2 prefill chunks, 6 decode steps) hands both of its caches to Core ML, or none
+    assert handovers == (2 * 8 if kv_buffers == "surface" else 0), handovers
     with pytest.raises(KeyError):
         binding.open(path, units="cpu_only", kv_buffers="gpu")
 

@@ -55,11 +55,20 @@ public final class Tensor {
 
     /// A zeroed tensor. A tensor of rank 0 or with no elements is host-only (it has no `multiArray`).
     public init(_ dtype: DType, _ shape: [Int]) throws {
-        guard shape.allSatisfy({ $0 >= 0 }) else { throw SolitonError.invalid("a tensor of shape \(shape)") }
+        var elements = 1
+        for d in shape {
+            let (product, overflow) = elements.multipliedReportingOverflow(by: d)
+            guard d >= 0, !overflow else { throw SolitonError.invalid("a tensor of shape \(shape)") }
+            elements = product
+        }
+        let (size, overflow) = elements.multipliedReportingOverflow(by: dtype.size)
+        guard !overflow, size <= Int.max - Tensor.alignment else {
+            throw SolitonError(.memory, "a tensor of shape \(shape) is too large")
+        }
         self.dtype = dtype
         self.shape = shape
-        count = shape.reduce(1, *)
-        let bytes = max(count * dtype.size, 1)
+        count = elements
+        let bytes = max(size, 1)
         let rounded = (bytes + Tensor.alignment - 1) / Tensor.alignment * Tensor.alignment
         var memory: UnsafeMutableRawPointer?
         guard posix_memalign(&memory, Tensor.alignment, rounded) == 0, let memory else {
@@ -100,8 +109,11 @@ public final class Tensor {
     }
 
     private init?(surface: CVPixelBuffer, array: MLMultiArray, shape: [Int]) {
-        guard CVPixelBufferLockBaseAddress(surface, []) == kCVReturnSuccess,
-              let base = CVPixelBufferGetBaseAddress(surface) else { return nil }
+        guard CVPixelBufferLockBaseAddress(surface, []) == kCVReturnSuccess else { return nil }
+        guard let base = CVPixelBufferGetBaseAddress(surface) else {
+            CVPixelBufferUnlockBaseAddress(surface, [])
+            return nil
+        }
         dtype = .float16
         self.shape = shape
         count = shape.reduce(1, *)
@@ -123,12 +135,13 @@ public final class Tensor {
     var isSurface: Bool { surface != nil }
 
     /// Hands a surface tensor to the device for a call: the host lock released, so that the call sees the host's
-    /// writes. A page-aligned tensor needs nothing.
-    func releaseToDevice() {
-        if let surface, lockedForHost {
-            CVPixelBufferUnlockBaseAddress(surface, [])
-            lockedForHost = false
-        }
+    /// writes. A page-aligned tensor needs nothing. Returns whether it released the lock.
+    @discardableResult
+    func releaseToDevice() -> Bool {
+        guard let surface, lockedForHost else { return false }
+        CVPixelBufferUnlockBaseAddress(surface, [])
+        lockedForHost = false
+        return true
     }
 
     /// Takes a surface tensor back for the host after a call.
@@ -155,9 +168,11 @@ public final class Tensor {
     }
 
     /// Runs `body` (a call) with `tensors` handed to the device, then takes every one back for the host, even when
-    /// `body` or one of the locks fails; the body's error wins, then the first lock's.
-    static func handedToDevice<R>(_ tensors: [Tensor], _ body: () throws -> R) throws -> R {
-        for tensor in tensors { tensor.releaseToDevice() }
+    /// `body` or one of the locks fails; the body's error wins, then the first lock's. `released` counts the tensors
+    /// whose lock the call released.
+    static func handedToDevice<R>(_ tensors: [Tensor], released: inout Int, _ body: () throws -> R) throws -> R {
+        released = 0
+        for tensor in tensors where tensor.releaseToDevice() { released += 1 }
         let result = Result { try body() }
         var failure: Error?
         for tensor in tensors {
