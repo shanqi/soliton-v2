@@ -8,8 +8,9 @@ dtype attr) rounds to that precision and the value stays float32, so the roundin
 not change. Integer and boolean values keep their dtype. Every argument and constant is checked against its declared
 shape as it enters, and every result as it is produced. With rounding="declared", every float argument, constant and
 result is also rounded to its declared dtype, fp16 with its subnormals flushed to zero as the Neural Engine flushes
-them: an emulation of a device that stores every value in its declared precision (05-ir-and-passes.md, the chosen-dtype
-mode)."""
+them, and an fp16 matmul's or 1×1 conv's result to the 2^-16 the Neural Engine's matrix unit resolves (EXP-0038; the
+device's own accumulation errs further): an emulation of a device that stores every value in its declared precision
+(05-ir-and-passes.md, the chosen-dtype mode)."""
 import numpy as np
 
 from soliton.ir import views
@@ -19,9 +20,11 @@ from .reference import NUMPY_DTYPES, OPS, cast, dequantize_affine
 
 COMPRESSED = frozenset({"int4", "uint4", "int8", "uint8"})      # a compressed kernel decodes to fp16 on the device
 
-__all__ = ["OPS", "InterpError", "cast", "dequantize_affine", "declared", "instance_weights", "run"]
+__all__ = ["OPS", "InterpError", "cast", "dequantize_affine", "declared", "instance_weights", "resolved", "run"]
 
 FP16_MIN_NORMAL = 2.0 ** -14
+MATRIX_UNIT = frozenset({"ne.matmul", "ne.conv1x1", "ne.grouped_conv1x1"})
+MATRIX_RESOLUTION = 2.0 ** -16
 
 
 def declared(array, dtype):
@@ -33,6 +36,14 @@ def declared(array, dtype):
     if dtype == "bf16":
         return cast(array, "bf16")
     return array
+
+
+def resolved(array):
+    """An fp16 matmul's or 1×1 conv's result on the Neural Engine's matrix grid: every value the nearest multiple of
+    2^-16 (EXP-0038). Of fp16 values this moves only those below 2^-6, where fp16 resolves finer; the device's own
+    error is larger still."""
+    array = np.asarray(array, np.float32)
+    return (np.round(array / MATRIX_RESOLUTION) * MATRIX_RESOLUTION).astype(np.float32)
 
 
 class InterpError(RuntimeError):
@@ -142,5 +153,7 @@ def run(module, name, inputs, weights=None, composites="reference", symbols=None
             _check_shape(values[vid], array, symbols, f"{name} op {op.id}")
             if rounding == "declared" and np.issubdtype(array.dtype, np.floating):
                 array = declared(array, values[vid].dtype)
+                if op.kind in MATRIX_UNIT and values[vid].dtype == "fp16":
+                    array = resolved(array)
             env[vid] = array
     return {port.value: env[port.value] for port in f.results}

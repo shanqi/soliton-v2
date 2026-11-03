@@ -505,6 +505,40 @@ def test_casts_round_to_their_precision_and_stay_float32():
     np.testing.assert_array_equal(rows, interp.cast(table[[1, 4]], "bf16"))
 
 
+@pytest.mark.parametrize("kind", ["ne.matmul", "ne.conv1x1", "ne.grouped_conv1x1", "ne.mul"])
+def test_declared_rounding_resolves_matrix_results_to_2_to_the_minus_16(kind):
+    """With rounding="declared" a value is its fp16 rounding, subnormals flushed to zero; a matmul's or 1×1 conv's
+    result also lies on the Neural Engine's matrix grid, the nearest multiple of 2^-16 (EXP-0038), which moves only
+    the values below 2^-6, where fp16 resolves finer; an elementwise result keeps fp16's steps."""
+    V = ir.Value
+    x = np.array([3e-3, -5.1e-4, 2e-5, 0.02, 7.0, 1e-4], np.float32)
+    on_grid = np.array([197, -33, 0, 1311, 7 * 2 ** 16, 7], np.float32) * 2.0 ** -16   # fp16(x) to the nearest step
+    n, attrs = x.size, {"groups": 2} if kind == "ne.grouped_conv1x1" else {}
+    if kind == "ne.matmul":
+        shapes, w = [(1, 1, 1, n), (1, 1, n, n), (1, 1, 1, n)], np.eye(n, dtype=np.float32)[None, None]
+        data = x.reshape(1, 1, 1, n)
+    elif kind == "ne.conv1x1":
+        shapes, w = [(1, n, 1, 1), (n, n, 1, 1), (1, n, 1, 1)], np.eye(n, dtype=np.float32)[:, :, None, None]
+        data = x.reshape(1, n, 1, 1)
+    elif kind == "ne.grouped_conv1x1":                                         # an identity per group of 3
+        w = np.tile(np.eye(n // 2, dtype=np.float32), (2, 1))[:, :, None, None]
+        shapes, data = [(1, n, 1, 1), (n, n // 2, 1, 1), (1, n, 1, 1)], x.reshape(1, n, 1, 1)
+    else:
+        shapes, w, data = [(1, 1, 1, n), (), (1, 1, 1, n)], None, x.reshape(1, 1, 1, n)
+    values = [V("a", shapes[0], "fp16"), V("b", shapes[1], "fp16", const={"inline": 1.0} if w is None else None),
+              V("c", shapes[2], "fp16")]
+    m = single(ir.Op("op0", kind, ["a", "b"], ["c"], attrs), values, ["a", "b"] if w is not None else ["a"], ["c"])
+    inputs = {"a": data, **({"b": w} if w is not None else {})}
+    fp16 = x.astype(np.float16).astype(np.float32)
+    got = interp.run(m, "main", inputs, rounding="declared")["c"].reshape(-1)
+    if kind == "ne.mul":
+        np.testing.assert_array_equal(got, np.where(np.abs(fp16) < 2.0 ** -14, 0, fp16))
+    else:
+        np.testing.assert_array_equal(got, on_grid)
+        assert (got[3:5] == fp16[3:5]).all() and (got[[0, 1, 5]] != fp16[[0, 1, 5]]).all()
+    np.testing.assert_allclose(interp.run(m, "main", inputs)["c"].reshape(-1), x, rtol=1e-6)
+
+
 def test_rms_norm_with_the_scalar_weight_matches_mlx():
     x = normal(1, 3, 2, 32)
     expected = mlx_cpu(lambda a: mx.fast.rms_norm(a, None, 1e-6), x)

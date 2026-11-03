@@ -1,13 +1,14 @@
 """P8b `lower_linear_attention`: the DeltaNet blocks after P1–P7 against the interpreter at decode and prefill, their
 states compared through their realizations (the conv's 4-tap window, the recurrent state's grouped mmGy layout) and
 prefill's outputs on its real rows; EXP-0012's rules on the lowered states."""
+import dataclasses
 from collections import Counter
 
 import numpy as np
 import pytest
 
 from soliton import interp, ir
-from soliton.lower import PIPELINE, linear_attention, peephole
+from soliton.lower import PIPELINE, linear_attention, peephole, precision
 from soliton.lower import weights as P5
 
 
@@ -151,6 +152,97 @@ def test_the_chunked_formulation_matches_on_real_rows_and_realized_states(traced
                 if a.size:
                     np.testing.assert_allclose(b, a, rtol=0, atol=tolerance * float(np.abs(a).max()),
                                                err_msg=f"{name} {inst.name} {p.role}")
+
+
+def recurrence_alone(module):
+    """The prefill block's recurrence alone: a module whose function takes the gated_delta's q, k, v, a and b and its
+    recurrent state, reads the block's A_log and dt_bias, and returns the recurrence's output and next state, every
+    row real (no mask)."""
+    f = module.function("block_linear")
+    fv = f.value_map()
+    (op,) = [o for o in f.ops if o.kind == "soliton.gated_delta"]
+    q, k, v, a, b, a_log, dt_bias, state = op.operands[:8]
+    name = next(p.state for p in f.args if p.value == state)
+    args = [*(ir.Port(x, role) for x, role in zip((q, k, v, a, b), ("q", "k", "v", "a", "b"), strict=True)),
+            ir.Port(state, "recurrent", name)]
+    g = ir.Function("recurrence", "prefill", args, [ir.Port(op.results[0], "y"),
+                                                    ir.Port(op.results[1], "recurrent_out", name)],
+                    [name], [fv[x] for x in (*op.operands[:8], *op.results)],
+                    [ir.Op(op.id, op.kind, op.operands[:8], op.results, op.attrs, op.provenance, op.composite)])
+    weights = {fv[a_log].weight, fv[dt_bias].weight}
+    return ir.Module(module.stage, module.metadata, [g, module.function(op.composite["reference"])],
+                     [w for w in module.weights if w.id in weights], [s for s in module.states if s.name == name], [])
+
+
+def chunk_rows(traced, make, scale=None):
+    """The prefill block's recurrence alone through P8b, its recurrent state's scale replaced by `scale` if given,
+    run on make(S, hk, dk, hv, dv)'s q, k, v, a and b (A_log and dt_bias zero, the state zero) in float32 and with
+    declared rounding on the device's fp16: (P8b's function, the largest error of a row's output over that row's
+    largest value, for any row and value head)."""
+    sub = recurrence_alone(lowered(traced["prefill"][0]))
+    if scale is not None:
+        sub.states = [dataclasses.replace(s, scale=scale) for s in sub.states]
+    after = linear_attention.run(sub)
+    g = after.function("recurrence")
+    device = precision.device(g)
+    assert {op.kind for op in device.ops} <= {k for k in interp.OPS if k.startswith("ne.")}
+    fp16 = ir.Module(after.stage, after.metadata, [device], after.weights, after.states, [])
+    weights = {w: np.zeros(np.shape(x), np.float32) for w, x in P5.bind(sub, traced["store"]).items()}  # e^A = 1
+    gv = g.value_map()
+    inputs = make(*gv[g.args[0].value].shape[1:], *gv[g.args[2].value].shape[2:])
+    inputs = {p.value: inputs[p.role] if p.role in inputs else np.zeros(gv[p.value].shape, np.float32)
+              for p in g.args}
+    y = interp.run(after, "recurrence", inputs, weights)[g.results[0].value]   # (1, S, hv, dv)
+    y16 = interp.run(fp16, "recurrence", inputs, weights, rounding="declared")[device.results[0].value]
+    top = np.abs(y).max(axis=3, keepdims=True)
+    assert (top > 0).all()
+    return g, float((np.abs(y16 - y) / top).max())
+
+
+def scaled_by(g):
+    """The powers of two g's inline constants hold of SCORE_SCALE and its inverse."""
+    c = linear_attention.SCORE_SCALE
+    return {v.const["inline"] for v in g.values if v.const and v.const.get("inline") in (c, 1 / c)}
+
+
+def test_the_chunks_scores_keep_their_digits_on_the_matrix_unit(traced):
+    """A chunk whose scores q_t·k_t nearly vanish while its deltas are large (P4's v-scale), as the 27B's fast heads'
+    did (EXP-0038): here every product q_d·k_d is a normal fp16 number, and they cancel to scores from 1.9e-6 to
+    1.7e-4, below fp16's smallest normal or near the 2^-16 the Neural Engine resolves a matmul's result to (the
+    interpreter's declared rounding models both). Scores on q itself lost them, the output's error reaching the whole
+    output; on c·q they keep them. Decays are fast, so each row's output is its own score times its delta: in fp16 it
+    is within 5% of float32, row by row and value head by value head."""
+    def make(s, hk, dk, hv, dv):
+        rng = np.random.default_rng(3)
+        half, quantum = dk // 2, 2.0 ** -20                                   # fp16's step in [2^-10, 2^-9)
+        k = np.zeros((1, s, hk, dk), np.float32)
+        k[..., :half] = 0.25                                                   # a unit key, the same for every row
+        q = np.zeros((1, s, hk, dk), np.float32)
+        q[..., half:] = interp.declared(rng.standard_normal((1, s, hk, dk - half)) * 0.05, "fp16")
+        q[..., :half] = 1049 * quantum * np.where(np.arange(half) % 2, -1.0, 1.0)    # products that cancel
+        q[0, :, :, 0] += (np.round(8 * 1.35 ** np.arange(s))[:, None] + np.arange(hk)) * quantum
+        assert all(np.array_equal(interp.declared(x, "fp16"), x) for x in (q, k))
+        scores = np.einsum("bthd,bthd->bth", q.astype(np.float64), k.astype(np.float64))
+        assert 1e-6 < scores.min() and scores.max() < 2e-4
+        return {"q": q, "k": k, "v": rng.standard_normal((1, s, hv, dv)).astype(np.float32) * 1000.0,
+                "a": np.full((1, s, hv), 10.0, np.float32), "b": np.full((1, s, hv), 3.0, np.float32)}
+    g, worst = chunk_rows(traced, make)
+    assert worst < 5e-2, f"a row's output is off by {worst:.0%} of itself"
+    assert scaled_by(g) == {linear_attention.SCORE_SCALE, 1 / linear_attention.SCORE_SCALE}
+
+
+def test_a_recurrence_p4_left_unscaled_keeps_its_scores_on_q(traced):
+    """c is at most the recurrent state's scale: where P4 left a recurrence unscaled (another op reads its output or
+    state), its deltas are the model's own, and u / 2^8 would flush those under 2^-6, which the output needs. Here the
+    scores are 0.2 and the deltas about 0.01: on q itself each row's output stays within 5%."""
+    def make(s, hk, dk, hv, dv):
+        k = np.zeros((1, s, hk, dk), np.float32)
+        k[..., 0] = 1.0
+        return {"q": 0.2 * k, "k": k, "v": np.full((1, s, hv, dv), 0.0105, np.float32),
+                "a": np.full((1, s, hv), 10.0, np.float32), "b": np.full((1, s, hv), 3.0, np.float32)}
+    g, worst = chunk_rows(traced, make, scale=1.0)
+    assert worst < 5e-2, f"a row's output is off by {worst:.0%} of itself"
+    assert scaled_by(g) == set()
 
 
 def test_prefill_holds_no_composite_and_its_states_match_decodes(traced):

@@ -12,7 +12,7 @@ from soliton.backends import coreml
 from soliton.lower import stage
 from soliton.lower import weights as P5
 
-BUDGET = 2e-2      # of each output's largest value, the end-to-end test's fp16 budget (measured: at most 8.9e-3, in
+BUDGET = 2e-2      # of each output's largest value, the end-to-end test's fp16 budget (measured: at most 9.4e-3, in
                    # prefill; decode 6.5e-3, the head shards 4.3e-3)
 
 

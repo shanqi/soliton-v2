@@ -19,7 +19,11 @@ A[t, s] = β_t·(γ_t/γ_s)·(k_t·k_s) for s < t. The solve is M0's blocked for
 largest size up to `block` that divides S, inverted row by row; never the product form, EXP-0012). M0 solved for V and
 K and applied the state after; taking the state's recall S·k into the right-hand side instead lets every product with
 the state run per key head on the mmGy layout, so no transpose moves the state, and the key-head products q·k and k·k
-repeat to the value heads.
+repeat to the value heads. The Neural Engine resolves a matmul's result only to 2^-16 (EXP-0038), and the scores q·k,
+q scaled by 1/√dk, sit near that floor while the deltas they weigh reach thousands (P4's v-scale): where q·k nearly
+vanishes the output's error was then many times the output. So the scores are taken on c·q and the deltas weighed
+divided by c, c = SCORE_SCALE but no more than the recurrent state's scale, the v-scale that put the deltas that far
+above fp16's smallest normal: a recurrence P4 left unscaled keeps c = 1, as u / c would flush the deltas it needs.
 Padded rows (right padding, from the length on) take β = 0 and log g = 0 from the host's row mask, so they leave the
 state unchanged, as mlx-lm's mask keeps it.
 
@@ -31,6 +35,8 @@ last output from the written states: the last real row's, the same value when th
 state is an ancestor of its write; matmuls are rank 4 on equal batch axes (constants are tiled per head). The one
 transpose is prefill's channels-first view of the window's last K − 1 rows. The check is fp32 tolerance, the states
 compared through their realizations."""
+import math
+
 from soliton import ir
 
 from . import activations
@@ -40,6 +46,7 @@ from .rewrite import Graph, consistent, restated, stamp, substitute
 PASS = "P8b"
 TAPS, MMGY, ROWS, HEADS = "taps", "mmgy", "bc1s", "bc1s_heads"
 BLOCK = 16
+SCORE_SCALE = 2.0 ** 8
 
 
 def filled(shape, at):
@@ -50,8 +57,8 @@ def filled(shape, at):
 
 
 class DeltaNet:
-    def __init__(self, f, block=BLOCK):
-        self.f, self.g, self.block = f, Graph(f), block
+    def __init__(self, f, block=BLOCK, scales=None):
+        self.f, self.g, self.block, self.scales = f, Graph(f), block, scales or {}
         self.values, self.ops, self.n = dict(self.g.values), [], 0
         self.args, self.results, self.selects, self.masks = {}, {}, {}, {}
 
@@ -303,7 +310,11 @@ class DeltaNet:
                                                              HEADS), below], {}, op, HEADS)], {}, op, HEADS)
         decays = one("ne.mul", [one("ne.exp", [spans], {}, op, HEADS), incl], {}, op, HEADS)      # γ_t / γ_s, s ≤ t
         keys = self.repeat(one("ne.matmul", [kh, kh], {"transpose_x": True}, op, HEADS), r, op)    # k_t · k_s
-        scores = self.repeat(one("ne.matmul", [qh, kh], {"transpose_x": True}, op, HEADS), r, op)  # q_t · k_s
+        scale = self.scales.get(next(p.state for p in self.f.args if p.value == state), 1.0)
+        c = 2.0 ** math.floor(math.log2(min(SCORE_SCALE, max(scale, 1.0))))   # a power of two: the scaling is exact
+        scaled_q = qh if c == 1 else one("ne.mul", [qh, self.const(c, op)], {}, op, HEADS)
+        scores = self.repeat(one("ne.matmul", [scaled_q, kh], {"transpose_x": True}, op, HEADS), r,
+                             op)                                              # c · q_t · k_s
         coupling = one("ne.mul", [one("ne.mul", [keys, one("ne.mul", [decays, below], {}, op, HEADS)], {}, op, HEADS),
                                   one("ne.reshape", [beta], {"shape": [1, hv, s, 1]}, op, HEADS)], {}, op, HEADS)
         recall = one("ne.matmul", [st, one("ne.concat", [qh, kh], {"axis": 3}, op, HEADS)], {"transpose_x": True}, op,
@@ -314,9 +325,10 @@ class DeltaNet:
         rhs = one("ne.mul", [one("ne.sub", [vh, one("ne.mul", [read_k, gamma], {}, op, HEADS)], {}, op, HEADS), beta],
                   {}, op, HEADS)
         u = self.solve(coupling, rhs, block, op)                              # (1, hv, dv, S)
+        weighed = u if c == 1 else one("ne.mul", [u, self.const(1 / c, op)], {}, op, HEADS)      # u / c
         y = one("ne.add", [one("ne.mul", [read_q, gamma], {}, op, HEADS),
-                           one("ne.matmul", [u, one("ne.mul", [scores, decays], {}, op, HEADS)], {"transpose_y": True},
-                               op, HEADS)], {}, op, HEADS)
+                           one("ne.matmul", [weighed, one("ne.mul", [scores, decays], {}, op, HEADS)],
+                               {"transpose_y": True}, op, HEADS)], {}, op, HEADS)
         grouped = one("ne.reshape", [one("ne.mul", [u, to_end], {}, op, HEADS)], {"shape": [1, hk, r * dv, s]},
                       op, MMGY)
         updated = one("ne.add", [one("ne.mul", [st, self.expanded(gamma_s, hk, r, dv, op)], {}, op, MMGY),
@@ -399,14 +411,15 @@ class DeltaNet:
 def run(module, block=BLOCK):
     """P8b over every function of the module but the composites' reference functions, prefill's solve in diagonal
     blocks of up to `block` rows; every block's DeltaNet states take their realized shapes, and reference functions no
-    composite names any more go."""
+    composite names any more go. Each recurrent state's `scale` (P4's) bounds its chunk's score scale."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
+    scales = {s.name: s.scale for s in module.states}
     functions, changed = [], {}
     for f in module.functions:
         if f.name in references:
             functions.append(f)
             continue
-        g, states = DeltaNet(f, block).run()
+        g, states = DeltaNet(f, block, scales).run()
         functions.append(g)
         if states:
             changed[f.name] = states
