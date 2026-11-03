@@ -235,6 +235,8 @@ def _view_problem(v, ref):
         if not v.shape or v.shape[0] != decoded[0] or [d for d in decoded if d != 1] != [d for d in v.shape if d != 1]:
             return f"is declared {list(v.shape)}, which no unit axes make of {ref.id}'s indices {decoded}"
         return None
+    if v.dtype == "uint4" and ref.target_encoding in ("fp16", "exact"):
+        return f"is uint4, which reads palettized indices, but {ref.id} is encoded {ref.target_encoding}"
     if "exact" in v.const:
         if not affine:
             return f"is an exact {v.const['exact']} view of {ref.id}, which is not an MLX affine weight"

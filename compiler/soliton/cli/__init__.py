@@ -184,6 +184,16 @@ def calibration(path):
     return stats, {**meta, "file": pathlib.Path(path).name, "sha256": f"sha256:{digest}"}
 
 
+def reuse(held, wanted, encode):
+    """{key: data} for the keys `wanted`: those `held` holds already, the rest from encode(missing keys). `held` keeps
+    the wanted keys alone, and drops the others before encoding, so one package's weights are held at a time while a
+    package's next entry point finds its weights there."""
+    for key in [k for k in held if k not in wanted]:
+        del held[key]
+    held.update(encode([k for k in wanted if k not in held]))
+    return {k: held[k] for k in wanted}
+
+
 def coreml_backend(work, checkpoint=None, statistics=None):
     """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint and
     held to the content hash the trace recorded (the spec pins the checkpoint's path and config, not its bytes); a
@@ -205,13 +215,13 @@ def coreml_backend(work, checkpoint=None, statistics=None):
                 if hashes[w.path] != w.content_hash:
                     raise ValueError(f"{w.path}: the checkpoint's bytes are not the ones traced (its content hash "
                                      "differs); re-run soliton author and soliton trace")
-            keys = {w.id: (w.path, w.target_encoding) for w in refs}
-            kept = {k: last[k] for k in keys.values() if k in last}
-            last.clear()                        # before encoding, so one package's weights are held at a time
-            fresh = [w for w in refs if keys[w.id] not in kept]
-            made = P5.bind(dataclasses.replace(module, weights=fresh), store, importance)
-            last.update(kept | {keys[w.id]: made[w.id] for w in fresh})   # the package's next entry point reads them
-            return {w.id: last[keys[w.id]] for w in refs}
+            by_key = {(w.path, w.target_encoding): w for w in refs}
+
+            def encode(missing):
+                made = P5.bind(dataclasses.replace(module, weights=[by_key[k] for k in missing]), store, importance)
+                return {k: made[by_key[k].id] for k in missing}
+            data = reuse(last, list(by_key), encode)
+            return {w.id: data[w.path, w.target_encoding] for w in refs}
         coreml.build(modules, directory / "coreml", bind, calibration=record)
     return write
 

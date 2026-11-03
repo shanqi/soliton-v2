@@ -144,6 +144,20 @@ def test_a_lut_package_computes_what_its_calibrated_tables_hold(traced_work, tmp
     assert checked >= 6
 
 
+def test_the_back_end_holds_one_packages_weights_at_a_time():
+    """A package's second entry point reuses the weights the first encoded; the next package's are encoded only once
+    the last one's that it does not read are dropped."""
+    held, seen = {}, []
+
+    def encode(missing):
+        seen.append((sorted(missing), sorted(held)))
+        return {k: f"data {k}" for k in missing}
+    assert cli.reuse(held, ["a", "b"], encode) == {"a": "data a", "b": "data b"}
+    assert cli.reuse(held, ["b", "a"], encode) == {"b": "data b", "a": "data a"}
+    assert cli.reuse(held, ["c", "a"], encode) == {"c": "data c", "a": "data a"}
+    assert seen == [(["a", "b"], []), ([], ["a", "b"]), (["c"], ["a"])] and sorted(held) == ["a", "c"]
+
+
 def test_lower_weights_a_lut_modes_tables_by_its_calibration(traced_work, tmp_path, capsys):
     """functions.json records the statistics (with the file's digest); a file that is not one, one without a
     palettized weight, or statistics for a mode with no tables are refused."""

@@ -252,7 +252,8 @@ def test_the_verifier_checks_each_weight_view_against_its_stored_array():
         f = ir.Function("f", "block", [], [ir.Port(v.id, f"r{i}") for i, v in enumerate(values)], [], values, [])
         refs = [ir.WeightRef("w", "w", (8, 16), affine, "exact", "sha256:" + "0" * 64),
                 ir.WeightRef("d", "d", (6, 4), {"kind": "fp32"}, "fp16", "sha256:" + "0" * 64),
-                ir.WeightRef("p", "p", (64, 2), affine, "lut4-g32", "sha256:" + "0" * 64)]
+                ir.WeightRef("p", "p", (64, 2), affine, "lut4-g32", "sha256:" + "0" * 64),
+                ir.WeightRef("q", "q", (64, 8), affine, "lut4-g32", "sha256:" + "0" * 64)]
         return ir.verify(ir.Module("lowered", {}, [f], refs))
     good = [((2 * 8, 64, 1, 1), "int4", {"weight": "w", "exact": "codes"}),
             ((8, 2, 1, 1), "fp16", {"weight": "w", "exact": "bias"}),
@@ -267,7 +268,9 @@ def test_the_verifier_checks_each_weight_view_against_its_stored_array():
                          (((8, 2, 1, 1), "fp16", {"weight": "d", "exact": "bias"}), "not an MLX affine weight"),
                          (((32, 16, 1, 1), "uint4", {"weight": "p", "rows": [16, 48]}), "span 32 rows"),
                          (((64, 16, 1, 1), "fp16", {"weight": "p"}), "uint4 indices"),
-                         (((64, 64, 1, 1), "int4", {"weight": "p", "exact": "codes"}), "which is encoded lut4-g32"),
+                         (((64, 64, 1, 1), "int4", {"weight": "q", "exact": "codes"}), "which is encoded lut4-g32"),
+                         (((6, 4, 1, 1), "uint4", {"weight": "d"}), "but d is encoded fp16"),
+                         (((8, 16), "uint4", {"weight": "w"}), "but w is encoded exact"),
                          (((16, 64, 1, 1), "uint4", {"weight": "p"}), "no unit axes make"),
                          (((16, 64, 1, 1), "uint4", {"weight": "p", "perm": [1, 0]}), "declares a perm")]:
         problems = module(bad)
