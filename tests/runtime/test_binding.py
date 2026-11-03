@@ -53,6 +53,19 @@ def test_the_swift_runtime_gives_the_prototypes_tokens_and_logits(lib, tiny, pre
     assert stats["prefill_tokens"] == (len(PROMPT) - 1 if prefill else 0)
 
 
+@pytest.mark.parametrize("kv_buffers", ["surface", "host"])
+def test_kv_caches_on_iosurfaces_or_host_memory_give_the_prototypes_logits(lib, tiny, kv_buffers):  # noqa: F811
+    """The KV caches on IOSurface-backed buffers (the default) or on page-aligned host memory: the prototype's tokens
+    and logits, bit for bit, through the chunked prefill and decode."""
+    path, _, _ = tiny
+    want_tokens, want_logits = prototype_run(path, PROMPT, 6)
+    with binding.open(path, units="cpu_only", kv_buffers=kv_buffers) as bundle, bundle.session() as session:
+        tokens, logits = session.generate(PROMPT, 6)
+    assert tokens == want_tokens and same(logits, want_logits)
+    with pytest.raises(KeyError):
+        binding.open(path, units="cpu_only", kv_buffers="gpu")
+
+
 def test_a_staged_prefill_through_two_segments_gives_the_prototypes_logits(lib, two_segments):  # noqa: F811
     """A 150-token prefill (chunks of 64, 64 and 22) through two segments, stage by stage, then 4 decode steps: the
     prototype's tokens and logits; each prefill function loaded once, then the decode set (two segments, four head

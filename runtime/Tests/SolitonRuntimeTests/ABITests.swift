@@ -27,7 +27,7 @@ let openSize = UInt32(MemoryLayout<soliton_open_opts>.size)
 
 func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, OpaquePointer?) {
     var handle: OpaquePointer?
-    var o = opts ?? soliton_open_opts(size: openSize, compute_units: 1, verify_content_hash: 0, reserved: 0,
+    var o = opts ?? soliton_open_opts(size: openSize, compute_units: 1, verify_content_hash: 0, kv_buffers: 0,
                                       component: nil)
     let status = url.path.withCString { soliton_bundle_open($0, &o, &handle) }
     return (status, handle)
@@ -46,9 +46,15 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     #expect(open(try syntheticBundle(newer, minOS: "99.0")).0 == SOLITON_E_UNSUPPORTED_OS)
     #expect(lastError().contains("the bundle needs macOS 99.0"))
     let url = try syntheticBundle(scratch)
-    var opts = soliton_open_opts(size: openSize, compute_units: 7, verify_content_hash: 0, reserved: 0, component: nil)
+    var opts = soliton_open_opts(size: openSize, compute_units: 7, verify_content_hash: 0, kv_buffers: 0, component: nil)
     #expect(open(url, opts).0 == SOLITON_E_INVALID && lastError().contains("compute units 7"))
     opts.compute_units = 1
+    opts.kv_buffers = 7
+    #expect(open(url, opts).0 == SOLITON_E_INVALID && lastError().contains("KV buffers 7"))
+    opts.kv_buffers = SOLITON_KV_HOST.rawValue
+    let (host, hostBundle) = open(url, opts)
+    #expect(host == SOLITON_OK)
+    soliton_bundle_close(hostBundle)
     let vision = strdup("vision")!
     defer { free(vision) }
     opts.component = UnsafePointer(vision)

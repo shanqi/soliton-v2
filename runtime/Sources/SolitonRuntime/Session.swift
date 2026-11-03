@@ -11,20 +11,23 @@ public final class Runtime {
     let signposter = OSSignposter(subsystem: "dev.soliton.runtime", category: .pointsOfInterest)
     /// The step executor's tests replace host ops with their own here (a nil result runs the runtime's op).
     var hostOverride: ((Session, Step, [Tensor]) throws -> [Tensor]?)?
+    public let kvBuffers: KVBuffers
 
     /// Opens the bundle at `url` for `component`; `loader` replaces Core ML (the step executor's tests).
     public init(url: URL, units: ComputeUnits = .cpuAndNeuralEngine, component: String = "text",
-                checkHash: Bool = false, loader: FunctionLoader? = nil) throws {
+                checkHash: Bool = false, kvBuffers: KVBuffers = .surface, loader: FunctionLoader? = nil) throws {
         bundle = try BundleManifest(url: url, component: component, checkHash: checkHash)
         table = try EmbeddingTable(directory: bundle.embedding)
         host = ModelHost(bundle: bundle, loader: loader ?? CoreMLLoader(units: units))
+        self.kvBuffers = kvBuffers
     }
 
     /// A runtime on a manifest already read, without an embedding table (the step executor's tests).
-    init(bundle: BundleManifest, loader: FunctionLoader) {
+    init(bundle: BundleManifest, loader: FunctionLoader, kvBuffers: KVBuffers = .surface) {
         self.bundle = bundle
         table = nil
         host = ModelHost(bundle: bundle, loader: loader)
+        self.kvBuffers = kvBuffers
     }
 
     /// The functions loaded now.
@@ -326,13 +329,15 @@ public final class Session {
     }
 
     /// A binding's tensor: the chunk's own, else the session's persistent one (allocated, zero, on first use, in its
-    /// state's dtype and shape per layer at the session's capacity).
+    /// state's dtype and shape per layer at the session's capacity; a KV cache on an IOSurface where it can be).
     func value(_ binding: String, _ local: [String: Tensor]) throws -> Tensor {
         if let t = local[binding] ?? persistent[binding] { return t }
         guard let spec = bundle.states.first(where: { $0.bindings.contains(binding) }) else {
             throw SolitonError.runtime("binding \(binding) has no value")
         }
-        let tensor = try Tensor(DType(manifest: spec.dtype), spec.shape(capacity: capacity))
+        let dtype = try DType(manifest: spec.dtype), shape = spec.shape(capacity: capacity)
+        let surface = spec.kind == "kv" && dtype == .float16 && runtime.kvBuffers == .surface
+        let tensor = try (surface ? Tensor.surface(shape) : nil) ?? Tensor(dtype, shape)
         persistent[binding] = tensor
         return tensor
     }

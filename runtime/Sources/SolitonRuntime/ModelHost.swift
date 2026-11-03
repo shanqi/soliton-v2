@@ -27,6 +27,12 @@ public protocol FunctionLoader {
     func load(_ spec: FunctionSpec, bundle: URL) throws -> LoadedFunction
 }
 
+/// The memory of a session's KV caches: IOSurface-backed pixel buffers where their layout allows (the default:
+/// Core ML need not copy them at each call [E:EXP-0044]), or page-aligned host memory.
+public enum KVBuffers: Sendable {
+    case surface, host
+}
+
 /// Core ML's units, as the C ABI names them.
 public enum ComputeUnits: Sendable {
     case cpuAndNeuralEngine, cpuOnly
@@ -105,8 +111,12 @@ final class CoreMLFunction: LoadedFunction {
             written.append((port, tensor))
         }
         options.outputBackings = Dictionary(uniqueKeysWithValues: try written.map { ($0.0, try $0.1.multiArray) })
+        var surfaces: [Tensor] = []
+        for tensor in bound.values where tensor.isSurface && !surfaces.contains(where: { $0 === tensor }) {
+            surfaces.append(tensor)
+        }
         return CoreMLCallSite(function: self, provider: try MLDictionaryFeatureProvider(dictionary: features),
-                              options: options, conversions: conversions, outputs: written)
+                              options: options, conversions: conversions, outputs: written, surfaces: surfaces)
     }
 }
 
@@ -116,20 +126,26 @@ final class CoreMLCallSite: CallSite {
     let options: MLPredictionOptions
     let conversions: [(Tensor, Tensor)]
     let outputs: [(String, Tensor)]
+    /// The IOSurface-backed inputs, handed to the device for the call.
+    let surfaces: [Tensor]
 
     init(function: CoreMLFunction, provider: MLDictionaryFeatureProvider, options: MLPredictionOptions,
-         conversions: [(Tensor, Tensor)], outputs: [(String, Tensor)]) {
+         conversions: [(Tensor, Tensor)], outputs: [(String, Tensor)], surfaces: [Tensor]) {
         self.function = function
         self.provider = provider
         self.options = options
         self.conversions = conversions
         self.outputs = outputs
+        self.surfaces = surfaces
     }
 
     func run(state: FunctionState?) throws {
         for (source, converted) in conversions {
             for i in 0..<source.count { HostOps.store(converted, i, source.float(at: i)) }
         }
+        for tensor in surfaces { tensor.releaseToDevice() }
+        var reclaimed = false
+        defer { if !reclaimed { for tensor in surfaces { try? tensor.reclaimForHost() } } }
         let result: MLFeatureProvider
         do {
             if let state {
@@ -143,6 +159,8 @@ final class CoreMLCallSite: CallSite {
         } catch {
             throw SolitonError.runtime("\(function.key): the prediction failed (\(error.localizedDescription))")
         }
+        reclaimed = true
+        for tensor in surfaces { try tensor.reclaimForHost() }
         for (port, tensor) in outputs {                 // an output Core ML did not write to its backing
             guard let array = result.featureValue(for: port)?.multiArrayValue else {
                 throw SolitonError.runtime("\(function.key): no output \(port)")

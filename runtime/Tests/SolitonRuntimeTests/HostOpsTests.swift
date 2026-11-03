@@ -99,3 +99,27 @@ func digest(_ tensors: [Tensor]) -> String {
     _ = try HostOps.kvStore([cache, new, try int(5, shape: []), try int(3)])     // three real columns fit
     #expect(throws: SolitonError.self) { _ = try HostOps.kvStore([cache, new, try int(0, shape: []), try int(5)]) }
 }
+
+/// A KV cache on an IOSurface-backed pixel buffer: contiguous like a page-aligned tensor, the host's writes through its
+/// pointer visible to Core ML once it is handed to the device, and the host's again after; a layout the pixel buffer
+/// would pad is refused, and the runtime then keeps page-aligned memory.
+@Test func aSurfaceTensorHandsTheHostsWritesToTheDevice() throws {
+    let t = try #require(Tensor.surface([1, 8, 1, 64]))
+    #expect(t.isSurface && t.dtype == .float16 && t.count == 512)
+    #expect(try t.multiArray.strides.map(\.intValue) == Tensor.strides([1, 8, 1, 64]))
+    #expect(t.halves().allSatisfy { $0 == 0 })
+    for i in 0..<t.count { t.halves()[i] = Float16(i % 97) }
+    t.releaseToDevice()
+    let seen = try t.multiArray.withUnsafeBytes { raw in Array(raw.bindMemory(to: Float16.self).prefix(512)) }
+    #expect(seen == (0..<512).map { Float16($0 % 97) })
+    try t.reclaimForHost()
+    t.halves()[3] = 1000
+    t.releaseToDevice()
+    t.releaseToDevice()                                      // handing it over twice is harmless
+    #expect(try t.multiArray.withUnsafeBytes { $0.bindMemory(to: Float16.self)[3] } == 1000)
+    try t.reclaimForHost()
+    try t.reclaimForHost()
+    #expect(Tensor.surface([5]) == nil && Tensor.surface([1, 0, 1, 4]) == nil)
+    // The tiny bundle's caches (the binding's tests) and the 27B's get surfaces.
+    #expect(Tensor.surface([1, 128, 1, 128])?.isSurface == true && Tensor.surface([1, 1024, 1, 8192])?.isSurface == true)
+}

@@ -86,7 +86,7 @@ public func soliton_bundle_open(_ path: UnsafePointer<CChar>?, _ opts: UnsafePoi
     call {
         guard let path, let out else { throw SolitonError.invalid("soliton_bundle_open: path and out must not be NULL") }
         out.pointee = nil
-        var units = ComputeUnits.cpuAndNeuralEngine, checkHash = false, component = "text"
+        var units = ComputeUnits.cpuAndNeuralEngine, checkHash = false, component = "text", kv = KVBuffers.surface
         if let opts {
             switch field(opts, \.compute_units) ?? SOLITON_UNITS_CPU_AND_NE.rawValue {
             case SOLITON_UNITS_CPU_AND_NE.rawValue: units = .cpuAndNeuralEngine
@@ -94,10 +94,15 @@ public func soliton_bundle_open(_ path: UnsafePointer<CChar>?, _ opts: UnsafePoi
             case let other: throw SolitonError.invalid("soliton_bundle_open: compute units \(other)")
             }
             checkHash = (field(opts, \.verify_content_hash) ?? 0) != 0
+            switch field(opts, \.kv_buffers) ?? SOLITON_KV_SURFACE.rawValue {
+            case SOLITON_KV_SURFACE.rawValue: kv = .surface
+            case SOLITON_KV_HOST.rawValue: kv = .host
+            case let other: throw SolitonError.invalid("soliton_bundle_open: KV buffers \(other)")
+            }
             if let name = field(opts, \.component), let name { component = String(cString: name) }
         }
         let runtime = try Runtime(url: URL(fileURLWithPath: String(cString: path)), units: units, component: component,
-                                  checkHash: checkHash)
+                                  checkHash: checkHash, kvBuffers: kv)
         out.pointee = OpaquePointer(Unmanaged.passRetained(BundleHandle(runtime)).toOpaque())
     }
 }

@@ -1,4 +1,5 @@
 import CoreML
+import CoreVideo
 import Foundation
 
 /// The element types the runtime holds: fp16 for everything a function sees (ADR-032), float32 logits, int32 tokens
@@ -36,15 +37,19 @@ public enum DType: Sendable, Equatable {
     }
 }
 
-/// A contiguous host tensor on page-aligned memory (the buffer pool's unit, 11-runtime.md). Its `multiArray`
-/// shares the memory, so a function reads its inputs from, and writes its outputs to, the tensors the session
-/// keeps, step after step, with nothing allocated or copied per call.
+/// A contiguous host tensor (the buffer pool's unit, 11-runtime.md), on page-aligned memory or, for an fp16 tensor
+/// the Neural Engine reads (a KV cache), on an IOSurface-backed pixel buffer, which Core ML need not copy at each call
+/// [E:EXP-0044]. Its `multiArray` shares the memory, so a function reads its inputs from, and writes its outputs to,
+/// the tensors the session keeps, step after step, with nothing allocated or copied per call. A surface tensor's
+/// pixel buffer stays locked for the host, which reaches it through `pointer`, except while a call reads it.
 public final class Tensor {
     public let dtype: DType
     public let shape: [Int]
     public let count: Int
-    public let pointer: UnsafeMutableRawPointer
+    public private(set) var pointer: UnsafeMutableRawPointer
     let array: MLMultiArray?
+    let surface: CVPixelBuffer?
+    private var lockedForHost = false
 
     static let alignment = 16384
 
@@ -62,6 +67,7 @@ public final class Tensor {
         }
         memset(memory, 0, rounded)
         pointer = memory
+        surface = nil
         if shape.isEmpty || count == 0 {
             array = nil
         } else {
@@ -78,8 +84,62 @@ public final class Tensor {
         }
     }
 
+    /// A zeroed fp16 tensor on an IOSurface-backed pixel buffer (OneComponent16Half, the last dimension its width),
+    /// or nil where the buffer would not hold the tensor contiguously (a padded row, a rank below 2).
+    public static func surface(_ shape: [Int]) -> Tensor? {
+        guard shape.count >= 2, let width = shape.last, width > 0, shape.allSatisfy({ $0 > 0 }) else { return nil }
+        let height = shape.reduce(1, *) / width
+        var buffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_OneComponent16Half, attributes,
+                                  &buffer) == kCVReturnSuccess, let buffer,
+              CVPixelBufferGetBytesPerRow(buffer) == width * 2 else { return nil }
+        let array = MLMultiArray(pixelBuffer: buffer, shape: shape.map { NSNumber(value: $0) })
+        guard array.strides.map(\.intValue) == strides(shape), array.dataType == .float16 else { return nil }
+        return Tensor(surface: buffer, array: array, shape: shape)
+    }
+
+    private init?(surface: CVPixelBuffer, array: MLMultiArray, shape: [Int]) {
+        guard CVPixelBufferLockBaseAddress(surface, []) == kCVReturnSuccess,
+              let base = CVPixelBufferGetBaseAddress(surface) else { return nil }
+        dtype = .float16
+        self.shape = shape
+        count = shape.reduce(1, *)
+        pointer = base
+        self.array = array
+        self.surface = surface
+        lockedForHost = true
+        memset(base, 0, count * 2)
+    }
+
     deinit {
-        if array == nil { free(pointer) }
+        if let surface {
+            if lockedForHost { CVPixelBufferUnlockBaseAddress(surface, []) }
+        } else if array == nil {
+            free(pointer)
+        }
+    }
+
+    var isSurface: Bool { surface != nil }
+
+    /// Hands a surface tensor to the device for a call: the host lock released, so that the call sees the host's
+    /// writes. A page-aligned tensor needs nothing.
+    func releaseToDevice() {
+        if let surface, lockedForHost {
+            CVPixelBufferUnlockBaseAddress(surface, [])
+            lockedForHost = false
+        }
+    }
+
+    /// Takes a surface tensor back for the host after a call.
+    func reclaimForHost() throws {
+        guard let surface, !lockedForHost else { return }
+        guard CVPixelBufferLockBaseAddress(surface, []) == kCVReturnSuccess,
+              let base = CVPixelBufferGetBaseAddress(surface) else {
+            throw SolitonError.runtime("cannot lock a tensor's pixel buffer for the host")
+        }
+        pointer = base
+        lockedForHost = true
     }
 
     /// The Core ML view of this tensor's memory.
@@ -138,7 +198,7 @@ public final class Tensor {
 
 /// A float as an int32, truncated toward zero and saturated, NaN as 0 (a conversion that never traps).
 func saturating(_ v: Float) -> Int32 {
-    v.isNaN ? 0 : v >= 2_147_483_647 ? .max : v <= -2_147_483_648 ? .min : Int32(v)
+    v.isNaN ? 0 : v >= 0x1p31 ? .max : v <= -0x1p31 ? .min : Int32(v)
 }
 
 /// Copies between tensors and Core ML arrays of the same shape whose strides may be padded (a state's buffer, an

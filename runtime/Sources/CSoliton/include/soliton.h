@@ -41,11 +41,16 @@ typedef enum {
     SOLITON_UNITS_CPU_ONLY = 1    /* Core ML's cpuOnly, for checks on any Mac */
 } soliton_units;
 
+typedef enum {
+    SOLITON_KV_SURFACE = 0, /* KV caches on IOSurface-backed buffers where their layout allows (the default) */
+    SOLITON_KV_HOST = 1     /* KV caches on page-aligned host memory */
+} soliton_kv_buffers;
+
 typedef struct soliton_open_opts {
     uint32_t size;
     uint32_t compute_units;       /* a soliton_units */
     uint32_t verify_content_hash; /* nonzero: re-hash every file at open, as the bundle writer hashed them */
-    uint32_t reserved;
+    uint32_t kv_buffers;          /* a soliton_kv_buffers */
     const char* component;        /* the component to run; NULL: "text" */
 } soliton_open_opts;
 

@@ -16,6 +16,7 @@ ABI_VERSION = 1
 STATUS = {1: "SOLITON_E_INVALID", 2: "SOLITON_E_IO", 3: "SOLITON_E_FORMAT", 4: "SOLITON_E_UNSUPPORTED_OS",
           5: "SOLITON_E_RESIDENCY", 6: "SOLITON_E_RUNTIME", 7: "SOLITON_E_CAPACITY", 8: "SOLITON_E_MEMORY"}
 UNITS = {"cpu_and_ne": 0, "cpu_only": 1}
+KV_BUFFERS = {"surface": 0, "host": 1}
 RUNTIME = pathlib.Path(__file__).resolve().parents[2]
 
 
@@ -29,7 +30,7 @@ class SolitonError(RuntimeError):
 
 class OpenOpts(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("compute_units", ctypes.c_uint32),
-                ("verify_content_hash", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+                ("verify_content_hash", ctypes.c_uint32), ("kv_buffers", ctypes.c_uint32),
                 ("component", ctypes.c_char_p)]
 
 
@@ -202,10 +203,11 @@ class Session:
         self.close()
 
 
-def open(path, units="cpu_and_ne", verify_hash=False, component="text", lib=None):  # noqa: A001 - the binding's verb
-    """The bundle at `path` on `units` ("cpu_and_ne" or "cpu_only")."""
+def open(path, units="cpu_and_ne", verify_hash=False, component="text", kv_buffers="surface", lib=None):  # noqa: A001
+    """The bundle at `path` on `units` ("cpu_and_ne" or "cpu_only"), its sessions' KV caches on IOSurface-backed
+    buffers ("surface", the default) or page-aligned host memory ("host")."""
     lib = library(lib)
-    opts = OpenOpts(ctypes.sizeof(OpenOpts), UNITS[units], int(verify_hash), 0, component.encode())
+    opts = OpenOpts(ctypes.sizeof(OpenOpts), UNITS[units], int(verify_hash), KV_BUFFERS[kv_buffers], component.encode())
     handle = ctypes.c_void_p()
     _check(lib, lib.soliton_bundle_open(str(path).encode(), ctypes.byref(opts), ctypes.byref(handle)))
     return Bundle(lib, handle, path)
