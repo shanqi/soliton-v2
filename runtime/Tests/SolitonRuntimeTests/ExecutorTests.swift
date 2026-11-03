@@ -18,6 +18,8 @@ final class FakeFunction: LoadedFunction {
     var fails = false
     /// Its call sites hold only their inputs' Core ML arrays, as Core ML's do, not the tensors.
     var arraysOnly = false
+    /// The KV caches each of its calls reports handing to the device, before it can fail.
+    var handsOver = 0
 
     init(_ spec: FunctionSpec) {
         self.spec = spec
@@ -53,6 +55,7 @@ final class FakeSite: CallSite {
     let inputs: [String: Tensor]
     let arrays: [String: MLMultiArray]
     let outputs: [String: Tensor]
+    private(set) var handOvers = 0
 
     init(function: FakeFunction, inputs: [String: Tensor], arrays: [String: MLMultiArray] = [:],
          outputs: [String: Tensor]) {
@@ -69,6 +72,7 @@ final class FakeSite: CallSite {
     }
 
     func run(state: FunctionState?) throws {
+        handOvers = function.handsOver                       // as Core ML's call site: counted before the call can fail
         if function.fails {
             function.fails = false
             throw SolitonError.runtime("the call failed")
@@ -496,4 +500,18 @@ final class Held: @unchecked Sendable {
         let y = try session.run("p", [["tokens": try int(100 + i)]], keep: true)[0]["y"]!
         #expect(Int(y.ints()[0]) == mixed(2, [mixed(1, [100 + i])]), "run \(i)")
     }
+}
+
+/// A call that fails after handing its caches to the device still counts them in the session's stats.
+@Test func aFailedCallCountsTheCachesItHandedOver() throws {
+    let program = [step(0, op: "predict", function: "pkg.f2", named: [("i0", "tokens")], out: [("o0", "y")])]
+    let (runtime, loader) = mixingRuntime(program)
+    loader.failing = ["pkg.f2"]
+    let session = try mixingSession(runtime)
+    let f = try #require(try runtime.host.function("pkg.f2").0 as? FakeFunction)
+    f.handsOver = 2
+    #expect(throws: SolitonError.self) { _ = try session.run("p", [["tokens": try int(1)]], keep: true) }
+    #expect(session.stats.kvHandOvers == 2 && session.stats.predictions == 1)
+    _ = try session.run("p", [["tokens": try int(1)]], keep: true)
+    #expect(session.stats.kvHandOvers == 4)
 }
