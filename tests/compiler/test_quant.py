@@ -14,8 +14,8 @@ def weighted_error(w, palette, importance):
 
 
 def lloyd(values, weights, k=16, iterations=200):
-    """Plain weighted 1-D Lloyd over the values themselves, from the same weighted quantiles: the k-means palettize()
-    approximates with its histogram."""
+    """Plain weighted 1-D Lloyd over the values themselves, from the same weighted quantiles: palettize()'s first
+    start, whose fixed point it keeps unless the second start does better."""
     order = np.argsort(values)
     v, wt = values[order], weights[order]
     c = v[np.searchsorted(np.cumsum(wt), wt.sum() * (np.arange(k) + 0.5) / k)]
@@ -57,7 +57,11 @@ def test_entries_below_fp16s_smallest_normal_are_zero():
     np.testing.assert_array_equal(tables[0], [0, *np.arange(1, 16) / 8])
 
 
-def test_the_histogram_k_means_finds_what_lloyd_on_the_values_does():
+@pytest.mark.parametrize("bins", [quant.BINS, 1024])
+def test_the_k_means_costs_no_more_than_lloyd_on_the_values(monkeypatch, bins):
+    """Its weighted cost is within 1% of Lloyd's on the values from the weighted quantiles, both on the sorted values
+    (8,192 here, at most BINS) and on a histogram (BINS made 1,024)."""
+    monkeypatch.setattr(quant, "BINS", bins)
     local = np.random.default_rng(1)
     w = (local.standard_t(4, (32, 256)) * 0.02).astype(np.float32)
     importance = local.uniform(0.1, 3.0, 256) ** 4
@@ -89,7 +93,10 @@ def test_it_is_deterministic():
         np.testing.assert_array_equal(x, y)
 
 
-def test_chunks_do_not_change_the_tables():
+@pytest.mark.parametrize("bins", [quant.BINS, 64])
+def test_chunks_do_not_change_the_tables(monkeypatch, bins):
+    """On the sorted values (2,048 a table) and on a histogram (BINS made 64)."""
+    monkeypatch.setattr(quant, "BINS", bins)
     w = rng.standard_normal((128, 64)).astype(np.float32)
     whole, chunked = quant.palettize(w, 32), quant.palettize(w, 32, chunk=32 * 64)
     for x, y in zip(whole, chunked, strict=True):
@@ -137,3 +144,25 @@ def test_importance_is_capped_at_its_multiple_of_the_median(monkeypatch):
         np.testing.assert_array_equal(x, y)
     monkeypatch.setattr(quant, "IMPORTANCE_CAP", np.inf)
     assert not np.array_equal(quant.palettize(w, 32, importance)[1], quant.palettize(w, 32, capped)[1])
+
+
+@pytest.mark.parametrize("bins", [quant.BINS, 4])
+def test_a_tables_result_does_not_depend_on_its_place_in_a_chunk(monkeypatch, bins):
+    """Grid-valued tables tie at midpoints, where a search over all of a chunk's rows at once once resolved ties by
+    the row's place (third review): two identical tables in one call, and either alone, are encoded alike, on the
+    sorted values and on a histogram (BINS made 4)."""
+    monkeypatch.setattr(quant, "BINS", bins)
+    w = (np.array([4, 12, 10, 12, 1, 3, -2, 5, -9, -2, -11, 0, 8, 12, 8, -13]) / 8).reshape(8, 2).astype(np.float32)
+    h = np.array([0.1, 0.3])
+    indices, tables = quant.palettize(np.vstack([w, w]), 8, h)
+    np.testing.assert_array_equal(tables[0], tables[1])
+    np.testing.assert_array_equal(indices[:8], indices[8:])
+    for x, y in zip((indices[:8], tables[:1]), quant.palettize(w, 8, h), strict=True):
+        np.testing.assert_array_equal(x, y)
+
+
+def test_a_small_table_is_encoded_from_its_values_themselves():
+    """A table of at most BINS values runs on the sorted values rather than a histogram, so eight values far apart in
+    scale keep their own entries."""
+    v = np.array([[0, .01, .02, .03, .04, .05, .06, 1]], np.float32)
+    np.testing.assert_array_equal(views.Palettized(*quant.palettize(v, 1)).dense(), quant.to_fp16(v))

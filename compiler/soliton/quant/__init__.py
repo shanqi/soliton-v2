@@ -11,7 +11,7 @@ ENCODINGS = ("fp16", "exact", "lut4-g8", "lut4-g16", "lut4-g32")
 AFFINE_BITS = (4, 8)              # the bit widths whose codes pack whole into uint32 words that Soliton reads
 LUT = re.compile(r"lut(\d)-g(\d+)")
 FP16_MIN_NORMAL = 2.0 ** -14      # the Neural Engine flushes fp16 values below it to zero
-BINS = 65536                      # histogram bins per table in palettize()'s k-means, fewer for a small table
+BINS = 65536                      # histogram bins per table in palettize()'s k-means; a smaller table is exact
 IMPORTANCE_CAP = 1000.0           # a channel's importance is at most this times the median channel's (EXP-0040)
 ITERATIONS = 1000                 # Lloyd steps at most; each costs little beside the histogram
 
@@ -56,15 +56,15 @@ def palettize(w, rows, importance=None, bits=4, chunk=1 << 23):
     calibration inputs (`importance`; 1 without them), the diagonal part of the output error E‖(Ŵ − W)x‖². A channel
     weighs at most IMPORTANCE_CAP times the median channel: a massive, nearly constant channel (one held 92% of the
     summed mean squares into an attention layer) would otherwise take the tables from the rest, and on held-out inputs
-    the capped weighting moved the 27B's sample projections least (EXP-0040). The k-means runs on a histogram of each
-    table's values (BINS bins, or the power of two at or above its count of values when that is fewer, each bin
-    holding its values' total weight and weighted sum, so a centroid is the exact mean of the bins it owns): Lloyd's
-    steps to a fixed point (at most ITERATIONS) from the weighted quantiles and from a greedy weighted D² seeding, the
-    cheaper kept per table. On the 27B's weights its tables cost 4–32% less than Lloyd's on the values themselves from
-    the quantiles alone, and it keeps a lone value far from the rest (EXP-0040). The centroids are then rounded to
-    fp16, those below its smallest normal set to zero as the Neural Engine flushes them, and every value takes its
-    nearest entry, the best choice under any per-value weight. Deterministic. ValueError when `rows` does not divide O
-    or the importance is not I finite, non-negative values."""
+    the capped weighting moved the 27B's sample projections least (EXP-0040). The k-means runs on each table's values
+    sorted, or, for a table of more than BINS values, on a histogram of them (BINS bins, each holding its values' total
+    weight and weighted sum, so a centroid is the exact mean of the bins it owns): Lloyd's steps to a fixed point (at
+    most ITERATIONS) from the weighted quantiles and from a greedy weighted D² seeding, the cheaper kept per table. On
+    the 27B's weights its tables cost 4–32% less than Lloyd's on the values themselves from the quantiles alone, and
+    it keeps a lone value far from the rest (EXP-0040). The centroids are then rounded to fp16, those below its
+    smallest normal set to zero as the Neural Engine flushes them, and every value takes its nearest entry, the best
+    choice under any per-value weight. Deterministic, each table alike wherever it falls in a chunk. ValueError when
+    `rows` does not divide O or the importance is not I finite, non-negative values."""
     w = np.asarray(w, np.float32)
     o, n_in = w.shape
     if rows < 1 or o % rows:
@@ -82,12 +82,11 @@ def palettize(w, rows, importance=None, bits=4, chunk=1 << 23):
     indices = np.empty((o, n_in), np.uint8)
     tables = np.empty((groups, 2 ** bits), np.float32)
     weights = np.tile(h, rows)                       # a table's values in row-major order, each its channel's weight
-    bins = min(BINS, 1 << max(per - 1, 1).bit_length())
-    step = max(1, chunk // max(per, 4 * bins))     # a chunk's values, and a quarter of its histogram, fit in `chunk`
+    step = max(1, chunk // (max(per, 4 * BINS) if per > BINS else 4 * per))   # a chunk's values, histograms, fit
     for g0 in range(0, groups, step):
         g1 = min(groups, g0 + step)
         v = w[g0 * rows:g1 * rows].reshape(g1 - g0, per).astype(np.float64)
-        tables[g0:g1] = _tables(v, weights, 2 ** bits, bins)
+        tables[g0:g1] = _tables(v, weights, 2 ** bits)
         mid = (tables[g0:g1, 1:] + tables[g0:g1, :-1]) / 2
         for j in range(g1 - g0):
             indices[(g0 + j) * rows:(g0 + j + 1) * rows] = np.searchsorted(mid[j], v[j]).reshape(rows, n_in)
@@ -95,38 +94,49 @@ def palettize(w, rows, importance=None, bits=4, chunk=1 << 23):
 
 
 class _Rows:
-    """np.searchsorted within each row of a (G, n) array whose rows are sorted, each row's values in [lo, lo + span]:
-    the rows normalized to [0, 1] and offset by 2 per row make one sorted array."""
+    """np.searchsorted (side 'left') within each row of a (G, n) array whose rows are sorted: one binary search over
+    every row at once, comparing the values themselves, so that no row's result depends on another's."""
 
-    def __init__(self, a, lo, span):
-        self.lo, self.span, self.n = lo[:, None], span[:, None], a.shape[1]
-        self.offset = np.arange(a.shape[0])[:, None]
-        self.flat = ((a - self.lo) / self.span + 2.0 * self.offset).ravel()
+    def __init__(self, a):
+        self.a, self.n, self.rows = a, a.shape[1], np.arange(a.shape[0])[:, None]
 
     def find(self, q):
-        """For each row g, the positions of q[g] (each within the row's range) in row g."""
-        at = np.searchsorted(self.flat, ((q - self.lo) / self.span + 2.0 * self.offset).ravel())
-        return at.reshape(q.shape) - self.offset * self.n
+        """For each row g, the positions of q[g] in row g."""
+        lo, hi = np.zeros(q.shape, np.int64), np.full(q.shape, self.n, np.int64)
+        for _ in range(self.n.bit_length()):
+            mid = (lo + hi) // 2
+            below = self.a[self.rows, np.minimum(mid, self.n - 1)] < q
+            moving = lo < hi
+            lo, hi = np.where(moving & below, mid + 1, lo), np.where(moving & ~below, mid, hi)
+        return lo
 
 
-def _tables(v, weights, k, n):
-    """palettize()'s fp16 tables (G, k) for G tables' values v (G, ·), the values weighted by `weights`, on n bins:
-    Lloyd on the histogram from two starts, keeping per table the fixed point of lower cost."""
-    G = v.shape[0]
-    lo, hi = v.min(1), v.max(1)
-    span = np.where(hi > lo, hi - lo, 1.0)
-    b = np.minimum(((v - lo[:, None]) / span[:, None] * n).astype(np.int64), n - 1)
-    flat = (b + np.arange(G)[:, None] * n).ravel()
-    hw = np.bincount(flat, np.broadcast_to(weights, v.shape).ravel(), G * n).reshape(G, n)
-    hx = np.bincount(flat, (v * weights).ravel(), G * n).reshape(G, n)
-    centers = lo[:, None] + (np.arange(n) + 0.5) * span[:, None] / n
-    means = np.clip(np.maximum.accumulate(np.where(hw > 0, hx / np.where(hw > 0, hw, 1), centers), axis=1),
-                    lo[:, None], hi[:, None])  # each bin's mean (its center when empty), non-decreasing along a row
+def _tables(v, weights, k):
+    """palettize()'s fp16 tables (G, k) for G tables' values v (G, n), the values weighted by `weights` (n,): Lloyd
+    on the values sorted (each its own bin), or on a histogram of BINS bins when n > BINS, from two starts, keeping
+    per table the fixed point of lower cost."""
+    G, n = v.shape
+    if n <= BINS:
+        order = np.argsort(v, axis=1, kind="stable")
+        means = np.take_along_axis(v, order, 1)
+        hw = np.asarray(weights, np.float64)[order]
+        hx = means * hw
+    else:
+        lo, hi = v.min(1), v.max(1)
+        span = np.where(hi > lo, hi - lo, 1.0)
+        n = BINS
+        b = np.minimum(((v - lo[:, None]) / span[:, None] * n).astype(np.int64), n - 1)
+        flat = (b + np.arange(G)[:, None] * n).ravel()
+        hw = np.bincount(flat, np.broadcast_to(weights, v.shape).ravel(), G * n).reshape(G, n)
+        hx = np.bincount(flat, (v * weights).ravel(), G * n).reshape(G, n)
+        centers = lo[:, None] + (np.arange(n) + 0.5) * span[:, None] / n
+        means = np.clip(np.maximum.accumulate(np.where(hw > 0, hx / np.where(hw > 0, hw, 1), centers), axis=1),
+                        lo[:, None], hi[:, None])  # each bin's mean (its center when empty), non-decreasing
     sums = [np.concatenate([np.zeros((G, 1)), np.cumsum(a, 1)], 1)    # prefix sums of Σw, Σwx, Σwx² by bin
             for a in (hw, hx, np.where(hw > 0, hx ** 2 / np.where(hw > 0, hw, 1), 0))]
     total = sums[0][:, -1]
-    quantile = _Rows(sums[0][:, 1:], np.zeros(G), total).find(total[:, None] * (np.arange(k) + 0.5) / k)
-    bins = _Rows(means, lo, span)
+    quantile = _Rows(sums[0][:, 1:]).find(total[:, None] * (np.arange(k) + 0.5) / k)
+    bins = _Rows(means)
     best = cost = None
     for start in (np.take_along_axis(means, np.minimum(quantile, n - 1), 1), _seeded(means, hw, k)):
         c, e = _lloyd(start, bins, sums)
