@@ -3,7 +3,10 @@ reference keys.
 """
 import hashlib
 import json
+import os
 import pathlib
+
+CHUNK = 1 << 24
 
 
 def resolve(checkpoint, revision=None):
@@ -16,14 +19,24 @@ def resolve(checkpoint, revision=None):
     return pathlib.Path(snapshot_download(checkpoint, revision=revision))
 
 
+def file_digest(path):
+    """The SHA-256 of a file's content, read in chunks so that a large file never sits in memory whole."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def content_hash(path):
     """Content hash of a checkpoint directory. A Hugging Face snapshot links each file to a blob named by its
-    content hash, so the blob name stands in for the content; other files are read."""
+    content hash (an LFS file's SHA-256, a small file's git blob id), so the blob name stands in for the content:
+    only the snapshot's own link is read, since the cache may link a blob on to storage of its own. Other files are
+    read, in chunks."""
     digest = hashlib.sha256()
     for file in sorted(p for p in pathlib.Path(path).rglob("*") if p.is_file()):
-        target = file.resolve()
-        content = (target.name if file.is_symlink() and target.parent.name == "blobs"
-                   else hashlib.sha256(file.read_bytes()).hexdigest())
+        link = pathlib.PurePath(os.readlink(file)) if file.is_symlink() else None
+        content = link.name if link is not None and link.parent.name == "blobs" else file_digest(file)
         digest.update(f"{file.relative_to(path).as_posix()}\0{content}\n".encode())
     return "sha256:" + digest.hexdigest()
 

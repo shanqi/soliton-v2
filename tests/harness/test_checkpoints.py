@@ -54,3 +54,32 @@ def test_vocab_size_reads_the_top_level_or_the_text_config(tmp_path):
     assert checkpoints.vocab_size(plain(tmp_path / "a", FILES)) == 7
     nested = {"config.json": json.dumps({"text_config": {"vocab_size": 9}}).encode()}
     assert checkpoints.vocab_size(plain(tmp_path / "b", nested)) == 9
+
+
+def test_a_blob_the_cache_links_on_is_still_hashed_by_its_name(tmp_path):
+    """The Hugging Face cache may link a blob on to storage of its own (blobs/<sha256> -> ../store/ab/<sha256>), so
+    resolving the whole chain misses the blob's name. Only the snapshot's own link is followed, and the file is never
+    read: here it cannot be, as it holds no read permission. Hashing a 27B checkpoint read 16 GB, 5 GB at a time,
+    before this (the 2026-11-04 incident)."""
+    hub = tmp_path / "hub"
+    snap = snapshot(hub, FILES)
+    reference = checkpoints.content_hash(snap)
+    store = hub / "store" / "ab"
+    store.mkdir(parents=True)
+    for blob in sorted((hub / "blobs").iterdir()):
+        moved = store / blob.name
+        blob.rename(moved)
+        os.symlink(os.path.relpath(moved, blob.parent), blob)
+        moved.chmod(0)
+    try:
+        assert checkpoints.content_hash(snap) == reference
+    finally:
+        for moved in store.iterdir():
+            moved.chmod(0o644)
+
+
+def test_a_file_is_hashed_in_chunks_as_a_whole(tmp_path, monkeypatch):
+    data = bytes(range(256)) * 1000
+    (tmp_path / "f").write_bytes(data)
+    monkeypatch.setattr(checkpoints, "CHUNK", 4096)
+    assert checkpoints.file_digest(tmp_path / "f") == hashlib.sha256(data).hexdigest()
