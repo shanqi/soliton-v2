@@ -14,8 +14,9 @@ Chat entries go through the checkpoint's chat template with the generation promp
 exactness oracle's tie margin (step 2.9), and the main part, for S-1, W8 and the oracle.
 
 A set never changes once records cite it; a new one gets a new name. Its revision is its name and a hash of its
-definition, and every record that uses a set cites it. The revision covers the texts only: a test pins content-v1's
-random ids, and a record cites the checkpoint whose tokenizer and chat template give the text and chat ids. The
+definition, and every record that uses a set cites it. The revision hashes the whole definition (ids, splits, modes,
+texts, messages, thinking modes, sources, seeds and lengths), not the code that turns an entry into ids: a test pins
+content-v1's random ids, and a record cites the checkpoint whose tokenizer and chat template give the others. The
 definitions live in `prompt_data/<name>.json`, follow the soliton-prompt-set schema and sit outside `eval/`, the trust
 lock's tree, so that an implementer can add a set; an oracle that judges with one must pin, inside `eval/`, the file's
 hash and the ids it scores, since this module is outside the lock.
@@ -38,6 +39,10 @@ class PromptSetError(ValueError):
     """A set that does not exist or does not follow the format."""
 
 
+def _no_fraction(token):
+    raise ValueError(f"the number {token} has a fraction, an exponent or no finite value; the format holds integers")
+
+
 def names():
     """The names of the sets there are definitions for."""
     return sorted(p.stem for p in DATA.glob("*.json"))
@@ -52,8 +57,9 @@ def load(name):
     if not path.is_file():
         raise PromptSetError(f"no content prompt set {name!r} (known: {', '.join(names()) or 'none'})")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        # JSON Schema's "integer" admits 512.0 and 1e20, which would draw other ids or fail later: refuse them here
+        data = json.loads(path.read_text(encoding="utf-8"), parse_float=_no_fraction, parse_constant=_no_fraction)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise PromptSetError(f"{path.name}: {exc}") from None
     error = schemas.first_error(SCHEMA, data) if isinstance(data, dict) else "/: not an object"
     if error is not None:

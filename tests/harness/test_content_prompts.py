@@ -5,11 +5,12 @@ import re
 
 import pytest
 
-from soliton_harness import content_prompts, workloads
+from soliton_harness import content_prompts, schemas, workloads
 
 # A set never changes once records cite it: S-1's record (EXP-0051) cites this revision.
 PINNED = {"content-v1": "soliton-prompts/content-v1@sha256:f61a5db897b8857a"}
-# The revision covers the texts; the random-id rule is pinned here, at the 27B's vocabulary (checkpoints.vocab_size).
+# The revision covers the definition, not the random-id rule, which is pinned here at the 27B's vocabulary
+# (checkpoints.vocab_size).
 RANDOM_IDS = {"content-v1": (248320, "f54fb86706e07bb8")}
 
 
@@ -123,7 +124,12 @@ def write_set(directory, file_name, changes=None):
                    "messages": [{"role": "user", "content": "hi"}]}]}, "/prompts/0/thinking"),
     ({"prompts": [{"id": "random-01", "type": "random", "split": "main", "mode": "random", "seed": "1",
                    "length": 512}]}, "/prompts/0/seed"),
-    ({"prompts": []}, "/prompts"),
+    ({"prompts": []}, "/prompts: "),
+    ({"prompts": [{"type": "prose", "split": "main", "mode": "text", "text": "a"}]},
+     "/prompts/0: 'id' is a required property"),
+    ({"prompts": [{"id": "chat-01", "type": "chat", "split": "main", "mode": "chat", "thinking": False,
+                   "source": "tools/x.py@" + "0" * 40, "messages": [{"role": "user", "content": "hi"}]}]},
+     "/prompts/0: "),
     ({"prompts": [{"id": "a", "type": "prose", "split": "main", "mode": "text", "text": "a"},
                   {"id": "a", "type": "prose", "split": "main", "mode": "text", "text": "b"}]}, "ids repeat"),
 ])
@@ -134,8 +140,15 @@ def test_a_malformed_definition_is_refused_for_its_reason(tmp_path, monkeypatch,
         content_prompts.load("set-x")
 
 
-@pytest.mark.parametrize("text, reason", [("[1, 2]", "not an object"), ("{not json", "set-x.json: "),
-                                          ('{"name": "set-x"}', "/: ")])
+@pytest.mark.parametrize("text, reason", [
+    ("[1, 2]", "/: not an object"),
+    ("{not json", "Expecting property name"),
+    ('{"name": "set-x", "format": "soliton-prompt-set", "format_version": 1}', "'prompts' is a required property"),
+    ('{"name": "set-x", "format": "soliton-prompt-set", "format_version": 1, "prompts": [{"id": "random-01", '
+     '"type": "random", "split": "main", "mode": "random", "seed": 1.0, "length": 512}]}', "has a fraction"),
+    ('{"name": "set-x", "format": "soliton-prompt-set", "format_version": 1, "prompts": [{"id": "random-01", '
+     '"type": "random", "split": "main", "mode": "random", "seed": 1, "length": 5e2}]}', "has a fraction"),
+])
 def test_a_file_that_is_no_set_is_refused(tmp_path, monkeypatch, text, reason):
     monkeypatch.setattr(content_prompts, "DATA", tmp_path)
     (tmp_path / "set-x.json").write_text(text)
@@ -159,3 +172,9 @@ def test_unknown_names_splits_and_types_are_refused():
         content_prompts.prompts("content-v1", kind="poetry")
     with pytest.raises(content_prompts.PromptSetError, match="unknown prompt mode"):
         content_prompts.tokens({"id": "x", "mode": "audio"}, FakeTokenizer(), 10)
+
+
+def test_the_filters_name_the_schemas_types_and_splits():
+    prompt = schemas.validator("soliton-prompt-set").schema["$defs"]["prompt"]["properties"]
+    assert list(content_prompts.TYPES) == prompt["type"]["enum"]
+    assert list(content_prompts.SPLITS) == prompt["split"]["enum"]

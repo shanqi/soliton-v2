@@ -26,7 +26,8 @@
         {"if": {"properties": {"mode": {"const": "text"}}, "required": ["mode"]}, "then": {"$ref": "#/$defs/text_prompt"}},
         {"if": {"properties": {"mode": {"const": "chat"}}, "required": ["mode"]}, "then": {"$ref": "#/$defs/chat_prompt"}},
         {"if": {"properties": {"mode": {"const": "random"}}, "required": ["mode"]}, "then": {"$ref": "#/$defs/random_prompt"}},
-        {"if": {"properties": {"type": {"const": "code_copy"}}, "required": ["type"]}, "then": {"required": ["source"]}}
+        {"if": {"properties": {"type": {"const": "code_copy"}}, "required": ["type"]}, "then": {"required": ["source"]},
+         "else": {"not": {"required": ["source"]}}}
       ]
     },
     "text_prompt": {
@@ -39,7 +40,7 @@
         "type": {"const": "prose"},
         "split": true,
         "mode": true,
-        "text": {"type": "string", "minLength": 1}
+        "text": {"type": "string", "pattern": "\\S"}
       }
     },
     "chat_prompt": {
@@ -77,7 +78,7 @@
       "required": ["role", "content"],
       "properties": {
         "role": {"enum": ["system", "user", "assistant"]},
-        "content": {"type": "string", "minLength": 1}
+        "content": {"type": "string", "pattern": "\\S"}
       }
     }
   }

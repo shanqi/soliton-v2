@@ -1,23 +1,27 @@
 {
+  "blank-text.json": {
+    "path": "/prompts/0/text",
+    "keyword": "pattern"
+  },
+  "chat-with-source.json": {
+    "path": "/prompts/2",
+    "keyword": "not"
+  },
   "code-copy-without-source.json": {
     "path": "/prompts/1",
     "keyword": "required"
   },
-  "empty-text.json": {
-    "path": "/prompts/0/text",
-    "keyword": "minLength"
-  },
-  "misspelled-key.json": {
-    "path": "/prompts/0",
-    "keyword": "additionalProperties"
-  },
-  "no-messages.json": {
+  "empty-messages.json": {
     "path": "/prompts/2/messages",
     "keyword": "minItems"
   },
-  "no-prompts.json": {
+  "empty-prompts.json": {
     "path": "/prompts",
     "keyword": "minItems"
+  },
+  "extra-key.json": {
+    "path": "/prompts/0",
+    "keyword": "additionalProperties"
   },
   "other-format-version.json": {
     "path": "/format_version",
