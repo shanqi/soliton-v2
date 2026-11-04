@@ -273,3 +273,14 @@ def test_a_palettized_table_is_read_by_projections_only():
     assert ir.infer("soliton.linear", [ir.Value("x", (1, 3, 16), "fp16"), w], {}) == [((1, 3, 32), "fp16")]
     with pytest.raises(ir.TypeRuleError, match="palettized table cannot be gathered"):
         ir.infer("soliton.embedding", [w, ir.Value("ids", (3,), "int32")], {})
+
+
+def test_a_scaled_weight_is_read_by_projections_only():
+    """An int8 weight stands for its codes times its rows' scales (int8-pc), which a projection reads through the conv
+    P6 makes; an embedding's gather would read the codes themselves."""
+    w = ir.Value("w", (32, 16), "int8", const={"weight": "w"})
+    assert ir.infer("soliton.linear", [ir.Value("x", (1, 3, 16), "fp16"), w], {}) == [((1, 3, 32), "fp16")]
+    with pytest.raises(ir.TypeRuleError, match="scaled table cannot be gathered"):
+        ir.infer("soliton.embedding", [w, ir.Value("ids", (3,), "int32")], {})
+    with pytest.raises(ir.TypeRuleError, match="float, affine codes, palettized indices or scaled codes, not int16"):
+        ir.infer("soliton.linear", [ir.Value("x", (1, 3, 16), "fp16"), ir.Value("w", (32, 16), "int16")], {})

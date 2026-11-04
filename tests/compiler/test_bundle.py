@@ -323,3 +323,27 @@ def test_a_palettized_bundle_records_its_mode_and_calibration(tmp_path, capsys):
     assert bundle.verify(out) == []
     assert bundle._mode([{"target_encoding": e} for e in ("fp16", "exact", "lut4-g32")]) == "mixed"
     assert bundle._mode([{"target_encoding": "fp16"}]) == "fp16"
+
+
+def test_a_lut_bundle_with_an_int8_head_is_mixed(tmp_path):
+    """`--mode lut4-g32 --int8 lm_head`: the manifest's fidelity mode is `mixed`, reports/weights.json holds the head
+    int8-pc and every other projection as lut4-g32 holds it, and the bundle verifies."""
+    from test_lower_stage import calibration_file
+
+    root = tmp_path / "mixed"
+    work, _ = workspace(root, "decode=1,128", "prefill=64,128", "head=1")
+    stats = calibration_file(tmp_path / "stats.safetensors", work)
+    assert run("lower", work, "--mode", "lut4-g32", "--calibration", stats, "--int8", "lm_head") == 0
+    out = tmp_path / "mixed.soliton"
+    assert package(work, out, residency(work)) == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    jsonschema.validate(manifest, SCHEMA)
+    assert manifest["fidelity"]["mode"] == "mixed"
+    encodings = json.loads((out / manifest["fidelity"]["encodings"]).read_text()).values()
+    affine = {e["path"].rsplit(".", 2)[-2]: e["target_encoding"] for e in encodings
+              if e["source_format"]["kind"] == "affine"}
+    assert affine.pop("lm_head") == "int8-pc"
+    assert {k for k, v in affine.items() if v == "fp16"} == {"in_proj_a", "in_proj_b"}
+    assert set(affine.values()) == {"lut4-g32", "fp16"}
+    assert bundle.verify(out) == []
+    assert bundle._mode([{"target_encoding": e} for e in ("fp16", "int8-pc")]) == "int8-pc"

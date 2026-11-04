@@ -1,5 +1,6 @@
 """soliton.quant's palettizing encoder (`lut4-gN`, 08-weights.md): one 16-entry table per N output channels, a weighted
-1-D k-means of the channels' values, every value its nearest entry, the entries fp16 with its subnormals zero."""
+1-D k-means of the channels' values, every value its nearest entry, the entries fp16 with its subnormals zero; and its
+per-row int8 encoder (`int8-pc`): symmetric codes, one fp16 scale per row, max|w| / 127 and never below 2^-14."""
 import numpy as np
 import pytest
 
@@ -166,3 +167,64 @@ def test_a_small_table_is_encoded_from_its_values_themselves():
     scale keep their own entries."""
     v = np.array([[0, .01, .02, .03, .04, .05, .06, 1]], np.float32)
     np.testing.assert_array_equal(views.Palettized(*quant.palettize(v, 1)).dense(), quant.to_fp16(v))
+
+
+def test_int8_pc_scales_each_row_by_its_largest_value():
+    """Each row's scale is max|w| / 127 in fp16; its largest value keeps the code ±127 and every value its nearest
+    code, within half a scale of it."""
+    w = (rng.standard_normal((48, 96)) * rng.uniform(0.01, 3, (48, 1))).astype(np.float32)
+    codes, scales = quant.scale_rows(w)
+    assert codes.dtype == np.int8 and codes.shape == w.shape and scales.dtype == np.float32 and scales.shape == (48,)
+    np.testing.assert_array_equal(scales, quant.to_fp16(np.abs(w).max(1) / 127))
+    np.testing.assert_array_equal(np.abs(codes).max(1), 127)
+    np.testing.assert_array_equal(codes, np.clip(np.rint(w / scales[:, None]), -127, 127))
+    error = np.abs(views.Scaled(codes, scales).dense() - w)
+    assert (error <= scales[:, None] / 2 * (1 + 1e-6)).all()
+    assert np.abs(codes.astype(int)).max() <= 127                 # symmetric: −128 is never used
+
+
+def test_int8_pc_scales_are_never_below_fp16s_smallest_normal():
+    """A row of zeros, or of values below 127 · 2^-14 (subnormal scales, which the Neural Engine flushes to zero),
+    takes the scale 2^-14; every code times its scale is then zero or a normal fp16 value."""
+    w = np.zeros((4, 8), np.float32)
+    w[1] = np.linspace(-1e-4, 1e-4, 8)              # max / 127 is below fp16's smallest normal
+    w[2] = 1e-9                                      # max / 127 rounds to zero in fp16
+    w[3] = np.linspace(-0.5, 0.5, 8)
+    codes, scales = quant.scale_rows(w)
+    np.testing.assert_array_equal(scales[:3], quant.FP16_MIN_NORMAL)
+    np.testing.assert_array_equal(codes[0], 0)
+    np.testing.assert_array_equal(codes[1], np.rint(w[1] / 2.0 ** -14))
+    np.testing.assert_array_equal(codes[2], 0)
+    assert scales[3] == quant.to_fp16(0.5 / 127)
+    dense = views.Scaled(codes, scales).dense()
+    assert ((dense == 0) | (np.abs(dense) >= quant.FP16_MIN_NORMAL)).all()
+
+
+def test_int8_pc_does_not_depend_on_the_chunk():
+    w = rng.standard_normal((100, 64)).astype(np.float32)
+    whole = quant.scale_rows(w)
+    for chunk in (1, 64 * 7, 64 * 100):
+        for x, y in zip(whole, quant.scale_rows(w, chunk=chunk), strict=True):
+            np.testing.assert_array_equal(x, y)
+
+
+def test_int8_pc_refuses_what_it_cannot_scale():
+    for bad, message in ((np.full((2, 3), np.inf, np.float32), "not finite"),
+                         (np.array([[1.0, np.nan]], np.float32), "not finite"),
+                         (np.zeros((3, 0), np.float32), "with columns"), (np.zeros(5, np.float32), "with columns"),
+                         (np.array([[1e7, 1.0]], np.float32), "beyond fp16")):
+        with pytest.raises(ValueError, match=message):
+            quant.scale_rows(bad)
+
+
+def test_an_affine_weight_is_scaled_from_the_matrix_it_stands_for():
+    """An MLX 4-bit matrix scaled per row moves by under 1% of its largest value: int8 has 255 levels a row where the
+    source has 16 a group."""
+    codes = rng.integers(0, 2 ** 32, (32, 8), dtype=np.uint32)
+    scales, biases = rng.uniform(0.01, 0.02, (32, 1)), rng.uniform(-0.1, 0.1, (32, 1))
+    dense = quant.affine_to_dense(codes, scales, biases, 4, 64)
+    q, s = quant.encode((codes, scales, biases), {"kind": "affine", "bits": 4, "group_size": 64}, "int8-pc")
+    for x, y in zip((q, s), quant.scale_rows(dense), strict=True):
+        np.testing.assert_array_equal(x, y)
+    assert np.abs(views.Scaled(q, s).dense() - dense).max() < 0.01 * np.abs(dense).max()
+    assert "int8-pc" in quant.ENCODINGS

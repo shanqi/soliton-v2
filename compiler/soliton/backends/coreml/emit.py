@@ -14,8 +14,9 @@ step program calls, as a MIL program whose one function is `main`.
   results for one state, with Core ML states in a build that is not fp16, or that writes a state Core ML does not
   hold as one (state_blend's KV caches, ADR-029), is refused. Constants are fp16 (fp32 in the check); an `exact`
   codes view is a `constexpr_blockwise_shift_scale` over its signed int4 or int8 codes with one scale per output
-  channel, and a palettized constant (uint4) a `constexpr_lut_to_dense` over its indices with one table per group of
-  output channels, each read only by its conv (EXP-0005, EXP-0028). Core ML's CPU computes an fp16 conv over tables of
+  channel, a scaled constant (int8, `int8-pc`) one over its codes with its rows' scales, and a palettized constant
+  (uint4) a `constexpr_lut_to_dense` over its indices with one table per group of output channels, each read only by
+  its conv (EXP-0005, EXP-0028). Core ML's CPU computes an fp16 conv over tables of
   32 rows wrong when S > 1, while 8, 16 and 64 rows are right and the Neural Engine computes 32 and 16 rows alike, bit
   for bit and as fast (EXP-0040), so a table of 32 rows is written twice, as two of 16.
 
@@ -122,6 +123,10 @@ def emit(module, name, weights, instance=None, precision="fp16", states="mlstate
             kernel, scale = views.exact_codes(v, data, fmt)
             storage = types.np_int4_dtype if v.dtype == "int4" else np.int8
             return mb.constexpr_blockwise_shift_scale(data=kernel.astype(storage), scale=scale.astype(float_np),
+                                                      name=f"w_{len(env)}")
+        if v.dtype == "int8":
+            codes, scale = views.scaled(v, data)
+            return mb.constexpr_blockwise_shift_scale(data=codes.astype(np.int8), scale=scale.astype(float_np),
                                                       name=f"w_{len(env)}")
         if v.dtype == "uint4":
             indices, tables = views.palettized(v, data)

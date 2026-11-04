@@ -492,6 +492,30 @@ def test_constants_are_checked_against_their_declarations():
         interp.run(module, "block_linear", inputs, {**weights, "w0": weights["w1"]})
 
 
+def test_a_scaled_weight_reads_its_codes_times_their_rows_scales():
+    """An int8 constant bound to views.Scaled data is its codes times their rows' scales, a rows view those rows with
+    their scales; with rounding="declared" it is that product in fp16, as a compressed kernel decodes on the device. A
+    scaled weight bound to any other constant, or other data to an int8 one, is refused."""
+    from soliton import quant
+    from soliton.ir import views
+
+    V = ir.Value
+    data = views.Scaled(rng.integers(-127, 128, (6, 4)).astype(np.int8), quant.to_fp16(rng.uniform(0.01, 1, 6)))
+    m = single(ir.Op("op0", "soliton.linear", ["x", "w"], ["y"]),
+               [V("x", (1, 2, 4), "fp32"), V("w", (3, 4), "int8", const={"weight": "w", "rows": [2, 5]}),
+                V("y", (1, 2, 3), "fp32")], ["x"], ["y"])
+    x = normal(1, 2, 4)
+    dense = data.codes.astype(np.float32) * data.scales[:, None]
+    np.testing.assert_array_equal(interp.run(m, "main", {"x": x}, {"w": data})["y"], x @ dense[2:5].T)
+    np.testing.assert_array_equal(interp.run(m, "main", {"x": x}, {"w": data}, rounding="declared")["y"],
+                                  x @ quant.to_fp16(dense[2:5]).T)
+    with pytest.raises(interp.InterpError, match="weight w is not scaled per row, but constant w is int8"):
+        interp.run(m, "main", {"x": x}, {"w": dense})
+    m.functions[0].values[1] = V("w", (3, 4), "fp32", const={"weight": "w", "rows": [2, 5]})
+    with pytest.raises(interp.InterpError, match="weight w is scaled per row, but constant w is fp32"):
+        interp.run(m, "main", {"x": x}, {"w": data})
+
+
 def test_casts_round_to_their_precision_and_stay_float32():
     x = normal(64, scale=100.0)
     fp16 = OPS["mlx.AsType"]([x], {"dtype": "fp16"})[0]

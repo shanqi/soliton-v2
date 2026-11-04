@@ -1,16 +1,18 @@
 """Weight encoders (08-weights.md): the data a weight takes in each target encoding, from its source data. A source
 is a dense float32 array, or an MLX affine weight as (codes, scales, biases); `exact` keeps an affine weight as it is
 stored (the projections compute it through the grouped-conv decomposition), `fp16` rounds every weight to fp16, an
-affine one decoded to the dense matrix it stands for first, and `lut4-gN` palettizes a projection's (O, I) matrix,
-decoded likewise, with a 16-entry table per N output channels (palettize())."""
+affine one decoded to the dense matrix it stands for first, `lut4-gN` palettizes a projection's (O, I) matrix,
+decoded likewise, with a 16-entry table per N output channels (palettize()), and `int8-pc` scales each of its rows
+into symmetric int8 codes (scale_rows())."""
 import re
 
 import numpy as np
 
-ENCODINGS = ("fp16", "exact", "lut4-g8", "lut4-g16", "lut4-g32")
+ENCODINGS = ("fp16", "exact", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc")
 AFFINE_BITS = (4, 8)              # the bit widths whose codes pack whole into uint32 words that Soliton reads
 LUT = re.compile(r"lut(\d)-g(\d+)")
 FP16_MIN_NORMAL = 2.0 ** -14      # the Neural Engine flushes fp16 values below it to zero
+INT8_LEVELS = 127                 # int8-pc's codes are symmetric, −127 … 127
 BINS = 65536                      # histogram bins per table in palettize()'s k-means; a smaller table is exact
 IMPORTANCE_CAP = 1000.0           # a channel's importance is at most this times the median channel's (EXP-0040)
 ITERATIONS = 1000                 # Lloyd steps at most; each costs little beside the histogram
@@ -184,15 +186,47 @@ def _lloyd(c, bins, sums):
     return c, (between(cq, edges) - 2 * c * sx + c ** 2 * sw).sum(1)
 
 
+def scale_rows(w, chunk=1 << 22):
+    """A (O, I) matrix as symmetric int8 codes scaled per row (`int8-pc`): (codes (O, I) int8 in [−127, 127], scales
+    (O,) float32 holding fp16 values), row r standing for codes[r] · scales[r].
+
+    A row's scale is max|w[r]| / 127 rounded to fp16, and never below fp16's smallest normal (2^-14), which the Neural
+    Engine would flush to zero: a row of zeros, or of values all below 127 · 2^-14, takes 2^-14. Each code is the value
+    over its row's fp16 scale, rounded to nearest (ties to even) and clipped to ±127, so a row's largest value keeps
+    its code ±127 whichever way its scale rounded. Every code times its scale is then zero or a normal fp16 magnitude.
+    Rows are encoded `chunk` values at a time, so an LM head takes little memory beyond its codes. ValueError for a
+    matrix with no columns or a value that is not finite, or a row whose scale overflows fp16."""
+    w = np.asarray(w, np.float32)
+    if w.ndim != 2 or w.shape[1] == 0:
+        raise ValueError(f"int8-pc scales the rows of a matrix with columns, not {list(w.shape)}")
+    o, n_in = w.shape
+    codes = np.empty((o, n_in), np.int8)
+    scales = np.empty(o, np.float32)
+    step = max(1, chunk // n_in)
+    for r0 in range(0, o, step):
+        block = w[r0:r0 + step]
+        if not np.isfinite(block).all():
+            raise ValueError(f"rows {r0}…{r0 + len(block) - 1} hold a value that is not finite")
+        with np.errstate(over="ignore"):            # a scale beyond fp16's range is inf, refused below
+            s = np.maximum(to_fp16(np.abs(block).max(1) / INT8_LEVELS), FP16_MIN_NORMAL)
+        if not np.isfinite(s).all():
+            raise ValueError(f"a row among {r0}…{r0 + len(block) - 1} needs a scale beyond fp16's largest value")
+        scales[r0:r0 + step] = s
+        codes[r0:r0 + step] = np.clip(np.rint(block / s[:, None]), -INT8_LEVELS, INT8_LEVELS)
+    return codes, scales
+
+
 def encode(data, source_format, target, importance=None):
     """A weight's data in `target` (None keeps the source); for `lut4-gN`, palettize()'s (indices, tables), weighted
-    by `importance` (its input channels' mean squares) when given."""
+    by `importance` (its input channels' mean squares) when given; for `int8-pc`, scale_rows()'s (codes, scales)."""
     affine = source_format.get("kind") == "affine"
     if target is None or (target == "exact" and affine):
         return data
     dense = affine_to_dense(*data, source_format["bits"], source_format["group_size"]) if affine else data
     if target in ("fp16", "exact"):
         return to_fp16(dense)
+    if target == "int8-pc":
+        return scale_rows(dense)
     if target in ENCODINGS and (lut := lut_format(target)):
         return palettize(dense, lut[1], importance, lut[0])
     raise ValueError(f"no encoder for {target} (Soliton has {', '.join(ENCODINGS)})")

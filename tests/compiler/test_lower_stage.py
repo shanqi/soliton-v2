@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -46,7 +47,7 @@ def traced_work(tmp_path_factory):
     return work
 
 
-@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32"])
+@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32", "int8-pc"])
 def test_lower_writes_a_verified_program_per_traced_module(traced_work, mode, capsys):
     assert run("lower", traced_work, "--mode", mode, "--head-shards", "4") == 0
     out = capsys.readouterr().out
@@ -67,6 +68,8 @@ def test_lower_writes_a_verified_program_per_traced_module(traced_work, mode, ca
     kinds = Counter(op.kind for f in decode.functions[1:] for op in f.ops)
     assert ("ne.grouped_conv1x1" in kinds) == (mode == "exact")
     assert any(v.dtype == "uint4" for f in decode.functions[1:] for v in f.values) == (mode == "lut4-g32")
+    assert any(v.dtype == "int8" and "exact" not in v.const for f in decode.functions[1:] for v in f.values
+               if v.weight is not None) == (mode == "int8-pc")
     assert sorted(p.name for p in traced_work.iterdir()) == ["authored", "lowered", "traced"]
 
 
@@ -107,13 +110,17 @@ def program_calls(module, weights):
                                                                      op.operands, strict=True)} for op in predicts}
 
 
-def test_a_lut_package_computes_what_its_calibrated_tables_hold(traced_work, tmp_path):
+@pytest.mark.parametrize("int8", [(), ("--int8", "lm_head")])
+def test_a_lut_package_computes_what_its_calibrated_tables_hold(traced_work, tmp_path, int8):
     """Every function of the lut4-g32 packages, on Core ML's CPU in fp16 with the inputs its step program makes, is
     finite and within fp16's budget of the interpreter rounding as declared, on the weights P5 encodes from the same
     statistics: the back end hands a package's entry points, and the head shards their one weight, what the encoder
-    makes of them."""
+    makes of them. With `--int8 lm_head` (the mixed build) the head's shards are int8-pc and the rest as before."""
     stats = calibration_file(tmp_path / "stats.safetensors", traced_work)
-    assert run("lower", traced_work, "--mode", "lut4-g32", "--calibration", stats) == 0
+    assert run("lower", traced_work, "--mode", "lut4-g32", "--calibration", stats, *int8) == 0
+    head = ir.loads((traced_work / "lowered" / "text" / "head@S1.ir.json").read_text())
+    affine = {w.path: w.target_encoding for w in head.weights if w.source_format["kind"] == "affine"}
+    assert affine == {"language_model.lm_head.weight": "int8-pc" if int8 else "lut4-g32"}
     out = traced_work / "lowered" / "coreml"
     index = json.loads((out / "functions.json").read_text())
     store, importance = cli.weight_store(traced_work), cli.calibration(stats)[0]
@@ -183,6 +190,22 @@ def test_lower_weights_a_lut_modes_tables_by_its_calibration(traced_work, tmp_pa
     assert "not a calibration file" in capsys.readouterr().err
     assert run("lower", traced_work, "--mode", "lut4-g32") == 0
     assert json.loads((traced_work / "lowered" / "coreml" / "functions.json").read_text())["calibration"] is None
+    assert run("lower", traced_work, "--mode", "int8-pc", "--calibration", stats) == 2
+    assert "int8-pc takes none" in capsys.readouterr().err
+
+
+def test_an_int8_selector_that_chooses_nothing_is_refused(traced_work, tmp_path, capsys):
+    """`--int8 lm_head` over traced modules none of which makes logits (no head traced) fails before the back end runs,
+    leaving lowered/ as it was; an unknown selector is refused by the parser."""
+    work = tmp_path / "w"
+    shutil.copytree(traced_work / "authored", work / "authored")
+    shutil.copytree(traced_work / "traced", work / "traced")
+    (work / "traced" / "text" / "head@S1.ir.json").unlink()
+    assert run("lower", work, "--int8", "lm_head") == 1
+    assert "the int8 selector lm_head chooses no weight in" in capsys.readouterr().err
+    assert sorted(p.name for p in work.iterdir()) == ["authored", "traced"]
+    with pytest.raises(SystemExit):
+        run("lower", work, "--int8", "mlp")
 
 
 def test_lower_takes_entry_points_at_several_kv_capacities(tmp_path, capsys):

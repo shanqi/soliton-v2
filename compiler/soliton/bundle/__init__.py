@@ -265,8 +265,9 @@ def _footprint(modules, embedding_bytes, weights_bytes):
 
 
 def _mode(encodings):
-    """The bundle's fidelity mode from its weights' target encodings: a palettized encoding, `exact`, or `fp16` when
-    every weight is; `mixed` when the projections take more than one of the first two."""
+    """The bundle's fidelity mode from its weights' target encodings: the one encoding besides `fp16` its weights take
+    (`exact`, a palettized encoding or `int8-pc`), `fp16` when every weight is; `mixed` when they take more than one
+    besides `fp16` (a lut4-g32 model with an int8-pc head, say)."""
     kinds = {e["target_encoding"] for e in encodings} - {"fp16"}
     return "fp16" if not kinds else kinds.pop() if len(kinds) == 1 else "mixed"
 

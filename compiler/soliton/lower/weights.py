@@ -9,12 +9,20 @@
   16-entry fp16 table per N output channels, which P6 lowers as a plain 1×1 conv's kernel. Every other weight is fp16
   (an affine one decoded to its dense matrix), such as a DeltaNet's gate projections, one row per value head (48 in
   the 27B, 16 in the 0.8B): a negligible share of the bytes.
+- `int8-pc`: an MLX affine weight of at least MIN_ROWS output channels is scaled per row (target `int8-pc`): its
+  constant becomes the (O, I) int8 codes of its decoded matrix, one fp16 scale per output channel, which P6 lowers as
+  a plain 1×1 conv's kernel. Every other weight is fp16, as in the lut modes.
+
+`int8` selectors make the weights they choose `int8-pc` in any mode, whatever their size; the module is then `mixed`,
+which the bundle reads from its weights' encodings. INT8_SELECTORS: `lm_head`, the weight of the projection that makes
+a function's logits (the one P6 shards). A chosen weight must be an MLX affine one.
 
 bind() gives the interpreter each weight's data in its encoding. `exact` keeps the affine weights as stored and
 rounds the others to fp16, which holds a bfloat16 value exactly unless it is below fp16's normal range or above its
 largest (65504); `fp16` also rounds the decoded projections; `lut4-gN` palettizes them (soliton.quant.palettize),
-weighted by calibration statistics when given. Each is judged by a budget. Only projections read an affine weight
-once it is decoded: anything else (an embedding table, say) is refused."""
+weighted by calibration statistics when given; `int8-pc` scales their rows (soliton.quant.scale_rows). Each is judged
+by a budget. Only projections read an affine weight once it is decoded: anything else (an embedding table, say) is
+refused."""
 from soliton import ir, quant
 from soliton.ir import views
 
@@ -22,9 +30,12 @@ from .rewrite import consistent, stamp
 
 PASS = "P5"
 LUTS = ("lut4-g8", "lut4-g16", "lut4-g32")
-MODES = ("exact", "fp16", *LUTS)
-MIN_ROWS = 64                   # a projection of fewer output channels stays fp16 in the lut modes
+SCALED = views.SCALED           # int8-pc
+MODES = ("exact", "fp16", *LUTS, SCALED)
+MIN_ROWS = 64                   # a projection of fewer output channels stays fp16 in the lut and int8-pc modes
 PROJECTIONS = ("soliton.linear", "soliton.lm_head", "soliton.glu_mlp")
+HEAD = "lm_head"
+INT8_SELECTORS = (HEAD,)
 
 
 def _target(ref, mode):
@@ -33,12 +44,34 @@ def _target(ref, mode):
         return "exact"
     if mode in LUTS and affine and ref.shape[0] >= MIN_ROWS and ref.shape[0] % views.lut_encoding(mode)[1] == 0:
         return mode
+    if mode == SCALED and affine and ref.shape[0] >= MIN_ROWS:
+        return SCALED
     return "fp16"
 
 
+def selected(module, selectors):
+    """{weight id: the selector that chose it} in the module, traced or raised: `lm_head` chooses each weight that the
+    op making a function's logits reads. A selector may choose nothing in a module (the head is a module of its own).
+    ValueError for a selector that is not one of INT8_SELECTORS."""
+    unknown = [s for s in selectors if s not in INT8_SELECTORS]
+    if unknown:
+        raise ValueError(f"no int8 selector {unknown[0]!r} (Soliton has {', '.join(INT8_SELECTORS)})")
+    chosen = {}
+    if HEAD in selectors:
+        for f in module.functions:
+            logits, values = {p.value for p in f.results if p.role == "logits"}, f.value_map()
+            for op in f.ops:
+                if logits & set(op.results):
+                    for o in op.operands:
+                        if o in values and values[o].weight is not None:
+                            chosen.setdefault(values[o].weight, HEAD)
+    return chosen
+
+
 def _decoded(f, refs):
-    """f with each affine weight constant that is not `exact` declared as the (O, I) matrix it stands for (fp16, or a
-    palettized one's uint4 indices), and the projections that read them without their bits and group size."""
+    """f with each affine weight constant that is not `exact` declared as the (O, I) matrix it stands for (fp16, a
+    palettized one's uint4 indices or a scaled one's int8 codes), and the projections that read them without their
+    bits and group size."""
     decoded = {}
     values = []
     for v in f.values:
@@ -46,8 +79,8 @@ def _decoded(f, refs):
         if ref is not None and ref.source_format["kind"] == "affine" and ref.target_encoding != "exact":
             o, words = v.shape
             lut = views.lut_encoding(ref.target_encoding)
-            v = ir.Value(v.id, (o, words * 32 // ref.source_format["bits"]), f"uint{lut[0]}" if lut else "fp16",
-                         v.layout, v.role, v.const)
+            dtype = f"uint{lut[0]}" if lut else "int8" if ref.target_encoding == SCALED else "fp16"
+            v = ir.Value(v.id, (o, words * 32 // ref.source_format["bits"]), dtype, v.layout, v.role, v.const)
             decoded[v.id] = ref
         values.append(v)
     ops = []
@@ -63,9 +96,10 @@ def _decoded(f, refs):
     return ir.Function(f.name, f.entry, f.args, f.results, f.states, values, ops, f.regions)
 
 
-def run(module, mode="exact"):
-    """P5 over the module for fidelity mode `mode`; ValueError for a mode, or an MLX affine bit width (MLX also has 2,
-    3, 5 and 6 bits), the pass does not encode."""
+def run(module, mode="exact", int8=()):
+    """P5 over the module for fidelity mode `mode`, the weights the `int8` selectors choose (selected()) int8-pc;
+    ValueError for a mode, a selector, or an MLX affine bit width (MLX also has 2, 3, 5 and 6 bits) the pass does not
+    encode, or a chosen weight that is not an MLX affine one."""
     if mode not in MODES:
         raise ValueError(f"fidelity mode {mode!r} has no weights pass (Soliton has {', '.join(MODES)})")
     odd = sorted({w.source_format["bits"] for w in module.weights if w.source_format["kind"] == "affine"} -
@@ -73,8 +107,13 @@ def run(module, mode="exact"):
     if odd:
         raise ValueError(f"MLX affine weights of {', '.join(map(str, odd))} bits: the {mode} encoding takes "
                          f"{' and '.join(map(str, quant.AFFINE_BITS))}")
-    weights = [ir.WeightRef(w.id, w.path, w.shape, w.source_format, _target(w, mode), w.content_hash)
-               for w in module.weights]
+    chosen = selected(module, int8)
+    for w in module.weights:
+        if w.id in chosen and w.source_format["kind"] != "affine":
+            raise ValueError(f"{chosen[w.id]} chooses {w.path}, which is {w.source_format['kind']}: int8-pc "
+                             "re-encodes MLX affine weights")
+    weights = [ir.WeightRef(w.id, w.path, w.shape, w.source_format, SCALED if w.id in chosen else _target(w, mode),
+                            w.content_hash) for w in module.weights]
     refs = {w.id: w for w in weights}
     out = ir.Module(module.stage, module.metadata, module.functions, weights, module.states, module.templates)
     return consistent(out, [_decoded(f, refs) for f in module.functions])
@@ -82,9 +121,10 @@ def run(module, mode="exact"):
 
 def bind(module, store, importance=None):
     """{weight id: data} in each weight's target encoding, for the interpreter, a palettized weight as
-    views.Palettized. `importance` maps weight paths to the mean squares of their input channels over calibration
-    inputs, which a palettized weight's tables are weighted by (soliton.quant.palettize); without it the tables weigh
-    every value alike. ValueError when it has no entry for a palettized weight."""
+    views.Palettized and a scaled one as views.Scaled. `importance` maps weight paths to the mean squares of their
+    input channels over calibration inputs, which a palettized weight's tables are weighted by
+    (soliton.quant.palettize); without it the tables weigh every value alike. ValueError when it has no entry for a
+    palettized weight."""
     out = {}
     for w in module.weights:
         lut = views.lut_encoding(w.target_encoding)
@@ -93,5 +133,5 @@ def bind(module, store, importance=None):
                              "palettizes")
         data = quant.encode(store.load(w.path), w.source_format, w.target_encoding,
                             importance[w.path] if lut and importance is not None else None)
-        out[w.id] = views.Palettized(*data) if lut else data
+        out[w.id] = views.Palettized(*data) if lut else views.Scaled(*data) if w.target_encoding == SCALED else data
     return out

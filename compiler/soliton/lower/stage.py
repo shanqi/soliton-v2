@@ -33,15 +33,15 @@ def unlowered(module):
     return [(k, len(v), v[:2]) for k, v in sorted(left.items())]
 
 
-def lower_module(module, mode, head_shards=1, periods=1):
-    """One traced module lowered: the passes, the partition and the device's precision. ValueError for a module traced
-    on the CPU, ops the passes leave that no device runs (named with the parameters they read), or a module that fails
-    the verifier."""
+def lower_module(module, mode, head_shards=1, periods=1, int8=()):
+    """One traced module lowered: the passes (P5 in `mode`, the weights the `int8` selectors choose int8-pc), the
+    partition and the device's precision. ValueError for a module traced on the CPU, ops the passes leave that no
+    device runs (named with the parameters they read), or a module that fails the verifier."""
     if module.metadata.get("trace", {}).get("device") == "cpu":
         raise ValueError("traced on the CPU, where MLX decomposes its fused ops (RMSNorm, RoPE, attention) into "
                          "primitives the passes do not raise; trace on the GPU to lower")
     for pid, run in PIPELINE:
-        module = P5.run(module, mode) if pid == "P5" else layout.run(module, head_shards=head_shards) \
+        module = P5.run(module, mode, int8) if pid == "P5" else layout.run(module, head_shards=head_shards) \
             if run is layout.run else run(module)
     left = unlowered(module)
     if left:
@@ -86,11 +86,12 @@ def shared_states(modules):
         raise ValueError("entry points disagree on the states they share: " + "; ".join(problems[:3]))
 
 
-def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None):
-    """Stage 3 for the workspace `work` in fidelity mode `mode`: the head in `head_shards` vocabulary shards, the stack
-    in segments of `periods` schedule periods; then `backend(directory, modules)`, if given, writes the back end's
-    output for the lowered modules (by file name) into the new lowered/ before it replaces the old. Returns the IR
-    files written."""
+def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None, int8=()):
+    """Stage 3 for the workspace `work` in fidelity mode `mode`, the weights the `int8` selectors choose int8-pc (P5):
+    the head in `head_shards` vocabulary shards, the stack in segments of `periods` schedule periods; then
+    `backend(directory, modules)`, if given, writes the back end's output for the lowered modules (by file name) into
+    the new lowered/ before it replaces the old. Returns the IR files written. ValueError, before the back end runs,
+    for a selector that chooses no weight in any module."""
     work = pathlib.Path(work)
     traced = work / "traced" / COMPONENT
     files = sorted(traced.glob("*.ir.json")) if traced.is_dir() else []
@@ -98,20 +99,24 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None)
         raise FileNotFoundError(f"{traced} holds no IR modules: run soliton trace first")
     out, partial = work / "lowered", work / "lowered.partial"
     shutil.rmtree(partial, ignore_errors=True)
-    written, lowered = [], {}
+    written, lowered, chose = [], {}, set()
     try:
         (partial / COMPONENT).mkdir(parents=True)
         for path in files:
             module = ir.loads(path.read_text())
             head = module.metadata.get("trace", {}).get("entry") == "head"
+            chose.update(P5.selected(module, int8).values())
             try:
-                module = lower_module(module, mode, head_shards if head else 1, periods)
+                module = lower_module(module, mode, head_shards if head else 1, periods, int8)
             except ValueError as e:
                 raise ValueError(f"{path.name}: {e}") from None
             (partial / COMPONENT / path.name).write_text(ir.dumps(module))
             written.append(out / COMPONENT / path.name)
             lowered[path.name] = module
             log(f"{path.name.removesuffix('.ir.json')}: {summary(module)}")
+        idle = [s for s in dict.fromkeys(int8) if s not in chose]
+        if idle:
+            raise ValueError(f"the int8 selector {idle[0]} chooses no weight in {traced}")
         shared_states(lowered)
         if backend is not None:
             backend(partial, lowered)

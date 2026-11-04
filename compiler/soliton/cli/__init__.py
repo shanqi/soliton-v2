@@ -123,8 +123,11 @@ def add_lower(subparsers):
                                             "segments, head shards and step programs, the device's precision, and "
                                             "the back end's packages")
     p.add_argument("work", type=pathlib.Path, help="the conversion's workspace directory")
-    p.add_argument("--mode", choices=["exact", "fp16", "lut4-g8", "lut4-g16", "lut4-g32"], default="exact",
+    p.add_argument("--mode", choices=["exact", "fp16", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc"], default="exact",
                    help="the fidelity mode of the weights (08-weights.md)")
+    p.add_argument("--int8", action="append", choices=["lm_head"], metavar="WEIGHTS",
+                   help="encode these weights int8-pc (symmetric int8, a scale per row) whatever the mode, which makes "
+                        "it mixed: lm_head, the projection that makes the logits (repeatable)")
     p.add_argument("--calibration", type=pathlib.Path,
                    help="a lut4 mode's calibration statistics: a safetensors file of each projection's input mean "
                         "squares by weight path (format soliton-calibration), which its tables are weighted by; "
@@ -243,7 +246,7 @@ def lower(args):
     try:
         statistics = calibration(args.calibration) if args.calibration is not None else None
         backend = coreml_backend(args.work, args.checkpoint, statistics) if args.backend == "coreml" else None
-        stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend)
+        stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend, int8=tuple(args.int8 or ()))
     except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton lower: {e}", file=sys.stderr)
         return 1

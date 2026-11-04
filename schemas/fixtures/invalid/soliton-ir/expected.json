@@ -23,6 +23,10 @@
     "path": "/stage",
     "keyword": "enum"
   },
+  "weight-encoding-int8-per-group.json": {
+    "path": "/weights/1/target_encoding",
+    "keyword": "oneOf"
+  },
   "weight-encoding-unknown.json": {
     "path": "/weights/0/target_encoding",
     "keyword": "oneOf"

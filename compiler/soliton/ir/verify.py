@@ -7,7 +7,7 @@ import numpy as np
 
 from .module import DEVICES, DTYPES, ENTRIES, NAMESPACES, STAGES, STATE_KINDS
 from .typerules import TypeRuleError, infer, matches
-from .views import lut_encoding
+from .views import SCALED, lut_encoding
 
 NE_VALUES = frozenset({"fp16"})
 NE_MAX_RANK = 5
@@ -210,8 +210,8 @@ def _types(op, values, functions, where, problems):
 def _view_problem(v, ref):
     """Why constant v's declared shape and dtype are not what its views make of its weight's stored array, or None:
     `rows` within the stored rows (whole tables of a palettized weight), then the whole affine codes (uint32), an
-    `exact` part, a palettized weight's indices (uint<bits>, read whole with unit axes), or a dense array transposed
-    by `perm` and given unit axes."""
+    `exact` part, a palettized weight's indices (uint<bits>) or a scaled weight's codes (int8), each read whole with
+    unit axes, or a dense array transposed by `perm` and given unit axes."""
     stored = list(ref.shape)
     fmt = ref.source_format
     lut = lut_encoding(ref.target_encoding)
@@ -223,20 +223,24 @@ def _view_problem(v, ref):
             return f"takes rows [{lo}, {hi}) of {ref.id}, whose tables ({ref.target_encoding}) span {lut[1]} rows each"
         stored[0] = hi - lo
     affine = fmt.get("kind") == "affine"
-    if lut and "exact" in v.const:
+    coded = lut or ref.target_encoding == SCALED            # read whole as compressed data in the stored layout
+    if coded and "exact" in v.const:
         return f"is an exact {v.const['exact']} view of {ref.id}, which is encoded {ref.target_encoding}"
-    if lut:
-        if v.dtype != f"uint{lut[0]}":
-            return f"is declared {v.dtype}; {ref.id} is encoded {ref.target_encoding}, whose constants are " \
-                   f"uint{lut[0]} indices"
+    if coded:
+        dtype, what = (f"uint{lut[0]}", "indices") if lut else ("int8", "codes")
+        if v.dtype != dtype:
+            return f"is declared {v.dtype}; {ref.id} is encoded {ref.target_encoding}, whose constants are {dtype} " \
+                   f"{what}"
         if "perm" in v.const:
-            return f"declares a perm; palettized {ref.id} is read in its stored layout"
+            return f"declares a perm; {'palettized' if lut else 'scaled'} {ref.id} is read in its stored layout"
         decoded = [stored[0], stored[1] * 32 // fmt["bits"]] if affine else stored
         if not v.shape or v.shape[0] != decoded[0] or [d for d in decoded if d != 1] != [d for d in v.shape if d != 1]:
-            return f"is declared {list(v.shape)}, which no unit axes make of {ref.id}'s indices {decoded}"
+            return f"is declared {list(v.shape)}, which no unit axes make of {ref.id}'s {what} {decoded}"
         return None
     if v.dtype == "uint4" and ref.target_encoding in ("fp16", "exact"):
         return f"is uint4, which reads palettized indices, but {ref.id} is encoded {ref.target_encoding}"
+    if v.dtype == "int8" and "exact" not in v.const and ref.target_encoding in ("fp16", "exact"):
+        return f"is int8, which reads codes scaled per row, but {ref.id} is encoded {ref.target_encoding}"
     if "exact" in v.const:
         if not affine:
             return f"is an exact {v.const['exact']} view of {ref.id}, which is not an MLX affine weight"
@@ -400,7 +404,8 @@ def _function(f, module_weights, module_states, functions, stage, problems):
 
 def _templates(module, functions, weights, problems):
     """A template function is written with its first instance's weights: each of its weight constants is a slot of
-    that instance, and every instance binds each slot to a weight of the same shape and source format."""
+    that instance, and every instance binds each slot to a weight of the same shape, source format and target
+    encoding (the function's constants are declared in it)."""
     for t in module.templates:
         where = f"template {t.name}"
         slots = set(t.weight_slots)
@@ -432,6 +437,9 @@ def _templates(module, functions, weights, problems):
                     problems.append(f"{where}: instance {inst.name} binds slot {slot} to {mine.id} "
                                     f"{list(mine.shape)} {mine.source_format}; the slot holds {list(ref.shape)} "
                                     f"{ref.source_format}")
+                elif mine is not None and ref is not None and mine.target_encoding != ref.target_encoding:
+                    problems.append(f"{where}: instance {inst.name} binds slot {slot} to {mine.id}, encoded "
+                                    f"{mine.target_encoding}; the slot is encoded {ref.target_encoding}")
 
 
 def verify(module):

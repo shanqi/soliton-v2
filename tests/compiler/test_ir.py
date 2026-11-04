@@ -323,6 +323,24 @@ def test_template_slots_stand_for_the_constants_of_their_function():
     assert any("slots ['spare'] stand for no weight constant" in p for p in ir.verify(module))
 
 
+def test_every_instance_binds_a_slot_in_its_encoding():
+    """A template function's constants are declared in its first instance's encodings, so an instance whose weight in
+    a slot is encoded otherwise (an int8-pc override that chose one layer's weight alone, say) is a problem."""
+    module = blocks.linear_block()
+    t = module.templates[0]
+    copies = [ir.WeightRef(f"{w.id}.1", w.path.replace("layers.0", "layers.1"), w.shape, w.source_format, "fp16",
+                           w.content_hash) for w in module.weights]
+    for w in module.weights:
+        w.target_encoding = "fp16"
+    module.weights += copies
+    t.instances.append(ir.Instance("layer1", {slot: f"{w}.1" for slot, w in t.instances[0].bindings.items()}))
+    assert ir.verify(module) == []
+    norm = t.instances[1].bindings["norm"]
+    next(w for w in copies if w.id == norm).target_encoding = "int8-pc"
+    assert any(f"instance layer1 binds slot norm to {norm}, encoded int8-pc; the slot is encoded fp16" in p
+               for p in ir.verify(module)), ir.verify(module)
+
+
 def test_a_rule_that_cannot_read_an_op_is_a_problem_not_a_crash():
     module = sound()
     module.functions[0].ops[0] = ir.Op("op0", "ne.transpose", ["x"], ["y"], {"perm": ["a", "b"]})

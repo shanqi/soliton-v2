@@ -17,7 +17,7 @@ def size(path):
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
-@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32"])
+@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32", "int8-pc"])
 def test_a_segment_instance_packages_decode_and_prefill_together(traced, tmp_path, mode):
     entries = {entry: stage.lower_module(traced[entry][0], mode) for entry in ("decode", "prefill")}
     weights = P5.bind(entries["decode"], store(traced, "decode"))

@@ -3,8 +3,9 @@ states as inputs and outputs and run by Core ML on the CPU only, equals the inte
 it. Nothing runs on the Neural Engine here."""
 import numpy as np
 import pytest
+from coremltools.converters.mil.mil import types
 
-from soliton import interp, ir
+from soliton import interp, ir, quant
 from soliton.backends import coreml
 from soliton.ir import views
 from soliton.lower import stage
@@ -36,14 +37,24 @@ def calls(module, weights, rng):
                                                                       op.operands, strict=True)}) for op in predicts]
 
 
-@pytest.mark.parametrize("mode", ["fp16", "exact", "lut4-g32"])
+@pytest.mark.parametrize("mode", ["fp16", "exact", "lut4-g32", "int8-pc"])
 @pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/deep", "prefill/mixed", "head/mixed",
                                    "decode/gdn", "prefill/hd256", "prefill/bf16", "decode/hd256", "head/bf16",
                                    "prefill/deep", "decode/mixed"])
 def test_each_called_function_runs_on_the_cpu_as_the_interpreter_does(traced, entry, mode):
     """Within 1e-5 of each output's largest value (measured: at most 1.1e-6): Core ML's float32 CPU kernels sum in
     their own order."""
-    module = stage.lower_module(traced[entry][0], mode, head_shards=4 if entry.startswith("head") else 1)
+    _runs_as_the_interpreter_does(traced, entry, mode)
+
+
+@pytest.mark.parametrize("entry", ["head", "head/mixed", "head/bf16"])
+def test_a_mixed_head_runs_on_the_cpu_as_the_interpreter_does(traced, entry):
+    """lut4-g32 with the LM head int8-pc (its four shards cut anywhere), the 8-bit head of "…/mixed" among them."""
+    _runs_as_the_interpreter_does(traced, entry, "lut4-g32", ("lm_head",))
+
+
+def _runs_as_the_interpreter_does(traced, entry, mode, int8=()):
+    module = stage.lower_module(traced[entry][0], mode, head_shards=4 if entry.startswith("head") else 1, int8=int8)
     weights = P5.bind(module, store(traced, entry))
     for name, instance, inputs in calls(module, weights, np.random.default_rng(0)):
         f = module.function(name)
@@ -125,6 +136,39 @@ def test_a_palettized_kernel_computes_on_the_cpu_in_fp16_as_its_tables_say(rows)
     got = coreml.convert(program, "fp16").predict({"hidden": x})["hidden_out"]
     want = data.dense() @ x[0, :, 0, :].astype(np.float32)
     np.testing.assert_allclose(got[0, :, 0, :], want, rtol=0, atol=5e-3 * np.abs(want).max())
+
+
+@pytest.mark.parametrize("S", [1, 4, 64])
+def test_a_scaled_kernel_computes_on_the_cpu_in_fp16_as_its_codes_and_scales_say(S):
+    """int8 codes with a scale per row, as scale_rows() makes them from rows whose sizes span four decades, whole and
+    as a shard of rows cut where no table would allow: one constexpr_blockwise_shift_scale each, with (O, 1, 1, 1)
+    scales, which Core ML's CPU computes in fp16 within 5e-3 of each output's Σ|w·x| at every S (fp16's own error:
+    measured at most 2.1e-3 at widths 64–5120 and S = 1–64, as over a dense fp16 kernel), with no fault like that of
+    32-row tables. An output's own size is no measure at S = 1, where a dot product can cancel to nearly nothing."""
+    rng = np.random.default_rng(8)
+    w = (rng.standard_normal((128, 64)) * np.logspace(-3, 1, 128)[:, None]).astype(np.float32)
+    data = views.Scaled(*quant.scale_rows(w))
+    values = [ir.Value("x", (1, 64, 1, S), "fp16", "bc1s"),
+              ir.Value("w", (128, 64, 1, 1), "int8", "bc1s", const={"weight": "w"}),
+              ir.Value("y", (1, 128, 1, S), "fp16", "bc1s"),
+              ir.Value("v", (77, 64, 1, 1), "int8", "bc1s", const={"weight": "w", "rows": [13, 90]}),
+              ir.Value("z", (1, 77, 1, S), "fp16", "bc1s")]
+    f = ir.Function("f", "block", [ir.Port("x", "hidden")], [ir.Port("y", "hidden_out"), ir.Port("z", "rows")], [],
+                    values, [ir.Op("op0", "ne.conv1x1", ["x", "w"], ["y"]),
+                             ir.Op("op1", "ne.conv1x1", ["x", "v"], ["z"])])
+    module = ir.Module("lowered", {}, [f], [ir.WeightRef("w", "w", (128, 64), {"kind": "fp32"}, "int8-pc",
+                                                         "sha256:" + "0" * 64)])
+    assert ir.verify(module) == []
+    program = coreml.emit(module, "f", {"w": data})
+    scaled = [op for op in program.functions["main"].operations if op.op_type == "constexpr_blockwise_shift_scale"]
+    assert [(op.data.dtype, op.data.shape, op.scale.shape) for op in scaled] == [
+        (types.int8, (128, 64, 1, 1), (128, 1, 1, 1)), (types.int8, (77, 64, 1, 1), (77, 1, 1, 1))]
+    x = rng.standard_normal((1, 64, 1, S)).astype(np.float16)
+    got = coreml.convert(program, "fp16").predict({"hidden": x})
+    for name, rows in (("hidden_out", slice(0, 128)), ("rows", slice(13, 90))):
+        dense, xs = data.dense()[rows], x[0, :, 0, :].astype(np.float32)
+        error = np.abs(got[name][0, :, 0, :] - dense @ xs) / (np.abs(dense) @ np.abs(xs))
+        assert error.max() <= 5e-3, (name, error.max())
 
 
 def test_outputs_may_be_an_input_or_a_constant_and_names_stay_unique():

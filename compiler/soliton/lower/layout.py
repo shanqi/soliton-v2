@@ -9,8 +9,9 @@ BC1S values, converting each function's layout once, at its boundary.
 
 Both per-head standard layouts map to one BC1S value, so the transposes between them vanish; a reshape between rows
 and per-head values is a channel reshape, a split on the last axis a channel or head-dimension slice. Projections
-become 1×1 convs whose weights are declared (O, I, 1, 1), a palettized weight's uint4 indices among them (one
-compressed kernel); an MLX affine weight that `exact` keeps as stored takes M0's grouped-conv decomposition (EXP-0006),
+become 1×1 convs whose weights are declared (O, I, 1, 1), a palettized weight's uint4 indices and a scaled weight's
+int8 codes among them (one compressed kernel each); an MLX affine weight that `exact` keeps as stored takes M0's
+grouped-conv decomposition (EXP-0006),
 its signed codes and scales one compressed kernel and b + 2^(bits − 1)·s another; norms reduce over channels or a
 head's dimension in M0's fp16-safe form; RoPE rotates a head's dimension with the host's (1, 1, dims, S) tables as
 they come; sigmoid and SiLU take their composed forms (activations.py). Constants are stated at full precision and are
@@ -125,7 +126,8 @@ class Lowering:
     def sharded(self, x, w, op):
         """The head's projection as `shards` projections over row ranges of its weight (within any rows it already
         takes), concatenated over channels; P10 makes each one a function (09-partitioning.md, the LM head's shards).
-        A palettized weight's shards hold whole tables."""
+        A palettized weight's shards hold whole tables; any other's, a scaled one's among them (a scale per row), are
+        cut anywhere."""
         v = self.values[w]
         rows, cols = v.shape
         if "perm" in v.const:

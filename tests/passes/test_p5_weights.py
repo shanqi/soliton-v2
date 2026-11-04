@@ -1,10 +1,11 @@
 """P5 `weights`: target encodings by fidelity mode. `exact` keeps every MLX affine weight as stored; fp16 holds a
 bfloat16 value exactly unless it is below fp16's normal range, so a bfloat16 checkpoint, as the real ones are stored,
 moves by little more than float32 rounding; a float32 one moves within the fp16 budget; `lut4-gN` palettizes the
-projections, computing exactly what its tables hold, within its budget of the source."""
+projections, computing exactly what its tables hold, within its budget of the source; `int8-pc`, as a mode or for the
+weights a selector chooses (the LM head), scales them per row, computing exactly what its codes and scales hold."""
 import numpy as np
 import pytest
-from equivalence import random_inputs, runs
+from equivalence import Builder, random_inputs, runs
 
 from soliton import interp, ir, quant
 from soliton.ir import views
@@ -145,6 +146,98 @@ def test_lut_mode_weights_its_tables_by_the_calibration_statistics(traced):
         quant.affine_to_dense(*store.load(w.path), 4, 64), 32, importance[w.path])[0])
     with pytest.raises(ValueError, match="no entry for"):
         P5.bind(after, store, {k: v for k, v in importance.items() if k != w.path})
+
+
+def test_int8_mode_scales_the_projections_of_min_rows_or_more(traced):
+    """Every affine weight of at least MIN_ROWS rows becomes int8-pc, read as its (O, I) int8 codes; the DeltaNet's
+    gate projections (6 rows here) and every unquantized weight are fp16, as in the lut modes."""
+    module, _ = traced["decode"]
+    after = P5.run(lowered(module), "int8-pc")
+    assert ir.verify(after) == []
+    encodings = {w.path.rsplit(".", 2)[-2]: w.target_encoding for w in after.weights
+                 if w.source_format["kind"] == "affine"}
+    assert {k for k, e in encodings.items() if e == "fp16"} == {"in_proj_a", "in_proj_b"}
+    assert {e for k, e in encodings.items() if k not in ("in_proj_a", "in_proj_b")} == {"int8-pc"}
+    assert {w.target_encoding for w in after.weights if w.source_format["kind"] != "affine"} == {"fp16"}
+    refs = {w.id: w for w in after.weights}
+    for f in after.functions:
+        for v in f.values:
+            if v.weight is not None and refs[v.weight].target_encoding == "int8-pc":
+                assert v.dtype == "int8" and v.shape == (refs[v.weight].shape[0], refs[v.weight].shape[1] * 8)
+        assert not any("bits" in op.attrs for op in f.ops if op.kind.startswith("soliton."))
+    affine = {"kind": "affine", "bits": 4, "group_size": 64}
+    for rows, want in ((48, "fp16"), (63, "fp16"), (64, "int8-pc"), (1000, "int8-pc")):
+        assert P5._target(ir.WeightRef("w", "w", (rows, 80), affine, None, "sha256:" + "0" * 64), "int8-pc") == want
+
+
+@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32", "int8-pc"])
+def test_the_lm_head_selector_makes_the_head_int8_in_any_mode(traced, mode):
+    """`lm_head` chooses the weight of the projection that makes the logits: it is int8-pc in any mode, read as its
+    int8 codes, and every other weight is the mode's; in a module that makes no logits it chooses nothing."""
+    head = lowered(traced["head"][0])
+    plain, mixed = P5.run(head, mode), P5.run(head, mode, ("lm_head",))
+    assert ir.verify(mixed) == []
+    chosen = P5.selected(head, ("lm_head",))
+    assert [head.weight(w).path for w in chosen] == ["language_model.lm_head.weight"] and set(chosen.values()) == {
+        "lm_head"}
+    assert {w.id: w.target_encoding for w in mixed.weights} == {
+        w.id: "int8-pc" if w.id in chosen else w.target_encoding for w in plain.weights}
+    (w,) = chosen
+    assert {v.dtype for f in mixed.functions for v in f.values if v.weight == w} == {"int8"}
+    decode = lowered(traced["decode"][0])
+    assert P5.selected(decode, ("lm_head",)) == {}
+    assert [w.target_encoding for w in P5.run(decode, mode, ("lm_head",)).weights] == [
+        w.target_encoding for w in P5.run(decode, mode).weights]
+
+
+@pytest.mark.parametrize("entry, mode, int8", [("decode", "int8-pc", ()), ("prefill", "int8-pc", ()),
+                                               ("head", "int8-pc", ()), ("head", "lut4-g32", ("lm_head",)),
+                                               ("head/mixed", "exact", ("lm_head",))])
+def test_int8_computes_what_its_codes_and_scales_hold(traced, entry, mode, int8):
+    """The scaled module run on its encoded data equals the fp16 module run on the matrices its codes and scales (and
+    tables) decode to, bit for bit: each code read in the stored layout, times its own row's scale; an 8-bit head in
+    groups of 32 ("…/mixed") is scaled from its matrix alike."""
+    module, _ = traced[entry]
+    store = traced["store" + (entry[entry.index("/"):] if "/" in entry else "")]
+    before = lowered(module)
+    scaled, fp16 = P5.run(before, mode, int8), P5.run(before, "fp16")
+    data = P5.bind(scaled, store)
+    assert any(isinstance(v, views.Scaled) for v in data.values())
+    decoded = {**P5.bind(fp16, store),
+               **{k: v.dense() for k, v in data.items() if isinstance(v, (views.Scaled, views.Palettized))}}
+    for a, b in zip(_outputs(scaled, data), _outputs(fp16, decoded), strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("entry", ["decode", "prefill", "head", "prefill/bf16", "head/mixed"])
+def test_int8_mode_moves_the_tiny_model_within_its_budget(traced, entry):
+    """Symmetric int8 per row re-encodes the MLX weights: the tiny random model's outputs move by at most 2% of their
+    largest value (measured below 0.9%, against lut4-g32's 9.4%); a wrong row's scale or a code read in the wrong order
+    would move them by their whole size."""
+    module, weights = traced[entry]
+    before = lowered(module)
+    after = P5.run(before, "int8-pc")
+    suffix = entry[entry.index("/"):] if "/" in entry else ""
+    for a, b in zip(_outputs(before, weights), _outputs(after, P5.bind(after, traced["store" + suffix])), strict=True):
+        assert np.abs(a - b).max() <= 0.02 * np.abs(a).max(), np.abs(a - b).max() / np.abs(a).max()
+
+
+def test_the_int8_selectors_refuse_what_they_cannot_encode(traced):
+    """A head projection whose weight is not an MLX affine one, and a selector Soliton does not have, are refused. An
+    unquantized head as mlx-lm traces it (…/densehead: Flatten, a rank-2 linear, Unflatten) makes its logits from no
+    projection, as P6's shards need, so `lm_head` chooses nothing there."""
+    b = Builder()
+    x = b.value((1, 2, 8))
+    b.op("soliton.linear", x, b.weight("head.weight", (96, 8)))
+    module = b.module([x], [b.values[-1].id])
+    module.functions[0].results[0].role = "logits"
+    module.stage = "raised"
+    with pytest.raises(ValueError, match="lm_head chooses head.weight, which is fp32: int8-pc re-encodes MLX affine "
+                                         "weights"):
+        P5.run(module, "fp16", ("lm_head",))
+    with pytest.raises(ValueError, match="no int8 selector 'mlp'"):
+        P5.run(module, "fp16", ("lm_head", "mlp"))
+    assert P5.selected(lowered(traced["head/densehead"][0]), ("lm_head",)) == {}
 
 
 def test_the_encoder_decodes_mlx_affine_as_the_interpreter_does():
