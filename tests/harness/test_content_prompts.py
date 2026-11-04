@@ -178,3 +178,7 @@ def test_the_filters_name_the_schemas_types_and_splits():
     prompt = schemas.validator("soliton-prompt-set").schema["$defs"]["prompt"]["properties"]
     assert list(content_prompts.TYPES) == prompt["type"]["enum"]
     assert list(content_prompts.SPLITS) == prompt["split"]["enum"]
+    rules = schemas.validator("soliton-prompt-set").schema["$defs"]["prompt"]["allOf"]
+    no_source = next(r["if"]["properties"]["type"]["enum"] for r in rules
+                     if r["then"].get("properties", {}).get("source") == {"not": {}})
+    assert sorted(no_source + ["code_copy"]) == sorted(content_prompts.TYPES)   # every type is ruled on its source
