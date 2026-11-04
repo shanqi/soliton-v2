@@ -41,8 +41,8 @@ def arg(argv, name):
 
 
 class FakeEngines:
-    """Each call is one run: TTFT `ttft_ms`, then a token every `steps(call)` ms times 1 + noise (sd `noise`, from a
-    seeded generator), where `call` counts the runs. Records each argv; the calls in `fail` end without a result."""
+    """Each call is one run: TTFT `ttft_ms`, then a token every `steps(argv)` ms times 1 + noise (sd `noise`, from a
+    seeded generator). Records each argv; the calls (counted from 0) in `fail` end without a result."""
 
     def __init__(self, steps, noise=0.01, ttft_ms=100, seed=0, fail=()):
         self.steps, self.noise, self.ttft_ms, self.fail = steps, noise, ttft_ms, set(fail)
@@ -55,7 +55,7 @@ class FakeEngines:
             raise bench.EngineError("the engine exited with status 1 and no result")
         prompt = json.loads(open(arg(argv, "--prompt-file")).read())
         generate, trials, warmup = (int(arg(argv, n)) for n in ("--generate", "--trials", "--warmup"))
-        step = self.steps(call) * (1 + self.rng.gauss(0, self.noise))
+        step = self.steps(argv) * (1 + self.rng.gauss(0, self.noise))
         soliton = "--bundle" in argv
         out = []
         for i in range(warmup + trials):
@@ -100,8 +100,9 @@ def driver(tmp_path, monkeypatch):
 def run_bench(tmp_path, arms, runner, workload="W1-short", runs=3, **kw):
     kw.setdefault("environment", lambda: dict(ENV))
     kw.setdefault("guard", bench.MemoryGuard(Readings()))
+    kw.setdefault("sleep", lambda s: None)
     return bench.benchmark(arms, [workload], runs=runs, root=tmp_path / "results", log=lambda line: None,
-                           runner=runner, fingerprint=FINGERPRINT, sleep=lambda s: None, **kw)
+                           runner=runner, fingerprint=FINGERPRINT, **kw)
 
 
 def results_of(run):
@@ -110,15 +111,19 @@ def results_of(run):
 
 
 def test_arms_take_turns_and_each_round_draws_one_prompt_for_both(tmp_path):
-    engines = FakeEngines(lambda call: 10.0)
+    engines = FakeEngines(lambda argv: 10.0)
     run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], engines)
     recs, _ = results_of(run)
     plan = recs[1]
-    assert [e["arm"] for e in plan["entries"]] == ["mlx/gpu", "soliton/coreml/ne"] * 3
+    # each round's first arm alternates, so that drift and first-run effects fall on both
+    assert [e["arm"] for e in plan["entries"]] == ["mlx/gpu", "soliton/coreml/ne", "soliton/coreml/ne", "mlx/gpu",
+                                                   "mlx/gpu", "soliton/coreml/ne"]
     assert [e["seed"] for e in plan["entries"]] == [0, 0, 1, 1, 2, 2]
     assert [a["role"] for a in plan["arms"]] == ["baseline", "candidate"] and plan["interleave"] is True
     prompts = [arg(argv, "--prompt-file") for argv in engines.calls]
     assert prompts[0] == prompts[1] != prompts[2] == prompts[3]
+    # one driver serves every run
+    assert {argv[0] for argv in engines.calls if "--bundle" in argv} == {str(tmp_path / "soliton-bench-driver")}
     assert json.loads(open(prompts[0]).read()) == workloads.prompt_tokens(0, 512, 1024)
     # the driver runs the bundle at the smallest bucket that holds 512 + 128 - 1 positions
     assert arg(engines.calls[1], "--capacity") == "2048" and arg(engines.calls[1], "--units") == "cpuAndNeuralEngine"
@@ -127,7 +132,7 @@ def test_arms_take_turns_and_each_round_draws_one_prompt_for_both(tmp_path):
 
 
 def test_every_trial_is_a_sample_and_each_metric_a_result(tmp_path):
-    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda call: 10.0, noise=0))
+    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0, noise=0))
     recs, results = results_of(run)
     w = workloads.WORKLOADS["W1-short"]
     samples = [r for r in recs if r["kind"] == "sample"]
@@ -142,6 +147,13 @@ def test_every_trial_is_a_sample_and_each_metric_a_result(tmp_path):
     assert decode["n_runs"] == 3 and decode["mean"] == pytest.approx(100)
     assert results[("mlx/gpu", "ttft_ms")]["mean"] == pytest.approx(100)
     assert results[("soliton/coreml/ne", "wired_growth_gb")]["mean"] == pytest.approx(16 * 2**30 / 1e9)
+    # memory_gb: a bundle engine's footprint plus its wired growth, mlx/gpu's footprint (which holds its weights)
+    assert results[("soliton/coreml/ne", "memory_gb")]["mean"] == pytest.approx(19 * 2**30 / 1e9)
+    assert results[("mlx/gpu", "memory_gb")]["mean"] == pytest.approx(3 * 2**30 / 1e9)
+    assert results[("soliton/coreml/ne", "memory_gb")]["comparison"]["ratio"] == pytest.approx(19 / 3)
+    # an engine's own memory measures are not compared across engine families
+    assert "comparison" not in results[("soliton/coreml/ne", "peak_footprint_gb")]
+    assert "comparison" not in results[("soliton/coreml/ne", "wired_growth_gb")]
     assert results[("soliton/coreml/ne", "load_ms")]["mean"] == pytest.approx(7)
     assert "comparison" not in results[("mlx/gpu", "decode_tok_s")]
     assert decode["comparison"]["baseline"] == "mlx/gpu" and decode["comparison"]["ratio"] == pytest.approx(1)
@@ -153,7 +165,7 @@ def test_every_trial_is_a_sample_and_each_metric_a_result(tmp_path):
 def test_an_aa_comparison_lands_within_noise(tmp_path):
     """Two arms of one engine, one distribution of steps (1% noise): within the noise for every metric."""
     arms = [ne_arm(tmp_path, "soliton/coreml/ne", "baseline"), ne_arm(tmp_path, "soliton/coreml/ne#2")]
-    run, _ = run_bench(tmp_path, arms, FakeEngines(lambda call: 220.0, seed=1), runs=5)
+    run, _ = run_bench(tmp_path, arms, FakeEngines(lambda argv: 220.0, seed=1), runs=5)
     _, results = results_of(run)
     verdicts = {m: r["comparison"]["verdict"] for (a, m), r in results.items() if a == "soliton/coreml/ne#2"}
     assert verdicts["decode_tok_s"] == "within_noise" and set(verdicts.values()) == {"within_noise"}
@@ -163,8 +175,10 @@ def test_an_aa_comparison_lands_within_noise(tmp_path):
 def test_an_injected_10_percent_shift_is_detected(tmp_path, shift, verdict):
     """The candidate's steps 10% shorter (or longer) than the baseline's, 1% noise: better (or worse); TTFT, unshifted,
     stays within noise."""
-    arms = [ne_arm(tmp_path, "soliton/coreml/ne", "baseline"), ne_arm(tmp_path, "soliton/coreml/ne#2")]
-    engines = FakeEngines(lambda call: 220.0 * (shift if call % 2 else 1.0), seed=2)
+    base = ne_arm(tmp_path, "soliton/coreml/ne", "baseline")
+    arms = [base, bench.bundle_arm("soliton/coreml/ne", base.bundle, "fake.soliton", "soliton/coreml/ne#2",
+                                   "candidate", kv_buffers="host")]  # the candidate's runs: the ones with --kv host
+    engines = FakeEngines(lambda argv: 220.0 * (shift if arg(argv, "--kv") == "host" else 1.0), seed=2)
     run, _ = run_bench(tmp_path, arms, engines, runs=3)
     _, results = results_of(run)
     decode = results[("soliton/coreml/ne#2", "decode_tok_s")]["comparison"]
@@ -175,7 +189,7 @@ def test_an_injected_10_percent_shift_is_detected(tmp_path, shift, verdict):
 
 def test_success_bars_are_declared_in_the_plan_and_judged(tmp_path):
     arms = [mlx_arm(tmp_path), ne_arm(tmp_path)]
-    engines = FakeEngines(lambda call: 10.0 if call % 2 == 0 else 16.0, noise=0.005)
+    engines = FakeEngines(lambda argv: 16.0 if "--bundle" in argv else 10.0, noise=0.005)
     bars = [("W1-short", "decode_tok_s", 0.55), ("W1-short", "ttft_ms", 1.0)]
     run, _ = run_bench(tmp_path, arms, engines, success_bars=bars)
     recs, results = results_of(run)
@@ -200,23 +214,26 @@ def test_the_same_inputs_expand_to_the_same_plan(tmp_path):
                                                      ("soliton/coreml/ne", 1)]
     with_energy = bench.plan(arms, w, 3, 0, energy_runs=True)
     assert [e.get("energy", False) for e in with_energy["entries"][:4]] == [False, False, True, True]
+    # runs with powermetrics beside them are diagnostic: they score energy alone
+    assert [e["run_kind"] for e in with_energy["entries"][:4]] == ["scored", "scored", "diagnostic", "diagnostic"]
     records.validate({**with_energy, "run_id": "0" * 16, "seq": 1})
 
 
 def test_a_failed_run_is_an_error_record_and_the_bench_goes_on(tmp_path):
-    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda c: 10.0, fail={2}))
+    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0, fail={2}))
     recs, results = results_of(run)
     errors = [r for r in recs if r["kind"] == "error"]
     assert [(e["plan_index"], e["error"]) for e in errors] == [(2, "runtime_error")]
-    assert results[("mlx/gpu", "decode_tok_s")]["n_runs"] == 2
-    assert results[("soliton/coreml/ne", "decode_tok_s")]["n_runs"] == 3
+    assert recs[1]["entries"][2]["arm"] == "soliton/coreml/ne"  # round 1 starts with the candidate
+    assert results[("mlx/gpu", "decode_tok_s")]["n_runs"] == 3
+    assert results[("soliton/coreml/ne", "decode_tok_s")]["n_runs"] == 2
 
 
 def test_a_scored_bench_of_a_bundle_needs_the_release_driver(tmp_path):
     debug = {**ENV, "driver_build": "debug"}
     with pytest.raises(bench.BenchError, match="release driver"):
-        run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda c: 10.0), environment=lambda: debug)
-    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda c: 10.0), environment=lambda: debug,
+        run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), environment=lambda: debug)
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), environment=lambda: debug,
                        run_kind="diagnostic")
     recs, _ = results_of(run)
     assert recs[0]["run_kind"] == "diagnostic"
@@ -224,7 +241,7 @@ def test_a_scored_bench_of_a_bundle_needs_the_release_driver(tmp_path):
 
 
 def test_a_workload_that_passes_the_kv_capacity_is_refused_before_anything_runs(tmp_path):
-    engines = FakeEngines(lambda c: 10.0)
+    engines = FakeEngines(lambda argv: 10.0)
     with pytest.raises(bench.BenchError, match="largest KV bucket"):
         run_bench(tmp_path, [ne_arm(tmp_path, buckets=(256,))], engines)
     assert engines.calls == [] and not (tmp_path / "results").exists()
@@ -269,7 +286,7 @@ def test_run_engine_reads_the_result_line_from_the_log(tmp_path):
 
 def test_samples_are_kept_without_a_footprint(tmp_path):
     def runner(argv, log_path, timeout_s, guard):
-        return {**FakeEngines(lambda c: 10.0)(argv, log_path, timeout_s, guard), "phys_footprint_peak_bytes": None}
+        return {**FakeEngines(lambda argv: 10.0)(argv, log_path, timeout_s, guard), "phys_footprint_peak_bytes": None}
 
     run, _ = run_bench(tmp_path, [mlx_arm(tmp_path, role="candidate")], runner, runs=1)
     recs, results = results_of(run)
@@ -280,7 +297,7 @@ def test_samples_are_kept_without_a_footprint(tmp_path):
 
 def test_energy_without_root_is_recorded_as_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(energy, "command_prefix", lambda: None)
-    engines = FakeEngines(lambda c: 10.0)
+    engines = FakeEngines(lambda argv: 10.0)
     run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], engines, energy_runs=True, runs=1)
     recs, _ = results_of(run)
     assert [r["error"] for r in recs if r["kind"] == "error"] == ["requirement_not_met"]
@@ -329,3 +346,182 @@ def test_the_memory_guard_skips_a_failed_reading_but_not_three(tmp_path):
     guard = bench.MemoryGuard(Failing())
     assert guard.check() is None and guard.check() is None
     assert guard.check().startswith("the memory guard cannot read the machine's memory")
+
+
+# --- the review's findings (step 1.10): each test fails without its fix
+
+
+def test_the_guards_streaks_start_again_with_each_run():
+    """Two critical readings at one run's end and one at the next run's start are not three in a row."""
+    guard = bench.MemoryGuard(Readings(pressure=[4, 4, 4]))
+    guard.baseline()
+    assert guard.check() is None and guard.check() is None
+    guard.baseline()
+    assert guard.check() is None
+
+
+def test_a_failed_wired_reading_before_a_run_costs_only_that_runs_wired_growth(tmp_path):
+    class NoWired(Readings):
+        def wired_bytes(self):
+            raise hardware.HardwareError("`vm_stat` failed")
+
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=1,
+                       guard=bench.MemoryGuard(NoWired()))
+    recs, results = results_of(run)
+    samples = [r for r in recs if r["kind"] == "sample"]
+    assert len(samples) == 4 and not any("wired_growth_bytes" in s for s in samples)
+    assert ("soliton/coreml/ne", "decode_tok_s") in results and not [r for r in recs if r["kind"] == "error"]
+
+
+def test_a_thermal_state_that_cannot_be_read_is_an_error_record_and_the_bench_goes_on(tmp_path):
+    calls = {"n": 0}
+
+    def environment():
+        calls["n"] += 1
+        if 2 <= calls["n"] <= 4:  # the first run's three readings before it (the first call checks the build)
+            raise hardware.HardwareError("the driver is being rebuilt")
+        return dict(ENV)
+
+    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=1,
+                       environment=environment)
+    recs, results = results_of(run)
+    errors = [r for r in recs if r["kind"] == "error"]
+    assert [(e["plan_index"], e["message"][:31]) for e in errors] == [(0, "before the run: the thermal sta")]
+    assert results[("soliton/coreml/ne", "decode_tok_s")]["n_runs"] == 1
+
+
+def test_an_output_that_makes_no_valid_sample_is_an_error_record_and_the_bench_goes_on(tmp_path):
+    engines = FakeEngines(lambda argv: 10.0)
+
+    def runner(argv, log_path, timeout_s, guard):
+        result = engines(argv, log_path, timeout_s, guard)
+        if len(engines.calls) == 1:
+            result["trials"][2]["token_times_ns"] = []  # a trial without tokens
+        return result
+
+    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], runner, runs=2)
+    recs, results = results_of(run)
+    errors = [r for r in recs if r["kind"] == "error"]
+    assert [e["plan_index"] for e in errors] == [0] and "valid samples" in errors[0]["message"]
+    assert results[("mlx/gpu", "decode_tok_s")]["n_runs"] == 1
+    assert results[("soliton/coreml/ne", "decode_tok_s")]["n_runs"] == 2
+
+
+def test_a_runs_samples_are_kept_when_its_statistics_fail(tmp_path):
+    def runner(argv, log_path, timeout_s, guard):
+        result = FakeEngines(lambda argv: 10.0)(argv, log_path, timeout_s, guard)
+        for trial in result["trials"]:
+            trial["warmup"] = True  # no measured trial
+        return result
+
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], runner, runs=1)
+    recs, results = results_of(run)
+    assert len([r for r in recs if r["kind"] == "sample"]) == 4
+    assert [r["message"] for r in recs if r["kind"] == "error"] == ["the run's statistics: the run has no measured "
+                                                                    "trial"]
+    assert results == {}
+
+
+def test_results_are_written_as_each_operating_point_finishes(tmp_path, monkeypatch):
+    """W3's first two operating points' results are in the store before the memory guard stops a run of the third."""
+    monkeypatch.setattr(bench, "GUARD_INTERVAL_S", 0.05)
+    engines = FakeEngines(lambda argv: 10.0)
+
+    class CriticalLater(Readings):
+        def memory_pressure(self):  # critical from the guard's first reading on (only run 4 lasts long enough)
+            return 4
+
+    def runner(argv, log_path, timeout_s, guard):
+        if len(engines.calls) == 4:
+            engines.calls.append(argv)
+            return bench.run_engine([sys.executable, "-c", "import time; time.sleep(60)"], log_path, timeout_s, guard)
+        return engines(argv, log_path, timeout_s, guard)
+
+    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path, buckets=(4096,))], runner, workload="W3",
+                       runs=1, guard=bench.MemoryGuard(CriticalLater()))
+    recs, _ = results_of(run)
+    stop = next(i for i, r in enumerate(recs) if r["kind"] == "error")
+    before = {(r["operating_point"]["prompt_tokens"], r["operating_point"]["generate_tokens"])
+              for r in recs[:stop] if r["kind"] == "result"}
+    assert before == {(64, 128), (64, 512)} and recs[stop]["plan_index"] == 4
+    assert [r["kind"] for r in recs[stop:stop + 2]] == ["error", "partial"] and len(engines.calls) == 5
+    assert recs[stop + 1]["completed"] == 4
+
+
+def test_an_interrupt_during_the_idle_lead_stops_powermetrics(tmp_path):
+    fake = tmp_path / "powermetrics"
+    fake.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(600)\n")
+    fake.chmod(0o755)
+    started = []
+
+    def sleep(seconds):
+        started.extend(p for p in os.popen("/bin/ps -axo pid,command").read().splitlines() if str(fake) in p)
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=1, energy_runs=True,
+                  energy_prefix=[str(fake)], idle_s=5, sleep=sleep)
+    assert started  # powermetrics was running during the idle lead
+    left = [p for p in os.popen("/bin/ps -axo pid,command").read().splitlines() if str(fake) in p]
+    assert left == []
+    recs = store.Store(tmp_path / "results").read_run(store.Store(tmp_path / "results").run_ids()[0])
+    assert recs[-1]["kind"] == "partial"
+
+
+def test_terminations_raise_keyboard_interrupt_while_a_bench_runs():
+    import signal
+
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(KeyboardInterrupt), bench.terminations_interrupt():
+        os.kill(os.getpid(), signal.SIGTERM)
+        for _ in range(100):
+            pass
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_a_neural_engine_baseline_arm_carries_the_placement_verdict(tmp_path):
+    base = ne_arm(tmp_path, "soliton/coreml/ne", "baseline")
+    cpu = bench.bundle_arm("soliton/coreml/cpu", base.bundle, "fake.soliton", "soliton/coreml/cpu", "candidate")
+    hello = bench.hello([base, cpu], FINGERPRINT, "scored", False)
+    assert hello["engine"] == "soliton/coreml/cpu" and hello["placement_summary"]["verdict"] == "ne_planned"
+    assert bench.hello([cpu], FINGERPRINT, "scored", False)["placement_summary"] is None
+
+
+def args(**given):
+    defaults = {"bundle": None, "matrix": None, "checkpoint": None, "revision": None, "engine": None, "baseline": None,
+                "workload": None, "runs": None, "bar": [], "energy": False, "kv": "surface", "capacity": None,
+                "cooldown": None, "thermal_gate": None, "timeout": 3600.0, "seed": 0, "diagnostic": False}
+    import argparse
+    return argparse.Namespace(**{**defaults, **given})
+
+
+def checkpoint_dir(tmp_path):
+    folder = tmp_path / "ckpt"
+    folder.mkdir(exist_ok=True)
+    (folder / "config.json").write_text('{"vocab_size": 1024}')
+    return str(folder)
+
+
+@pytest.mark.parametrize("given, error", [
+    ({"seed": -1}, "--seed and --cooldown"), ({"cooldown": -5.0}, "--seed and --cooldown"),
+    ({"bar": ["decode_tok_s=inf"]}, "positive ratio"),
+    ({"bar": ["decode_tok_s=1", "W1-short:decode_tok_s=2"], "baseline": "mlx/gpu"}, "two success bars"),
+    ({"bar": ["W2:decode_tok_s=1"], "baseline": "mlx/gpu"}, "which this bench does not run"),
+])
+def test_the_command_line_refuses_what_the_plan_would_reject(tmp_path, given, error):
+    with pytest.raises(bench.BenchError, match=error):
+        bench.bench_inputs(args(checkpoint=checkpoint_dir(tmp_path), **given))
+
+
+def test_a_matrix_refuses_the_settings_it_sets(tmp_path):
+    for given in ({"energy": True}, {"cooldown": 5.0}, {"thermal_gate": "fair"}):
+        with pytest.raises(bench.BenchError, match="--matrix sets"):
+            bench.bench_inputs(args(matrix=tmp_path / "m.yaml", **given))
+
+
+def test_a_bench_refuses_bad_bars_and_settings_before_writing_anything(tmp_path):
+    for kw in ({"success_bars": [("W2", "decode_tok_s", 1.0)]}, {"seed": -1},
+               {"success_bars": [("W1-short", "decode_tok_s", float("nan"))]}):
+        with pytest.raises(bench.BenchError):
+            run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), **kw)
+    assert not (tmp_path / "results").exists()

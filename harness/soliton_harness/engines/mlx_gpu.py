@@ -40,6 +40,10 @@ def run(path, prompt_ids, generate, trials, warmup):
             for token, _ in generate_step(prompt, model, max_tokens=generate):  # greedy: no sampler
                 times.append(time.perf_counter_ns() - begin)
                 tokens.append(token)
+            # generate_step starts the step after the last token before it yields that token; wait for it here, after
+            # the trial's last time, or the next trial's prefill queues behind it (mlx_lm.benchmark's generations each
+            # end in wired_limit's synchronize)
+            mx.synchronize(generation_stream)
             results.append({"warmup": trial < warmup, "token_times_ns": times, "wall_start_ns": wall,
                             "tokens": [int(t) for t in tokens]})
             mx.clear_cache()

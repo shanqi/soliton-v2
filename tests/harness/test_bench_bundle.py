@@ -45,7 +45,8 @@ def test_an_aa_bench_of_a_bundle_through_the_driver(tiny, tmp_path, capsys):
     hello, plan = recs[0], recs[1]
     assert hello["engine"] == "soliton/coreml/cpu" and hello["run_kind"] == "diagnostic"
     assert hello["placement_summary"] is None and hello["toolchain"]["runtime_abi"] == "1"
-    assert [e["arm"] for e in plan["entries"]] == ["soliton/coreml/cpu", "soliton/coreml/cpu#2"] * 3
+    a, b = "soliton/coreml/cpu", "soliton/coreml/cpu#2"
+    assert [e["arm"] for e in plan["entries"]] == [a, b, b, a, a, b]  # each round's first arm alternates
     assert not [r for r in recs if r["kind"] == "error"]
     samples = [r for r in recs if r["kind"] == "sample"]
     assert len(samples) == 6 * 4
@@ -72,7 +73,9 @@ def test_an_aa_bench_of_a_bundle_through_the_driver(tiny, tmp_path, capsys):
     results = {(r["arm"], r["metric"]): r for r in recs if r["kind"] == "result"}
     decode = results[("soliton/coreml/cpu#2", "decode_tok_s")]
     assert decode["n_runs"] == 3 and decode["comparison"]["baseline_arm"] == "soliton/coreml/cpu"
-    assert decode["comparison"]["verdict"] in ("within_noise", "better", "worse", "inconclusive")
+    # the verdict itself is the device A/A's to judge (EXP-0048); on a busy CPU it is not a fast-tier check
+    assert 0.75 < decode["comparison"]["ratio"] < 1.33
+    assert results[("soliton/coreml/cpu#2", "memory_gb")]["comparison"]["baseline_arm"] == "soliton/coreml/cpu"
 
 
 def test_a_matrix_names_the_bundle_its_engines_and_bars(tiny, tmp_path):
@@ -86,7 +89,7 @@ def test_a_matrix_names_the_bundle_its_engines_and_bars(tiny, tmp_path):
     assert names == ["W1-short"] and placement == []
     assert settings == {"runs": 3, "energy_runs": False, "cooldown_s": 5, "thermal_gate": "fair", "interleave": True,
                         "source": matrix.load(path)[1], "success_bars": [("W1-short", "decode_tok_s", 1.5)]}
-    with pytest.raises(bench.BenchError, match="--matrix takes no"):
+    with pytest.raises(bench.BenchError, match="--matrix sets"):
         bench.bench_inputs(cli("--matrix", path, "--workload", "W2"))
 
 

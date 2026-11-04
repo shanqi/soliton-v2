@@ -62,10 +62,10 @@ def peak_footprint(pid):
             raise HardwareError(f"`footprint` gave no peak footprint for process {pid}: {exc}") from None
 
 
-def driver_environment():
+def driver_environment(driver=None):
     """Thermal state, Low Power Mode, the Neural Engine core count and the driver's build configuration, as the bench
-    driver reports them."""
-    return json.loads(command(str(driver_path()), "env"))
+    driver (`driver`, else driver_path()) reports them."""
+    return json.loads(command(str(driver or driver_path()), "env"))
 
 
 def wired_bytes():

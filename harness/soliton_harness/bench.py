@@ -7,18 +7,19 @@ recorded, and each candidate judged against the baseline.
 
 The run plan, with its arms and each declared success bar, is written before anything is measured. Each plan entry
 is one run: its own engine process with one model loaded, its trials on a prompt the harness drew for that round,
-the same ids for every arm. The arms take turns in each round (baseline, candidate, baseline, candidate, ...), so
-drift falls on both. Every trial, warm-ups included, becomes a `sample` record; a run's statistic is the mean over
-its measured trials; each arm, workload, operating point and metric gets one `result` over the runs, and a
-candidate's results carry the verdict against the baseline (stats.compare) and, where one was declared, whether
-the success bar was met. A `mlx/gpu` arm on a bundle runs the checkpoint the bundle was converted from.
+the same ids for every arm. The arms take turns in each round, and the round's first arm alternates (A B, B A, A B,
+...), so that drift and a first run's effects fall on both. Every trial, warm-ups included, becomes a `sample`
+record; a run's statistic is the mean over its measured trials; each arm, workload, operating point and metric gets
+one `result` over the runs as soon as the operating point's runs are done, and a candidate's results carry the
+verdict against the baseline (stats.compare) and, where one was declared, whether the success bar was met. A
+`mlx/gpu` arm on a bundle runs the checkpoint the bundle was converted from.
 
 Nothing is attached to a scored run: the harness waits on the engine process and, every few seconds, reads the
 machine's memory (EXP-0036's guard: critical pressure at three readings in a row, swap growth over 6 GB, wired
 memory over 22.5 GB stop the bench) by spawning `sysctl` and `vm_stat` from this process, never the engine's. With
-`--energy`, each round also runs every arm once more with `powermetrics` beside it (root); those runs give the
-energy per token and nothing else. Each run's raw output and log are kept in the run's engine/ folder, its prompt in
-prompts/ and its power samples in energy/.
+`--energy`, each round also runs every arm once more with `powermetrics` beside it (root); those runs are labeled
+diagnostic and give the energy per token and nothing else. Each run's raw output and log are kept in the run's
+engine/ folder, its prompt in prompts/ and its power samples in energy/.
 """
 import contextlib
 import dataclasses
@@ -28,12 +29,13 @@ import json
 import math
 import pathlib
 import platform
+import signal
 import statistics
 import subprocess
 import sys
 import time
 
-from . import checkpoints, energy, hardware, matrix, stats, store, workloads
+from . import checkpoints, energy, hardware, matrix, records, stats, store, workloads
 from .engines import BUNDLE_ENGINES, CHECKPOINT_ENGINES, RESULT_PREFIX, soliton_coreml
 
 ENGINES = CHECKPOINT_ENGINES + BUNDLE_ENGINES
@@ -45,6 +47,8 @@ ENERGY_IDLE_S = 30.0
 CRITICAL, CRITICAL_STREAK = 4, 3
 SWAP_GROWTH_LIMIT = 6e9
 WIRED_LIMIT = 22.5e9
+# Each engine's own memory measures; across a bundle engine and mlx/gpu only `memory_gb` compares like with like.
+OWN_MEASURES = ("peak_footprint_gb", "wired_growth_gb")
 
 
 class EngineError(RuntimeError):
@@ -77,6 +81,10 @@ class Arm:
         if self.options:
             arm["options"] = dict(self.options)
         return arm
+
+
+def family(engine):
+    return "bundle" if engine in BUNDLE_ENGINES else "checkpoint"
 
 
 # --------------------------------------------------------------------------------------------------------- arms
@@ -140,19 +148,23 @@ def arms_for_checkpoint(checkpoint, revision=None, baseline=None, resolve=checkp
 
 def plan(arms, workload_list, runs, seed, *, run_kind="scored", energy_runs=False, cooldown_s=0.0, success_bars=(),
          source=None, interleave=True):
-    """The run plan: per workload and operating point, `runs` rounds of one run of each arm in turn (the baseline
-    first) and, with `energy_runs`, one energy run of each; without `interleave`, every run of an arm before the next
-    arm's. Round r draws its prompt with seed + r."""
+    """The run plan: per workload and operating point, `runs` rounds; in each, one run of each arm in turn, the
+    baseline first in even rounds and last in odd ones, and with `energy_runs` one energy run of each (labeled
+    diagnostic). Without `interleave`, every run of an arm comes before the next arm's. Round r draws its prompt with
+    seed + r."""
     entries = []
     kinds = (False, True) if energy_runs else (False,)
     for workload in workload_list:
         for prompt_tokens, generate in workload.points:
-            order = ([(r, e, arm) for r in range(runs) for e in kinds for arm in arms] if interleave else
-                     [(r, e, arm) for arm in arms for e in kinds for r in range(runs)])
+            if interleave:
+                order = [(r, e, arm) for r in range(runs) for e in kinds
+                         for arm in (arms if r % 2 == 0 else arms[::-1])]
+            else:
+                order = [(r, e, arm) for arm in arms for e in kinds for r in range(runs)]
             for r, energy_run, arm in order:
                 entry = {"index": len(entries), "engine": arm.engine, "model": arm.model, "workload": workload.name,
                          "operating_point": {"prompt_tokens": prompt_tokens, "generate_tokens": generate},
-                         "run_kind": run_kind, "arm": arm.label, "seed": seed + r}
+                         "run_kind": "diagnostic" if energy_run else run_kind, "arm": arm.label, "seed": seed + r}
                 if energy_run:
                     entry["energy"] = True
                 entries.append(entry)
@@ -164,6 +176,22 @@ def plan(arms, workload_list, runs, seed, *, run_kind="scored", energy_runs=Fals
     return {"kind": "plan", "matrix_sha256": "sha256:" + digest, "arms": [a.record() for a in arms],
             "entries": entries, "success_bars": bars, "interleave": interleave and len(arms) > 1,
             "cooldown_s": cooldown_s}
+
+
+def check_bars(success_bars, workload_names):
+    """Refuse a bar on an unknown metric, a workload the bench does not run, a ratio that is not a positive finite
+    number, or a second bar on one workload and metric."""
+    seen = set()
+    for workload, metric, ratio in success_bars:
+        if metric not in workloads.DIRECTIONS:
+            raise BenchError(f"a success bar on an unknown metric {metric}")
+        if workload not in workload_names:
+            raise BenchError(f"a success bar for {workload}, which this bench does not run")
+        if not (isinstance(ratio, int | float) and math.isfinite(ratio) and ratio > 0):
+            raise BenchError(f"a success bar's ratio is a positive finite number, not {ratio}")
+        if (workload, metric) in seen:
+            raise BenchError(f"two success bars for {workload} {metric}")
+        seen.add((workload, metric))
 
 
 def metric_list(energy_runs):
@@ -180,11 +208,13 @@ def hello(arms, fingerprint, run_kind, energy_runs):
             toolchain[name] = version(dist)
     if bundle is not None:
         toolchain["runtime_abi"] = str(soliton_coreml.ABI_VERSION)
-    placement = subject.bundle.placement if subject.engine == "soliton/coreml/ne" and subject.bundle else None
+    # one bundle per bench: its placement verdict labels every arm that runs it on the Neural Engine
+    on_ne = next((a.bundle for a in arms if a.engine == "soliton/coreml/ne" and a.bundle is not None), None)
     return {"kind": "hello", "format": "soliton-record", "format_version": 1, "harness": version("soliton-harness"),
             "run_kind": run_kind, "engine": subject.engine, "bundle_hash": bundle.content_hash if bundle else None,
             "metrics": [{"name": n, "unit": u, "direction": d} for n, u, d in metric_list(energy_runs)],
-            "fingerprint": fingerprint, "toolchain": toolchain, "placement_summary": placement}
+            "fingerprint": fingerprint, "toolchain": toolchain,
+            "placement_summary": on_ne.placement if on_ne is not None else None}
 
 
 # ---------------------------------------------------------------------------------------------- running a run
@@ -193,7 +223,8 @@ def hello(arms, fingerprint, run_kind, energy_runs):
 class MemoryGuard:
     """EXP-0036's memory checks, read from this process while an engine process runs: critical pressure at
     CRITICAL_STREAK readings in a row, swap growth over SWAP_GROWTH_LIMIT since the bench began, or wired memory over
-    WIRED_LIMIT stops the bench. It also keeps each run's peak wired memory."""
+    WIRED_LIMIT stops the bench. A reading that fails is skipped, but three failures in a row stop the bench, since
+    the guard is then blind. It also keeps each run's peak wired memory."""
 
     def __init__(self, readings=hardware):
         self.readings = readings
@@ -201,14 +232,19 @@ class MemoryGuard:
         self.streak, self.run_peak, self.failures = 0, 0, 0
 
     def baseline(self):
-        """Wired memory before a run starts; the run's peak starts from it."""
-        wired = self.readings.wired_bytes()
+        """Wired memory before a run starts (None if it cannot be read); the run's peak starts from it, and the
+        streaks start again, since readings in another run are not in a row with this one's."""
+        self.streak = self.failures = 0
+        try:
+            wired = self.readings.wired_bytes()
+        except hardware.HardwareError:
+            self.run_peak = 0
+            return None
         self.run_peak = wired
         return wired
 
     def check(self):
-        """None, or why the bench must stop. A reading that fails is skipped; three failures in a row stop the bench,
-        since the guard is then blind."""
+        """None, or why the bench must stop."""
         try:
             level, swap, wired = (self.readings.memory_pressure(), self.readings.swap_used_bytes(),
                                   self.readings.wired_bytes())
@@ -238,9 +274,11 @@ def stop_process(proc):
 
 
 def run_engine(argv, log_path, timeout_s=TIMEOUT_S, guard=None):
-    """Run one engine process, its standard output and error into `log_path`; returns its result (the last line
-    after RESULT_PREFIX). The process is spawned by posix_spawn (an absolute path, close_fds=False)."""
+    """Run one engine process, its argv and then its standard output and error in `log_path`; returns its result
+    (the last line after RESULT_PREFIX). The process is spawned by posix_spawn (an absolute path, close_fds=False)."""
     with open(log_path, "w", encoding="utf-8") as log:
+        log.write("# " + " ".join(argv) + "\n")
+        log.flush()
         proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, close_fds=False)
         deadline = time.monotonic() + timeout_s
         try:
@@ -267,7 +305,7 @@ def run_engine(argv, log_path, timeout_s=TIMEOUT_S, guard=None):
     raise EngineError(f"the engine exited with status {proc.returncode} and no result: {text.strip()[-400:]}")
 
 
-def engine_command(arm, point, workload, prompt_file):
+def engine_command(arm, point, workload, prompt_file, driver=None):
     """The argv of one run of `arm` at operating point `point` = (prompt tokens, generated tokens)."""
     if arm.engine == "mlx/gpu":
         return [sys.executable, "-m", "soliton_harness.engines.mlx_gpu", "--checkpoint", str(arm.path.absolute()),
@@ -275,22 +313,38 @@ def engine_command(arm, point, workload, prompt_file):
                 "--trials", str(workload.trials), "--warmup", str(workload.warmup)]
     options = dict(arm.options)
     return soliton_coreml.command(arm.engine, arm.bundle, point, workload, prompt_file,
-                                  kv_buffers=options.get("kv_buffers", "surface"), capacity=options.get("capacity"))
+                                  kv_buffers=options.get("kv_buffers", "surface"), capacity=options.get("capacity"),
+                                  driver=driver)
 
 
 def thermal_rank(state):
     return THERMAL_ORDER.index(state) if state in THERMAL_ORDER else len(THERMAL_ORDER)
 
 
+def thermal_state(environment, sleep, attempts=3, step_s=5):
+    """The machine's thermal state, read up to `attempts` times; raises BenchError when it cannot be read."""
+    for attempt in range(attempts):
+        try:
+            state = environment()["thermal_state"]
+            if state in THERMAL_ORDER:
+                return state
+            problem = f"an unknown thermal state {state!r}"
+        except (hardware.HardwareError, ValueError, KeyError, TypeError) as exc:
+            problem = str(exc) or type(exc).__name__
+        if attempt + 1 < attempts:
+            sleep(step_s)
+    raise BenchError(f"the thermal state cannot be read: {problem}")
+
+
 def wait_for_thermal(gate, environment, log, sleep, max_wait_s=THERMAL_WAIT_S, step_s=15):
     """Wait until the thermal state is at or below `gate` (at most `max_wait_s`); returns the state."""
-    state, waited = environment()["thermal_state"], 0
+    state, waited = thermal_state(environment, sleep), 0
     while gate is not None and thermal_rank(state) > thermal_rank(gate) and waited < max_wait_s:
         if waited == 0:
             log(f"    thermal state {state}, above {gate}: waiting")
         sleep(step_s)
         waited += step_s
-        state = environment()["thermal_state"]
+        state = thermal_state(environment, sleep)
     return state
 
 
@@ -306,24 +360,26 @@ class Context:
     timeout_s: float
     idle_s: float
     interval_ms: int
+    driver: pathlib.Path | None
 
 
 def measured_run(ctx, entry, arm, workload, point, prompt_file):
-    """Run one plan entry; returns (result, wired growth in bytes or None, energy fields per trial or None)."""
-    argv = engine_command(arm, point, workload, prompt_file)
+    """Run one plan entry; returns (result, wired growth in bytes or None, the energy capture or None, when the
+    engine process started on the wall clock)."""
+    argv = engine_command(arm, point, workload, prompt_file, ctx.driver)
     log_path = ctx.run.path / "engine" / f"{entry['index']:03d}.log"
     wired_before = ctx.guard.baseline() if ctx.guard is not None else None
     capture = None
-    if entry.get("energy"):
-        capture = energy.Capture(ctx.energy_prefix, ctx.run.path / "energy" / f"{entry['index']:03d}.plist",
-                                 ctx.interval_ms).start()
-        ctx.sleep(ctx.idle_s)
-    started_ns = time.time_ns()
     try:
+        if entry.get("energy"):
+            capture = energy.Capture(ctx.energy_prefix, ctx.run.path / "energy" / f"{entry['index']:03d}.plist",
+                                     ctx.interval_ms).start()
+            ctx.sleep(ctx.idle_s)
+        started_ns = time.time_ns()
         result = ctx.runner(argv, log_path, ctx.timeout_s, ctx.guard)
     finally:
         if capture is not None:
-            capture.stop()
+            capture.stop()  # never raises, so it cannot hide why the run ended
     wired = None
     if wired_before is not None:
         readings = [ctx.guard.run_peak]
@@ -331,15 +387,16 @@ def measured_run(ctx, entry, arm, workload, point, prompt_file):
         if own:
             readings += [own["after_load"], *own["trial_ends"]]
         wired = max(0, max(readings) - wired_before)
-    trial_energy = None
-    if capture is not None:
-        samples = energy.read_samples(capture.path, capture.launch_wall_ns)
-        # the idle lead without its first and last second: powermetrics' start-up, and the samples' placement, which
-        # is only as good as that start-up's length
-        idle, _ = energy.idle_power(samples, until_ns=started_ns - int(1e9), after_ns=capture.launch_wall_ns + int(1e9))
-        trial_energy = [energy.trial_energy(samples, idle, t["wall_start_ns"], t["token_times_ns"])
-                        for t in result["trials"]]
-    return result, wired, trial_energy
+    return result, wired, capture, started_ns
+
+
+def run_energy(capture, started_ns, result):
+    """Each trial's `energy` field (None for a one-token trial) from a capture beside the run."""
+    samples = energy.read_samples(capture.path, capture.launch_wall_ns)
+    # the idle lead without its first and last second: powermetrics' start-up, and the samples' placement, which
+    # is only as good as that start-up's length
+    idle, _ = energy.idle_power(samples, until_ns=started_ns - int(1e9), after_ns=capture.launch_wall_ns + int(1e9))
+    return [energy.trial_energy(samples, idle, t["wall_start_ns"], t["token_times_ns"]) for t in result["trials"]]
 
 
 def write_samples(run, entry, arm, result, wired, trial_energy, thermal):
@@ -365,9 +422,11 @@ def write_samples(run, entry, arm, result, wired, trial_energy, thermal):
         run.write(sample)
 
 
-def run_statistics(entry, result, wired, trial_energy):
-    """A run's statistic per metric: the mean over its measured trials, and its load and memory; an energy run's
-    only statistic is its energy per token."""
+def run_statistics(entry, arm, result, wired, trial_energy):
+    """A run's statistic per metric: the mean over its measured trials, its load and its memory; an energy run's
+    only statistic is its energy per token. `memory_gb` is the measure that compares engines (ADR-031): a bundle
+    engine's peak footprint plus its wired growth (the Neural Engine's copies of the weights are wired, outside the
+    footprint), mlx/gpu's peak footprint (which holds its GPU buffers)."""
     prompt_tokens = entry["operating_point"]["prompt_tokens"]
     measured = [i for i, t in enumerate(result["trials"]) if not t["warmup"]]
     if not measured:
@@ -378,18 +437,26 @@ def run_statistics(entry, result, wired, trial_energy):
     per_trial = [workloads.trial_metrics(result["trials"][i]["token_times_ns"], prompt_tokens) for i in measured]
     out = {m: statistics.fmean(t[m] for t in per_trial) for m in per_trial[0] if all(m in t for t in per_trial)}
     out["load_ms"] = result["load_ns"] / 1e6
-    if result.get("phys_footprint_peak_bytes"):
-        out["peak_footprint_gb"] = result["phys_footprint_peak_bytes"] / 1e9
+    footprint = result.get("phys_footprint_peak_bytes")
+    if footprint:
+        out["peak_footprint_gb"] = footprint / 1e9
     if wired:
         out["wired_growth_gb"] = wired / 1e9
+    if footprint and family(arm.engine) == "checkpoint":
+        out["memory_gb"] = footprint / 1e9
+    elif footprint and wired is not None:
+        out["memory_gb"] = (footprint + wired) / 1e9
     return out
 
 
-def write_results(run, arms, cells, bars, metrics):
-    """One result per arm, workload, operating point and metric; a candidate's carries the baseline comparison."""
+def write_results(run, arms, cells, bars, metrics, keys=None):
+    """One result per arm, workload, operating point and metric (for the cells in `keys`, or all); a candidate's
+    carries the baseline comparison, except for an engine's own memory measures against another engine family."""
     baseline = next((a for a in arms if a.role == "baseline"), None)
     written = []
     for (label, workload, point), runs in cells.items():
+        if keys is not None and (workload, point) not in keys:
+            continue
         arm = next(a for a in arms if a.label == label)
         for metric, unit, direction in metrics:
             values = [r[metric] for r in runs if metric in r]
@@ -398,7 +465,9 @@ def write_results(run, arms, cells, bars, metrics):
             record = {"kind": "result", "engine": arm.engine, "workload": workload,
                       "operating_point": {"prompt_tokens": point[0], "generate_tokens": point[1]}, "metric": metric,
                       "unit": unit, **stats.summarize(values), "arm": arm.label}
-            base_runs = cells.get((baseline.label, workload, point), []) if baseline and arm is not baseline else []
+            comparable = baseline is not None and arm is not baseline and (
+                metric not in OWN_MEASURES or family(arm.engine) == family(baseline.engine))
+            base_runs = cells.get((baseline.label, workload, point), []) if comparable else []
             base_values = [r[metric] for r in base_runs if metric in r]
             if base_values and all(v > 0 for v in base_values):
                 c = stats.compare(base_values, values, direction=direction,
@@ -419,23 +488,20 @@ def write_results(run, arms, cells, bars, metrics):
 
 
 def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results", log=print, runner=run_engine,
-              fingerprint=None, environment=hardware.driver_environment, guard=None, energy_runs=False,
-              energy_prefix=None, cooldown_s=0.0, thermal_gate=None, success_bars=(), run_kind="scored",
-              timeout_s=TIMEOUT_S, idle_s=ENERGY_IDLE_S, interval_ms=200, sleep=time.sleep, source=None,
-              interleave=True):
+              fingerprint=None, environment=None, guard=None, energy_runs=False, energy_prefix=None, cooldown_s=0.0,
+              thermal_gate=None, success_bars=(), run_kind="scored", timeout_s=TIMEOUT_S, idle_s=ENERGY_IDLE_S,
+              interval_ms=200, sleep=time.sleep, source=None, interleave=True, driver=None):
     """Plan and run a bench over `arms`; returns (the run, the result records written).
 
-    `energy_runs` asks for energy runs; without a way to run powermetrics as root (`energy_prefix`, by default
-    energy.command_prefix()) the plan has none and an error record says why."""
+    The bench driver is found once (`driver`, else hardware.driver_path()) and serves every run and every thermal
+    reading (`environment`, by default the driver's `env`). `energy_runs` asks for energy runs; without a way to run
+    powermetrics as root (`energy_prefix`, by default energy.command_prefix()) the plan has none and an error record
+    says why."""
     workload_list = [workloads.WORKLOADS[name] for name in workload_names]
     runs = runs or max(w.runs for w in workload_list)
-    if runs < 1:
-        raise BenchError("a bench needs at least one run per arm")
-    unavailable = None
-    if energy_runs:
-        energy_prefix = energy_prefix if energy_prefix is not None else energy.command_prefix()
-        if energy_prefix is None:
-            energy_runs, unavailable = False, energy.UNAVAILABLE
+    if runs < 1 or seed < 0 or cooldown_s < 0 or not timeout_s > 0:
+        raise BenchError("a bench needs at least one run per arm, a seed and cooldown of at least 0 and a timeout")
+    check_bars(success_bars, workload_names)
     for workload in workload_list:
         for prompt_tokens, generate in workload.points:
             for arm in arms:
@@ -445,69 +511,122 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
                                                     dict(arm.options).get("capacity"))
                     except soliton_coreml.BundleRefused as exc:
                         raise BenchError(f"{workload.name} on {arm.model}: {exc}") from None
+    driver = pathlib.Path(driver) if driver is not None else hardware.driver_path()
+    if environment is None:
+        def environment():
+            return hardware.driver_environment(driver)
     driver_build = environment().get("driver_build")
     if run_kind == "scored" and driver_build != "release" and any(a.engine in BUNDLE_ENGINES for a in arms):
         raise BenchError("a scored run of a bundle needs the release driver (`swift build -c release --package-path "
                          "harness/driver`, or $SOLITON_DRIVER): a debug build's host work is slower. --diagnostic runs "
                          f"it anyway, every result labeled diagnostic (this driver: {driver_build or 'unknown'} build)")
+    unavailable = None
+    if energy_runs:
+        energy_prefix = energy_prefix if energy_prefix is not None else energy.command_prefix()
+        if energy_prefix is None:
+            energy_runs, unavailable = False, energy.UNAVAILABLE
     run_plan = plan(arms, workload_list, runs, seed, run_kind=run_kind, energy_runs=energy_runs,
                     cooldown_s=cooldown_s, success_bars=success_bars, source=source, interleave=interleave)
     run = store.Store(root).create_run(hello(arms, fingerprint or hardware.fingerprint(), run_kind, energy_runs),
                                        run_plan)
     for folder in ("engine", "prompts") + (("energy",) if energy_runs else ()):
         (run.path / folder).mkdir()
-    ctx = Context(run, log, runner, guard, energy_prefix, sleep, timeout_s, idle_s, interval_ms)
+    ctx = Context(run, log, runner, guard, energy_prefix, sleep, timeout_s, idle_s, interval_ms, driver)
     by_label = {a.label: a for a in arms}
     vocab = min(a.vocab for a in arms)
     bars = {(w, m): r for w, m, r in success_bars}
-    cells, completed = {}, 0
+    metrics = metric_list(energy_runs)
+    cells, done, results = {}, set(), []
+    entries = run_plan["entries"]
+    last_of_cell = {}
+    for entry in entries:
+        op = entry["operating_point"]
+        last_of_cell[(entry["workload"], (op["prompt_tokens"], op["generate_tokens"]))] = entry["index"]
+
+    def error(entry, kind, message):
+        run.write({"kind": "error", **({"plan_index": entry["index"]} if entry else {}), "error": kind,
+                   "message": (message or kind)[:500]})
+        log(f"    {kind}: {message[:200]}")
+
+    def finish(keys=None):
+        todo = {k for k in last_of_cell if k not in done} if keys is None else set(keys) - done
+        results.extend(write_results(run, arms, cells, bars, metrics, keys=todo))
+        done.update(todo)
+
+    completed, entry = 0, None
     with run:
         if unavailable:
-            run.write({"kind": "error", "error": "requirement_not_met", "message": unavailable})
-            log(f"  {unavailable}")
+            error(None, "requirement_not_met", unavailable)
         try:
-            for entry in run_plan["entries"]:
+            for entry in entries:
                 arm, workload = by_label[entry["arm"]], workloads.WORKLOADS[entry["workload"]]
                 op = entry["operating_point"]
                 point = (op["prompt_tokens"], op["generate_tokens"])
-                prompt_file = run.path / "prompts" / f"{entry['seed']}-{point[0]}.json"
-                if not prompt_file.exists():
-                    prompt_file.write_text(json.dumps(workloads.prompt_tokens(entry["seed"], point[0], vocab)) + "\n")
-                if completed and cooldown_s:
-                    sleep(cooldown_s)
-                before = wait_for_thermal(thermal_gate, environment, log, sleep)
-                log(f"  run {entry['index']}: {arm.label}{' (energy)' if entry.get('energy') else ''}, "
-                    f"{entry['workload']} {point[0]}/{point[1]}")
+                cell = (entry["workload"], point)
                 try:
-                    result, wired, trial_energy = measured_run(ctx, entry, arm, workload, point, prompt_file)
-                    statistic = run_statistics(entry, result, wired, trial_energy)
-                except (EngineError, subprocess.TimeoutExpired, energy.EnergyError, OSError, ValueError,
-                        KeyError) as exc:
-                    kind = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "runtime_error"
-                    run.write({"kind": "error", "plan_index": entry["index"], "error": kind,
-                               "message": (str(exc) or type(exc).__name__)[:500]})
-                    log(f"    {kind}: {str(exc)[:200]}")
+                    one_run(ctx, entry, arm, workload, point, cells, vocab, cooldown_s if completed else 0,
+                            thermal_gate, environment, error)
+                finally:
                     completed += 1
-                    continue
-                thermal = {"start": before, "end": environment()["thermal_state"]}
-                (run.path / "engine" / f"{entry['index']:03d}.json").write_text(json.dumps(result) + "\n")
-                write_samples(run, entry, arm, result, wired, trial_energy, thermal)
-                cells.setdefault((arm.label, entry["workload"], point), []).append(statistic)
-                completed += 1
-                log("    " + ", ".join(f"{m} {v:.4g}" for m, v in statistic.items()))
+                    if last_of_cell[cell] == entry["index"]:
+                        finish([cell])
         except GuardStop as exc:
-            run.write({"kind": "error", "plan_index": entry["index"], "error": "runtime_error",
-                       "message": f"memory guard: {exc}"})
-            run.write({"kind": "partial", "plan_index": entry["index"], "completed": completed,
-                       "message": f"stopped by the memory guard after {completed} of {len(run_plan['entries'])} "
-                                  f"runs: {exc}"})
+            error(entry, "runtime_error", f"memory guard: {exc}")
+            run.write({"kind": "partial", "plan_index": entry["index"], "completed": completed - 1,
+                       "message": f"stopped by the memory guard after {completed - 1} of {len(entries)} runs: {exc}"})
             log(f"  STOPPED by the memory guard: {exc}")
         except KeyboardInterrupt:
-            run.write({"kind": "partial", "completed": completed,
-                       "message": f"interrupted after {completed} of {len(run_plan['entries'])} runs"})
+            run.write({"kind": "partial", **({"plan_index": entry["index"]} if entry else {}),
+                       "completed": max(completed - 1, 0),
+                       "message": f"interrupted after {max(completed - 1, 0)} of {len(entries)} runs"})
+            finish()
             raise
-        results = write_results(run, arms, cells, bars, metric_list(energy_runs))
+        finish()
     return run, results
+
+
+def one_run(ctx, entry, arm, workload, point, cells, vocab, cooldown_s, thermal_gate, environment, error):
+    """One plan entry, start to finish; a failure becomes an error record and the bench goes on (the memory guard's
+    stop and an interrupt are the exceptions)."""
+    run = ctx.run
+    prompt_file = run.path / "prompts" / f"{entry['seed']}-{point[0]}.json"
+    if not prompt_file.exists():
+        prompt_file.write_text(json.dumps(workloads.prompt_tokens(entry["seed"], point[0], vocab)) + "\n")
+    if cooldown_s:
+        ctx.sleep(cooldown_s)
+    try:
+        before = wait_for_thermal(thermal_gate, environment, ctx.log, ctx.sleep)
+    except BenchError as exc:
+        return error(entry, "runtime_error", f"before the run: {exc}")
+    ctx.log(f"  run {entry['index']}: {arm.label}{' (energy)' if entry.get('energy') else ''}, "
+            f"{entry['workload']} {point[0]}/{point[1]}")
+    try:
+        result, wired, capture, started_ns = measured_run(ctx, entry, arm, workload, point, prompt_file)
+    except (EngineError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, energy.EnergyError) as exc:
+        kind = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "runtime_error"
+        return error(entry, kind, str(exc) or type(exc).__name__)
+    try:
+        after = thermal_state(environment, ctx.sleep)
+    except BenchError as exc:
+        after = before
+        error(entry, "runtime_error", f"after the run: {exc}; its samples record the state before it at both ends")
+    (run.path / "engine" / f"{entry['index']:03d}.json").write_text(json.dumps(result) + "\n")
+    trial_energy = None
+    if capture is not None:
+        try:
+            trial_energy = run_energy(capture, started_ns, result)
+        except (energy.EnergyError, KeyError, ValueError) as exc:
+            error(entry, "runtime_error", f"energy: {exc}")
+    try:
+        write_samples(run, entry, arm, result, wired, trial_energy, {"start": before, "end": after})
+    except (records.RecordError, KeyError, TypeError) as exc:
+        return error(entry, "runtime_error", f"the engine's output does not make valid samples: {exc}")
+    try:
+        statistic = run_statistics(entry, arm, result, wired, trial_energy)
+    except (EngineError, ValueError, KeyError) as exc:
+        return error(entry, "runtime_error", f"the run's statistics: {exc}")
+    cells.setdefault((arm.label, entry["workload"], point), []).append(statistic)
+    ctx.log("    " + ", ".join(f"{m} {v:.4g}" for m, v in statistic.items()))
 
 
 # ---------------------------------------------------------------------------------------------------------- CLI
@@ -521,7 +640,8 @@ def parse_bar(text):
         ratio = float(ratio)
     except ValueError:
         raise BenchError(f"a success bar is metric=ratio or workload:metric=ratio, not {text}") from None
-    if metric not in workloads.DIRECTIONS or not ratio > 0 or (workload and workload not in workloads.WORKLOADS):
+    if (metric not in workloads.DIRECTIONS or not math.isfinite(ratio) or not ratio > 0
+            or (workload and workload not in workloads.WORKLOADS)):
         raise BenchError(f"a success bar names a known workload and metric and a positive ratio, not {text}")
     return workload or None, metric, ratio
 
@@ -549,7 +669,7 @@ def add_command(subparsers):
     parser.add_argument("--kv", choices=["surface", "host"], default="surface", help="the bundle engines' KV buffers")
     parser.add_argument("--capacity", type=int, help="the bundle's KV capacity (default: the smallest bucket that "
                                                      "fits)")
-    parser.add_argument("--cooldown", type=float, default=0.0, help="seconds between runs")
+    parser.add_argument("--cooldown", type=float, help="seconds between runs (default 0)")
     parser.add_argument("--thermal-gate", choices=THERMAL_ORDER, help="wait before each run until the thermal state is "
                                                                       "at most this")
     parser.add_argument("--timeout", type=float, default=TIMEOUT_S, help="seconds a run may take")
@@ -561,12 +681,17 @@ def add_command(subparsers):
 
 
 def bench_inputs(args):
-    """The arms, workload names and benchmark() settings the command line asks for."""
-    settings = {"runs": args.runs, "energy_runs": args.energy, "cooldown_s": args.cooldown,
+    """The arms, workload names, benchmark() settings and placement levels the command line asks for."""
+    if args.seed < 0 or (args.cooldown is not None and args.cooldown < 0) or not args.timeout > 0:
+        raise BenchError("--seed and --cooldown are at least 0, and --timeout is positive")
+    settings = {"runs": args.runs, "energy_runs": args.energy, "cooldown_s": args.cooldown or 0.0,
                 "thermal_gate": args.thermal_gate}
     if args.matrix:
-        if args.bundle or args.checkpoint or args.engine or args.baseline or args.workload or args.bar:
-            raise BenchError("--matrix takes no bundle, checkpoint, engine, baseline, workload or bar")
+        given = [f"--{n}" for n, v in (("energy", args.energy), ("cooldown", args.cooldown is not None),
+                                        ("thermal-gate", args.thermal_gate)) if v]
+        if args.bundle or args.checkpoint or args.engine or args.baseline or args.workload or args.bar or given:
+            raise BenchError("--matrix sets the model, engines, workloads, bars, energy, cooldown and thermal gate; "
+                             "give none of them beside it")
         document, digest = matrix.load(args.matrix)
         if len(document["models"]) != 1:
             raise BenchError("this harness runs one model per matrix")
@@ -587,6 +712,7 @@ def bench_inputs(args):
     for text in args.bar:
         workload, metric, ratio = parse_bar(text)
         bars += [(w, metric, ratio) for w in ([workload] if workload else names)]
+    check_bars(bars, names)
     if args.bundle and args.engine in CHECKPOINT_ENGINES:
         raise BenchError(f"{args.engine} runs a checkpoint, not a bundle; use --baseline {args.engine}")
     if args.bundle:
@@ -604,6 +730,21 @@ def bench_inputs(args):
     return arms, names, settings, []
 
 
+@contextlib.contextmanager
+def terminations_interrupt():
+    """SIGTERM and SIGHUP raise KeyboardInterrupt while a bench runs, so that it stops its engine process and any
+    capture and writes its partial record instead of leaving them running."""
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    previous = {s: signal.signal(s, interrupt) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+
+
 def run_command(args):
     if args.runs is not None and args.runs < 1:
         print("error: --runs must be at least 1")
@@ -614,12 +755,17 @@ def run_command(args):
         if placement:
             print(f"placement levels {', '.join(placement)}: collected by `soliton placement` in diagnostic runs, "
                   "not by this bench")
-        run, results = benchmark(arms, names, seed=args.seed, root=args.store, guard=MemoryGuard(),
-                                 run_kind="diagnostic" if args.diagnostic else "scored", timeout_s=args.timeout,
-                                 **settings)
-    except (BenchError, matrix.MatrixError, hardware.HardwareError, store.StoreError, OSError) as exc:
+        with terminations_interrupt():
+            run, results = benchmark(arms, names, seed=args.seed, root=args.store, guard=MemoryGuard(),
+                                     run_kind="diagnostic" if args.diagnostic else "scored", timeout_s=args.timeout,
+                                     **settings)
+    except (BenchError, matrix.MatrixError, hardware.HardwareError, store.StoreError, records.RecordError,
+            OSError) as exc:
         print(f"error: {exc}")
         return 1
+    except KeyboardInterrupt as exc:
+        print(f"interrupted ({exc or 'keyboard'}): the run's records end with a partial record")
+        return 130
     print(summary(arms, results))
     print(f"records: {run.path / 'records.jsonl'}")
     return 0
@@ -628,7 +774,7 @@ def run_command(args):
 def summary(arms, results):
     """The headline lines: decode, TTFT, memory and energy per arm, the verdict against the baseline, placement."""
     lines = []
-    shown = ("decode_tok_s", "ttft_ms", "peak_footprint_gb", "wired_growth_gb", "energy_per_token_mj")
+    shown = ("decode_tok_s", "ttft_ms", "memory_gb", "wired_growth_gb", "energy_per_token_mj")
     for r in results:
         if r["metric"] not in shown:
             continue

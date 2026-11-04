@@ -33,7 +33,7 @@ METRICS = [("decode_tok_s", "tok/s", "maximize"), ("ttft_ms", "ms", "minimize"),
            ("prefill_tok_s", "tok/s", "maximize"), ("itl_p50_ms", "ms", "minimize"),
            ("itl_p90_ms", "ms", "minimize")]
 # name, unit, direction: the metrics of each run as a whole (its load, its memory) and of each energy run
-RUN_METRICS = [("load_ms", "ms", "minimize"), ("peak_footprint_gb", "GB", "minimize"),
+RUN_METRICS = [("load_ms", "ms", "minimize"), ("memory_gb", "GB", "minimize"), ("peak_footprint_gb", "GB", "minimize"),
                ("wired_growth_gb", "GB", "minimize")]
 ENERGY_METRICS = [("energy_per_token_mj", "mJ/tok", "minimize")]
 DIRECTIONS = {name: direction for name, _, direction in METRICS + RUN_METRICS + ENERGY_METRICS}
@@ -42,7 +42,8 @@ UNITS = {name: unit for name, unit, _ in METRICS + RUN_METRICS + ENERGY_METRICS}
 # Relative run-to-run noise floor per metric, for verdicts (stats.compare): the M1 task contract's `relative_noise`
 # where it names the metric (decode, TTFT, energy, footprint), the timing value for the other timings.
 NOISE_FLOORS = {"decode_tok_s": 0.03, "ttft_ms": 0.03, "prefill_tok_s": 0.03, "itl_p50_ms": 0.03, "itl_p90_ms": 0.03,
-                "load_ms": 0.03, "peak_footprint_gb": 0.01, "wired_growth_gb": 0.01, "energy_per_token_mj": 0.05}
+                "load_ms": 0.03, "memory_gb": 0.01, "peak_footprint_gb": 0.01, "wired_growth_gb": 0.01,
+                "energy_per_token_mj": 0.05}
 
 
 def trial_metrics(token_times_ns, prompt_tokens):

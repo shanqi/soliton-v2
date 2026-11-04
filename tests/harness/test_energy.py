@@ -100,7 +100,7 @@ def test_an_energy_run_end_to_end_with_a_stand_in_for_powermetrics(tmp_path, mon
     fake.write_text(FAKE.format(python=sys.executable, control=control))
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("SOLITON_POWERMETRICS", str(fake))
-    engines = FakeEngines(lambda c: 10.0, noise=0, ttft_ms=20)
+    engines = FakeEngines(lambda argv: 10.0, noise=0, ttft_ms=20)
 
     def runner(argv, log_path, timeout_s, guard):
         control.write_text("1100")
@@ -133,3 +133,40 @@ def test_an_energy_run_end_to_end_with_a_stand_in_for_powermetrics(tmp_path, mon
     assert ("energy_per_token_mj", 1) in metrics and ("decode_tok_s", 1) in metrics
     assert (run.path / "energy" / "001.plist").stat().st_size > 0
     assert json.loads((run.path / "engine" / "001.json").read_text())["trials"]
+
+
+STUBBORN = """#!{python}
+import signal, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(600)
+"""
+
+
+def test_stopping_a_capture_never_raises_even_when_powermetrics_ignores_signals(tmp_path):
+    fake = tmp_path / "powermetrics"
+    fake.write_text(STUBBORN.format(python=sys.executable))
+    fake.chmod(0o755)
+    capture = energy.Capture([str(fake)], tmp_path / "p.plist", interval_ms=50, stop_timeout_s=0.5).start()
+    time.sleep(0.3)
+    proc = capture.proc
+    capture.stop(settle_s=0)  # SIGINT and SIGTERM are ignored; SIGKILL ends it
+    assert proc.poll() is not None and capture.stuck is False and capture.proc is None
+
+
+def test_an_energy_run_whose_capture_cannot_be_read_keeps_its_samples(tmp_path, monkeypatch):
+    silent = tmp_path / "powermetrics"
+    silent.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(600)\n")  # writes no sample
+    silent.chmod(0o755)
+    run, results = bench.benchmark([ne_arm(tmp_path)], ["W1-short"], runs=1, root=tmp_path / "results",
+                                   log=lambda line: None, runner=FakeEngines(lambda argv: 10.0),
+                                   fingerprint=FINGERPRINT, environment=lambda: dict(ENV),
+                                   guard=bench.MemoryGuard(Readings()), energy_runs=True,
+                                   energy_prefix=[str(silent)], idle_s=0, interval_ms=50, sleep=lambda s: None)
+    recs = store.Store(tmp_path / "results").read_run(run.run_id)
+    errors = [r for r in recs if r["kind"] == "error"]
+    assert [(e["plan_index"], e["message"][:23]) for e in errors] == [(1, "energy: no powermetrics")]
+    energy_samples = [r for r in recs if r["kind"] == "sample" and r["plan_index"] == 1]
+    assert len(energy_samples) == 4 and not any("energy" in s for s in energy_samples)
+    assert {s["run_kind"] for s in energy_samples} == {"diagnostic"}
+    assert "energy_per_token_mj" not in {r["metric"] for r in results}

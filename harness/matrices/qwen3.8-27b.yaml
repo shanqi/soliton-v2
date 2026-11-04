@@ -2,6 +2,9 @@
 # `soliton bench` runs the bundle on the Neural Engine and the checkpoint it was converted from on mlx/gpu, interleaved
 # run by run; placement evidence comes from `soliton placement` in separate diagnostic runs. Success bars are the M1
 # contract's (the maintainer's) and are added here when it is frozen.
+# Open (for the maintainer): at the `exact` bundle's ~1.26 s per decode step, W1 alone (6 trials of 1,024 tokens a
+# run) takes about 2.2 h per Neural Engine run, so this matrix needs far more than the task's 12 h `measure` timeout
+# even at 3 runs without energy runs. The runs, the workloads or the timeout have to change before M1 measures.
 format: soliton-matrix
 format_version: 1
 models: [out/qwen3.8-27b-4bit-exact.soliton]

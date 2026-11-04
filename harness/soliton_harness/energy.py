@@ -56,11 +56,13 @@ UNAVAILABLE = ("energy not measured: powermetrics needs root; run as root, or le
 class Capture:
     """One powermetrics capture to `path`, started before an engine process and stopped after it."""
 
-    def __init__(self, prefix, path, interval_ms=200, log_path=None):
+    def __init__(self, prefix, path, interval_ms=200, log_path=None, stop_timeout_s=10):
         self.prefix, self.path, self.interval_ms = list(prefix), pathlib.Path(path), interval_ms
         self.log_path = pathlib.Path(log_path) if log_path else self.path.with_suffix(".log")
+        self.stop_timeout_s = stop_timeout_s
         self.proc = None
         self.launch_wall_ns = None
+        self.stuck = False  # powermetrics outlived SIGINT, SIGTERM and SIGKILL
 
     def start(self):
         argv = self.prefix + ["--samplers", SAMPLERS, "-i", str(self.interval_ms), "-f", "plist", "-o", str(self.path)]
@@ -75,18 +77,22 @@ class Capture:
         return self
 
     def stop(self, settle_s=None):
-        """Let the last interval end, then stop powermetrics with SIGINT (sudo relays it), as its man page stops it."""
+        """Let the last interval end, then stop powermetrics with SIGINT (sudo relays it), as its man page stops it,
+        else SIGTERM, else SIGKILL. It never raises, so it cannot hide why a run ended; `stuck` says it failed."""
         if self.proc is None:
             return
-        time.sleep(2 * self.interval_ms / 1000 if settle_s is None else settle_s)
+        proc = self.proc
         try:
-            if self.proc.poll() is None:
-                self.proc.send_signal(signal.SIGINT)
+            time.sleep(2 * self.interval_ms / 1000 if settle_s is None else settle_s)
+            for send in (lambda: proc.send_signal(signal.SIGINT), proc.terminate, proc.kill):
+                if proc.poll() is not None:
+                    break
                 try:
-                    self.proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    self.proc.terminate()
-                    self.proc.wait(timeout=10)
+                    send()
+                    proc.wait(timeout=self.stop_timeout_s)
+                except (subprocess.TimeoutExpired, OSError):
+                    continue
+            self.stuck = proc.poll() is None
         finally:
             self.log.close()
             self.proc = None
