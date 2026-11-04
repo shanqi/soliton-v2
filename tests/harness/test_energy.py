@@ -117,7 +117,7 @@ def test_an_energy_run_end_to_end_with_a_stand_in_for_powermetrics(tmp_path, mon
     run, results = bench.benchmark([ne_arm(tmp_path)], ["W1-short"], runs=1, root=tmp_path / "results",
                                    log=lambda line: None, runner=runner, fingerprint=FINGERPRINT,
                                    environment=lambda: dict(ENV), guard=bench.MemoryGuard(Readings()),
-                                   energy_runs=True, idle_s=2.5, interval_ms=50, sleep=time.sleep)
+                                   energy_runs=True, idle_s=4.0, interval_ms=50, sleep=time.sleep)
     recs = store.Store(tmp_path / "results").read_run(run.run_id)
     assert [e.get("energy", False) for e in recs[1]["entries"]] == [False, True]
     samples = [r for r in recs if r["kind"] == "sample"]

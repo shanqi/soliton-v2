@@ -334,8 +334,7 @@ def run_engine(argv, log_path, timeout_s=TIMEOUT_S, guard=None):
                     raise subprocess.TimeoutExpired(argv, timeout_s)
         except BaseException as exc:
             if not stop_process(proc):
-                why = (f"signal {Termination.requested}" if isinstance(exc, KeyboardInterrupt)
-                       else str(exc) or type(exc).__name__)
+                why = str(exc) or type(exc).__name__
                 raise EngineStuck(f"the engine process {proc.pid} outlived SIGTERM and SIGKILL (stopped for: "
                                   f"{why})") from exc
             raise
@@ -865,7 +864,24 @@ def terminations_interrupt():
         Termination.requested = None
 
 
+def settle_stdout():
+    """Flush standard output; if it cannot be (closed, full, gone), point it at /dev/null, so that the interpreter's
+    flush at exit cannot fail and change the exit status to 120."""
+    try:
+        sys.stdout.flush()
+    except OSError:
+        with contextlib.suppress(OSError):
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")  # it lives until the process exits
+
+
 def run_command(args):
+    try:
+        return bench_command(args)
+    finally:
+        settle_stdout()
+
+
+def bench_command(args):
     say = quiet_failures(print)
     if args.runs is not None and args.runs < 1:
         print("error: --runs must be at least 1")

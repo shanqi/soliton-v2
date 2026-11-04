@@ -31,7 +31,8 @@ def command(*argv, timeout_s=None):
     if not os.path.isabs(argv[0]):
         raise HardwareError(f"`{argv[0]}` must be given by an absolute path")
     try:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, close_fds=False)
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+                                close_fds=False)
     except OSError as exc:
         raise HardwareError(f"`{' '.join(argv)}` failed: {exc}") from None
     try:
@@ -41,6 +42,13 @@ def command(*argv, timeout_s=None):
         with contextlib.suppress(subprocess.TimeoutExpired):  # a tool that outlives SIGKILL is given up
             proc.communicate(timeout=5)
         raise HardwareError(f"`{' '.join(argv)}` ran longer than {timeout_s} s") from None
+    except BaseException as exc:  # an interrupt or an I/O error while waiting: the tool does not outlive the call
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
+        if isinstance(exc, OSError):
+            raise HardwareError(f"`{' '.join(argv)}` failed: {exc}") from None
+        raise
     if proc.returncode != 0:
         raise HardwareError(f"`{' '.join(argv)}` failed with status {proc.returncode}: {err.strip()[-300:]}")
     return out.strip()

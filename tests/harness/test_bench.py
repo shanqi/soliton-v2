@@ -947,3 +947,38 @@ sys.exit(3)
 
     bench.quiet_failures(blocked)("a line")
     assert sys.stdout is before  # a slow stdout only loses its line
+
+
+def test_a_full_stdout_never_changes_the_exit_status():
+    import subprocess
+
+    code = """
+import os, sys
+from soliton_harness import bench
+r, w = os.pipe()
+os.dup2(w, 1)
+os.set_blocking(1, False)  # a full, non-blocking pipe: its reader never reads (r stays open)
+say = bench.quiet_failures(print)
+for _ in range(100):
+    say("x" * 1000)        # EAGAIN once it fills: the line is lost, stdout stays
+bench.settle_stdout()      # what run_command does on the way out
+sys.exit(3)
+"""
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, close_fds=False)
+    assert proc.returncode == 3, proc.stderr
+
+
+def test_a_tool_that_outlives_sigkill_is_given_up(monkeypatch):
+    import subprocess
+    import time
+
+    monkeypatch.setattr(subprocess.Popen, "kill", lambda self: None)  # as if SIGKILL did not end it
+    start = time.monotonic()
+    with pytest.raises(hardware.HardwareError, match="ran longer"):
+        hardware.command(sys.executable, "-c", "import time; time.sleep(12)", timeout_s=0.5)
+    assert time.monotonic() - start < 10
+
+
+def test_a_tool_that_prints_invalid_utf8_still_gives_text():
+    out = hardware.command(sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\xff')")
+    assert out == "ok�"
