@@ -370,7 +370,9 @@ def test_a_failed_wired_reading_before_a_run_costs_only_that_runs_wired_growth(t
     recs, results = results_of(run)
     samples = [r for r in recs if r["kind"] == "sample"]
     assert len(samples) == 4 and not any("wired_growth_bytes" in s for s in samples)
-    assert ("soliton/coreml/ne", "decode_tok_s") in results and not [r for r in recs if r["kind"] == "error"]
+    assert ("soliton/coreml/ne", "decode_tok_s") in results and ("soliton/coreml/ne", "memory_gb") not in results
+    assert [r["message"][:47] for r in recs if r["kind"] == "error"] == [
+        "the wired memory before the run could not be re"]
 
 
 def test_a_thermal_state_that_cannot_be_read_is_an_error_record_and_the_bench_goes_on(tmp_path):
@@ -396,7 +398,7 @@ def test_an_output_that_makes_no_valid_sample_is_an_error_record_and_the_bench_g
     def runner(argv, log_path, timeout_s, guard):
         result = engines(argv, log_path, timeout_s, guard)
         if len(engines.calls) == 1:
-            result["trials"][2]["token_times_ns"] = []  # a trial without tokens
+            result["trials"][0]["token_times_ns"] = []  # a warm-up trial without tokens: only its sample fails
         return result
 
     run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], runner, runs=2)
@@ -432,7 +434,7 @@ def test_results_are_written_as_each_operating_point_finishes(tmp_path, monkeypa
             return 4
 
     def runner(argv, log_path, timeout_s, guard):
-        if len(engines.calls) == 4:
+        if len(engines.calls) == 5:  # the third point's second run
             engines.calls.append(argv)
             return bench.run_engine([sys.executable, "-c", "import time; time.sleep(60)"], log_path, timeout_s, guard)
         return engines(argv, log_path, timeout_s, guard)
@@ -441,11 +443,18 @@ def test_results_are_written_as_each_operating_point_finishes(tmp_path, monkeypa
                        runs=1, guard=bench.MemoryGuard(CriticalLater()))
     recs, _ = results_of(run)
     stop = next(i for i, r in enumerate(recs) if r["kind"] == "error")
-    before = {(r["operating_point"]["prompt_tokens"], r["operating_point"]["generate_tokens"])
-              for r in recs[:stop] if r["kind"] == "result"}
-    assert before == {(64, 128), (64, 512)} and recs[stop]["plan_index"] == 4
-    assert [r["kind"] for r in recs[stop:stop + 2]] == ["error", "partial"] and len(engines.calls) == 5
-    assert recs[stop + 1]["completed"] == 4
+    def point(r):
+        return r["operating_point"]["prompt_tokens"], r["operating_point"]["generate_tokens"]
+
+    assert {point(r) for r in recs[:stop] if r["kind"] == "result"} == {(64, 128), (64, 512)}
+    assert recs[stop]["plan_index"] == 5 and len(engines.calls) == 6
+    # after the stop: the third point's results (its baseline's one run), then the partial record
+    assert {point(r) for r in recs[stop + 1:-1]} == {(512, 128)} and {r["kind"] for r in recs[stop + 1:-1]} == {
+        "result"}
+    assert {r["arm"] for r in recs[stop + 1:-1]} == {"mlx/gpu"}
+    assert recs[-1]["kind"] == "partial" and recs[-1]["completed"] == 5
+    assert len({(r["arm"], point(r), r["metric"]) for r in recs if r["kind"] == "result"}) == len(
+        [r for r in recs if r["kind"] == "result"])  # no result twice
 
 
 def test_an_interrupt_during_the_idle_lead_stops_powermetrics(tmp_path):
@@ -455,12 +464,20 @@ def test_an_interrupt_during_the_idle_lead_stops_powermetrics(tmp_path):
     started = []
 
     def sleep(seconds):
-        started.extend(p for p in os.popen("/bin/ps -axo pid,command").read().splitlines() if str(fake) in p)
+        import time
+
+        if seconds != 7:  # the settle between runs, not the idle lead
+            return
+        for _ in range(50):  # the capture's process may take a moment to appear
+            started.extend(p for p in os.popen("/bin/ps -axo pid,command").read().splitlines() if str(fake) in p)
+            if started:
+                break
+            time.sleep(0.1)
         raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
         run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=1, energy_runs=True,
-                  energy_prefix=[str(fake)], idle_s=5, sleep=sleep)
+                  energy_prefix=[str(fake)], idle_s=7, sleep=sleep)
     assert started  # powermetrics was running during the idle lead
     left = [p for p in os.popen("/bin/ps -axo pid,command").read().splitlines() if str(fake) in p]
     assert left == []
@@ -468,15 +485,29 @@ def test_an_interrupt_during_the_idle_lead_stops_powermetrics(tmp_path):
     assert recs[-1]["kind"] == "partial"
 
 
-def test_terminations_raise_keyboard_interrupt_while_a_bench_runs():
+def test_terminations_stop_a_bench_at_its_next_safe_point():
     import signal
 
     before = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(KeyboardInterrupt), bench.terminations_interrupt():
+    with pytest.raises(KeyboardInterrupt, match="signal 15"), bench.terminations_interrupt():
         os.kill(os.getpid(), signal.SIGTERM)
-        for _ in range(100):
+        for _ in range(1000):  # the handler only notes the signal
             pass
-    assert signal.getsignal(signal.SIGTERM) == before
+        assert bench.Termination.requested == signal.SIGTERM
+        bench.interruptible_sleep(5)  # a safe point: it raises within half a second
+    assert signal.getsignal(signal.SIGTERM) == before and bench.Termination.requested is None
+
+
+def test_a_termination_stops_the_engine_process_within_a_guard_interval(tmp_path, monkeypatch):
+    import signal
+    import time
+
+    monkeypatch.setattr(bench, "GUARD_INTERVAL_S", 0.1)
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt), bench.terminations_interrupt():
+        bench.Termination.requested = signal.SIGTERM
+        bench.run_engine([sys.executable, "-c", "import time; time.sleep(60)"], tmp_path / "a.log")
+    assert time.monotonic() - start < 20
 
 
 def test_a_neural_engine_baseline_arm_carries_the_placement_verdict(tmp_path):
@@ -525,3 +556,127 @@ def test_a_bench_refuses_bad_bars_and_settings_before_writing_anything(tmp_path)
         with pytest.raises(bench.BenchError):
             run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), **kw)
     assert not (tmp_path / "results").exists()
+
+
+# --- the second review's findings: each test fails without its fix
+
+
+def test_a_signal_that_is_ignored_stays_ignored():
+    import signal
+
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as under nohup
+    try:
+        with bench.terminations_interrupt():
+            assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+
+
+def test_a_signal_during_a_record_write_waits_for_the_write(tmp_path, monkeypatch):
+    """SIGTERM arrives while a record is being synced: the handler only notes it, the write completes, and the stop
+    comes at the next safe point, so the stream stays whole and the next record takes the next seq."""
+    import signal
+
+    writer = records.RecordWriter(tmp_path / "records.jsonl", "0" * 16)
+    hello = {"kind": "hello", "format": "soliton-record", "format_version": 1, "harness": "0.0.0", "run_kind": "scored",
+             "engine": "mlx/gpu", "bundle_hash": None, "metrics": [{"name": "ttft_ms", "unit": "ms",
+                                                                   "direction": "minimize"}],
+             "fingerprint": FINGERPRINT, "toolchain": {"soliton": "0.0.0"}, "placement_summary": None}
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        os.kill(os.getpid(), signal.SIGTERM)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    with pytest.raises(KeyboardInterrupt), bench.terminations_interrupt():
+        writer.write(hello)
+        assert writer.count == 1
+        bench.check_termination()
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    writer.write({"kind": "partial", "completed": 0, "message": "interrupted"})
+    writer.close()
+    assert [r["seq"] for r in records.read(tmp_path / "records.jsonl")] == [0, 1]
+
+
+def test_an_interrupt_writes_the_results_of_what_ran_then_the_partial_record(tmp_path):
+    engines = FakeEngines(lambda argv: 10.0)
+
+    def runner(argv, log_path, timeout_s, guard):
+        if len(engines.calls) == 3:
+            raise KeyboardInterrupt
+        return engines(argv, log_path, timeout_s, guard)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], runner, runs=3)
+    results_store = store.Store(tmp_path / "results")
+    recs = results_store.read_run(results_store.run_ids()[0])
+    assert recs[-1]["kind"] == "partial" and recs[-1]["completed"] == 3 and recs[-1]["plan_index"] == 3
+    results = [r for r in recs if r["kind"] == "result"]
+    decode = next(r for r in results if r["arm"] == "soliton/coreml/ne" and r["metric"] == "decode_tok_s")
+    assert decode["n_runs"] == 2
+    # two runs a side: compared, but no success bar is judged on fewer than stats.MIN_RUNS runs
+    assert "comparison" in decode
+
+
+def test_no_bar_is_judged_on_fewer_than_three_runs_a_side(tmp_path):
+    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=2,
+                       success_bars=[("W1-short", "decode_tok_s", 0.5)])
+    _, results = results_of(run)
+    comparison = results[("soliton/coreml/ne", "decode_tok_s")]["comparison"]
+    assert comparison["verdict"] == "inconclusive" and "success_bar" not in comparison
+
+
+def test_results_are_never_written_twice(tmp_path):
+    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=1)
+    recs, _ = results_of(run)
+    count = len([r for r in recs if r["kind"] == "result"])
+    cells = {("mlx/gpu", "W1-short", (512, 128)): [{"decode_tok_s": 99.0}]}
+    skip = {("mlx/gpu", "W1-short", (512, 128), "decode_tok_s")}
+    with store.Store(tmp_path / "other").create_run(
+            bench.hello([mlx_arm(tmp_path)], FINGERPRINT, "scored", False),
+            bench.plan([mlx_arm(tmp_path)], [workloads.WORKLOADS["W1-short"]], 1, 0)) as other:
+        assert bench.write_results(other, [mlx_arm(tmp_path)], cells, {}, workloads.METRICS, skip=skip) == []
+    assert count > 0
+
+
+def test_bars_on_an_engines_own_memory_measure_are_refused_across_engine_families(tmp_path):
+    with pytest.raises(bench.BenchError, match="bar memory_gb instead"):
+        run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0),
+                  success_bars=[("W1-short", "wired_growth_gb", 1.0)])
+    base = ne_arm(tmp_path, "soliton/coreml/ne", "baseline")
+    bench.check_bars([("W1-short", "wired_growth_gb", 1.0)], ["W1-short"], [base, base])  # one family: fine
+
+
+def test_runs_are_at_least_a_few_seconds_apart(tmp_path):
+    slept = []
+    run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=2,
+              sleep=slept.append)
+    assert slept == [bench.SETTLE_S] * 3
+
+
+def test_a_capture_that_cannot_be_stopped_stops_the_bench(tmp_path, monkeypatch):
+    fake = tmp_path / "powermetrics"
+    fake.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(600)\n")
+    fake.chmod(0o755)
+    real_stop = energy.Capture.stop
+
+    def stop(self, settle_s=None):
+        real_stop(self, settle_s=0)
+        self.stuck = True  # as if powermetrics outlived every signal
+
+    monkeypatch.setattr(energy.Capture, "stop", stop)
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=2, energy_runs=True,
+                       energy_prefix=[str(fake)], idle_s=0)
+    recs, _ = results_of(run)
+    assert recs[-1]["kind"] == "partial" and recs[-1]["completed"] == 2
+    assert [r["message"][:30] for r in recs if r["kind"] == "error"][-1] == "energy capture: powermetrics o"
+
+
+def test_the_hello_names_the_commit_the_harness_ran_from(tmp_path):
+    import re
+
+    record = bench.hello([ne_arm(tmp_path)], FINGERPRINT, "scored", False)
+    assert re.fullmatch(r"\d+(\.\d+)*\+g[0-9a-f]{12}(\.dirty)?", record["toolchain"]["soliton"])
+    records.validate({**record, "run_id": "0" * 16, "seq": 0})
+    assert bench.source_revision(tmp_path) == ""  # not a git checkout

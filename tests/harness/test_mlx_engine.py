@@ -22,7 +22,8 @@ def test_each_trial_waits_for_mlx_lms_step_past_its_last_token(monkeypatch):
     monkeypatch.setattr("mlx_lm.load", lambda path: (object(), None))
     monkeypatch.setattr(generate, "generate_step", fake_generate_step)
     monkeypatch.setattr(generate, "wired_limit", lambda model, streams: __import__("contextlib").nullcontext())
-    monkeypatch.setattr(mx, "synchronize", lambda *streams: events.append(("synchronize",)))
+    monkeypatch.setattr(mx, "synchronize", lambda *streams: events.append(("synchronize",) + (
+        () if streams == (generate.generation_stream,) else streams)))
     monkeypatch.setattr(mlx_gpu.hardware, "peak_footprint", lambda pid: 1 << 30)
     result = mlx_gpu.run("unused", [5, 6, 7], generate=4, trials=2, warmup=1)
     trials = [i for i, e in enumerate(events) if e[0] == "trial"]

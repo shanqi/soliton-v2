@@ -35,6 +35,10 @@ class EnergyError(RuntimeError):
     """A capture that could not be made or read."""
 
 
+class CaptureStuck(RuntimeError):
+    """A powermetrics capture that could not be stopped."""
+
+
 def command_prefix():
     """How this process runs powermetrics as root (an argv prefix), or None when it cannot without a password."""
     configured = os.environ.get("SOLITON_POWERMETRICS")
@@ -92,10 +96,21 @@ class Capture:
                     proc.wait(timeout=self.stop_timeout_s)
                 except (subprocess.TimeoutExpired, OSError):
                     continue
-            self.stuck = proc.poll() is None
+            # under sudo, SIGKILL ends sudo but not the root powermetrics it started
+            self.stuck = proc.poll() is None or (self.prefix[0] == SUDO and powermetrics_running())
         finally:
             self.log.close()
             self.proc = None
+
+
+def powermetrics_running():
+    """Whether a powermetrics process runs on this machine (`pgrep`, spawned without forking)."""
+    try:
+        found = subprocess.run(["/usr/bin/pgrep", "-x", "powermetrics"], capture_output=True, close_fds=False,
+                               timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return True  # unknown: assume the worst
+    return found.returncode == 0
 
 
 @dataclasses.dataclass(frozen=True)

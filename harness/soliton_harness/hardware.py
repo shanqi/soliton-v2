@@ -123,9 +123,10 @@ def power_source():
     return "battery" if "Battery Power" in command("pmset", "-g", "ps").splitlines()[0] else "ac"
 
 
-def fingerprint():
-    """The `fingerprint` object of a hello record, for this machine now."""
-    env = driver_environment()
+def fingerprint(driver=None):
+    """The `fingerprint` object of a hello record, for this machine now (the machine state from `driver`, else
+    driver_path())."""
+    env = driver_environment(driver)
     return {"chip": sysctl("machdep.cpu.brand_string"), "machine_model": sysctl("hw.model"),
             "cpu_cores": cpu_cores(), "memory_bytes": int(sysctl("hw.memsize")), "ne_cores": env.get("ne_cores"),
             "gpu_cores": gpu_cores(), "os_version": command("sw_vers", "-productVersion"),
