@@ -3,6 +3,7 @@ CPU: its greedy tokens and every logit are the prototype runtime's, bit for bit 
 the chunked prefill and by decode steps alone; it loads each entry point's functions as the prototype does; a reset
 or a second session repeats a run; and the C ABI refuses what it refuses with the status its header names. Nothing
 runs on the Neural Engine here. The library is the newest build (`make build`) or $SOLITON_RUNTIME_LIB."""
+import ctypes
 import os
 
 import numpy as np
@@ -82,14 +83,15 @@ def test_a_staged_prefill_through_two_segments_gives_the_prototypes_logits(lib, 
     assert stats["loads"] == 2 + 6 and stats["predictions"] == 3 * 2 + 4 * 6
 
 
-@pytest.mark.parametrize("loading, ahead, threads", [("on_call", 0, 0), ("ahead", 0, 0), ("ahead", 2, 4)])
-def test_functions_loaded_ahead_give_the_prototypes_logits(lib, two_segments, loading, ahead, threads):  # noqa: F811
-    """The functions loaded as a run calls them (ADR-038) or ahead of its calls on background threads (ADR-040), one
-    or two on-demand functions ahead and one to four loads at once: the prototype's tokens and logits, each function
-    loaded once per prompt; a run made on call waits for all of its loads."""
+@pytest.mark.parametrize("loading, window, threads", [("on_call", 0, 0), ("ahead", 0, 0), ("ahead", 1, 4),
+                                                       ("ahead", 3, 1)])
+def test_functions_loaded_ahead_give_the_prototypes_logits(lib, two_segments, loading, window, threads):  # noqa: F811
+    """The functions loaded as a run calls them (ADR-038) or ahead of its calls on background threads (ADR-041), one
+    to three on-demand functions held at once and one to four loads at once: the prototype's tokens and logits, each
+    function loaded once per prompt; a run made on call waits for all of its loads."""
     ids = [int(t) for t in np.random.default_rng(2).integers(2, 1024, 151)]
     want_tokens, want_logits = prototype_run(two_segments, ids, 4)
-    with binding.open(two_segments, units="cpu_only", loading=loading, load_ahead=ahead,
+    with binding.open(two_segments, units="cpu_only", loading=loading, load_window=window,
                       load_threads=threads) as bundle, bundle.session() as session:
         tokens, logits = session.generate(ids, 4)
         stats = session.stats()
@@ -101,14 +103,15 @@ def test_functions_loaded_ahead_give_the_prototypes_logits(lib, two_segments, lo
         binding.open(two_segments, units="cpu_only", loading="eager")
 
 
-@pytest.mark.parametrize("route", ["program", "decode", "auto"])
+@pytest.mark.parametrize("route", [None, "program", "decode", "auto"])
 def test_each_prefill_route_gives_the_prototypes_logits_by_that_route(lib, tiny, route):  # noqa: F811
-    """A prompt prefilled by the prefill program, or by decode steps (ADR-040): the prototype's tokens and logits by
-    the same route, bit for bit, the decode route's tokens counted in the stats. A session's first prompt on a new
-    runtime has no measured costs, so "auto" takes the prefill program."""
+    """A prompt prefilled by the prefill program (the default), or by decode steps (ADR-041): the prototype's tokens
+    and logits by the same route, bit for bit, the decode route's tokens counted in the stats. A session's first
+    prompt on a new runtime has no measured costs, so "auto" takes the prefill program."""
     path, _, _ = tiny
     want_tokens, want_logits = prototype_run(path, PROMPT, 6, prefill=route != "decode")
-    with binding.open(path, units="cpu_only") as bundle, bundle.session(prefill=route) as session:
+    with binding.open(path, units="cpu_only") as bundle, \
+            (bundle.session() if route is None else bundle.session(prefill=route)) as session:
         tokens, logits = session.generate(PROMPT, 6)
         stats = session.stats()
     assert tokens == want_tokens and same(logits, want_logits)
@@ -193,3 +196,15 @@ def test_the_newest_library_build_is_used(tmp_path, monkeypatch):
     assert binding.library_path() == debug
     monkeypatch.setenv("SOLITON_RUNTIME_LIB", str(release))
     assert binding.library_path() == release
+
+
+def test_the_stats_hold_only_the_fields_the_library_wrote():
+    """A library of the same ABI but older writes fewer stats fields and returns the size it wrote; the binding
+    reports only those."""
+    out = binding.StepStats(ctypes.sizeof(binding.StepStats))
+    out.loads, out.kv_handovers, out.load_wait_ns = 3, 4, 5
+    assert binding.written(out)["load_wait_ns"] == 5 and len(binding.written(out)) == 12
+    out.size = binding.StepStats.load_wait_ns.offset              # as the library at d2babc0 writes it
+    fields = binding.written(out)
+    assert fields["loads"] == 3 and fields["kv_handovers"] == 4
+    assert "load_wait_ns" not in fields and "prefill_decode_tokens" not in fields

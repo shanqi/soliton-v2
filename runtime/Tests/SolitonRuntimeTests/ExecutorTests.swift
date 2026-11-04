@@ -16,6 +16,8 @@ final class FakeFunction: LoadedFunction {
     var binds = 0
     var calls = 0
     var fails = false
+    /// Its call that fails when it has made this many calls (then never again).
+    var failsAtCall: Int?
     /// Its call sites hold only their inputs' Core ML arrays, as Core ML's do, not the tensors.
     var arraysOnly = false
     /// The KV caches each of its calls reports handing to the device, before it can fail.
@@ -77,8 +79,9 @@ final class FakeSite: CallSite {
     func run(state: FunctionState?) throws {
         function.onCall?(function.spec.key)
         handOvers = function.handsOver                       // as Core ML's call site: counted before the call can fail
-        if function.fails {
+        if function.fails || function.failsAtCall == function.calls {
             function.fails = false
+            function.failsAtCall = nil
             throw SolitonError.runtime("the call failed")
         }
         if function.callTime > 0 { Thread.sleep(forTimeInterval: function.callTime) }
@@ -105,7 +108,7 @@ final class FakeLoader: FunctionLoader, @unchecked Sendable {
     private var log: [String] = []
     private var made: [(String, () -> FakeFunction?)] = []
     private var failures: Set<String> = []
-    private var refusals: Set<String> = []
+    private var refusals: [String: Int] = [:]
     private var running = 0
     private var peak = 0
     private var loaders: Set<UInt> = []
@@ -131,9 +134,12 @@ final class FakeLoader: FunctionLoader, @unchecked Sendable {
     }
     /// Functions whose next load fails, as a function Core ML cannot load.
     var unloadable: Set<String> {
-        get { locked { refusals } }
-        set { locked { refusals = newValue } }
+        get { locked { Set(refusals.filter { $0.value > 0 }.keys) } }
+        set { locked { refusals = Dictionary(uniqueKeysWithValues: newValue.map { ($0, 1) }) } }
     }
+
+    /// Makes the next `times` loads of `key` fail.
+    func refuse(_ key: String, times: Int) { locked { refusals[key] = times } }
     /// The most loads in flight at once.
     var mostInFlight: Int { locked { peak } }
     /// The threads the loads ran on.
@@ -145,7 +151,9 @@ final class FakeLoader: FunctionLoader, @unchecked Sendable {
             running += 1
             peak = max(peak, running)
             loaders.insert(currentThread())
-            return refusals.remove(spec.key) != nil
+            guard let n = refusals[spec.key], n > 0 else { return false }
+            refusals[spec.key] = n - 1
+            return true
         }
         defer { locked { running -= 1 } }
         if loadTime > 0 { Thread.sleep(forTimeInterval: loadTime) }
@@ -443,10 +451,17 @@ func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
     #expect(waited[.ahead]! < 0.5, "the run waited for \(waited[.ahead]!) of the loads' time")
 }
 
-@Test func aLoadAheadThatFailsFailsTheRunAtItsFunctionsCall() throws {
+@Test func aLoadAheadThatFailsIsMadeAgainAtItsFunctionsCall() throws {
+    // A load ahead that fails once (memory pressure, say) is made again when the run calls the function, as a load on
+    // call would be, and the run goes on; only a load at the call that fails too fails the run, and the next run
+    // loads the function again.
     let (runtime, loader) = chainRuntime(3, loading: LoadPolicy(ahead: 1, threads: 1))     // loads in a known order
     let session = try runtime.session()
     loader.unloadable = ["pkg.f3"]
+    _ = try session.run("p", [["tokens": try int(3)]], keep: false)
+    #expect(loader.loads == ["pkg.f1", "pkg.f3", "pkg.f3", "pkg.f5"] && runtime.resident.isEmpty)
+    #expect(session.stats.loads == 3 && session.stats.loadWaitNanos > 0)
+    loader.refuse("pkg.f3", times: 2)
     do {
         _ = try session.run("p", [["tokens": try int(3)]], keep: false)
         Issue.record("a function that cannot load ran")
@@ -454,11 +469,30 @@ func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
         #expect(e.kind == .residency && e.message.contains("step 1 of p (pkg.f3): pkg.f3: cannot load"), "\(e.message)")
     }
     // f1 was released after its call; f5 may be loading ahead, left to the next run's release
-    #expect(runtime.resident.isSubset(of: ["pkg.f5"]) && session.stats.loads == 1)
+    #expect(runtime.resident.isSubset(of: ["pkg.f5"]) && session.stats.loads == 4)
     _ = try session.run("p", [["tokens": try int(3)]], keep: false)
-    #expect(Array(loader.loads.prefix(2)) == ["pkg.f1", "pkg.f3"])
     #expect(Array(loader.loads.suffix(3)) == ["pkg.f1", "pkg.f3", "pkg.f5"] && runtime.resident.isEmpty)
-    #expect(session.stats.loads == 4)
+    #expect(session.stats.loads == 7)
+}
+
+@Test func eagerLoadsAheadThatFailedAreMadeAgainByTheNextRun() throws {
+    // The decode set loads three at once; the second segment's load fails, and the run fails before it calls that
+    // segment (the first one's call fails). The failed load, still pending and kept by the next run as one of its
+    // eager functions, is made again there rather than failing that run with the old error.
+    let scratch = try Scratch()
+    let loader = FakeLoader()
+    loader.loadTime = 0.01
+    let runtime = try Runtime(url: try twoSegments(scratch), loading: LoadPolicy(ahead: 1, threads: 4), loader: loader)
+    let session = try runtime.session()
+    loader.refuse("sb01.decode_t16", times: 1)
+    loader.failing = ["sb00.decode_t16"]
+    #expect(throws: SolitonError.self) { try session.decode(3) }
+    #expect(runtime.host.pending["sb01.decode_t16"] != nil)
+    try session.reset()
+    try session.decode(3)
+    let decode: Set = ["sb00.decode_t16", "sb01.decode_t16", "head_00.head"]
+    #expect(runtime.loaded == decode && session.logits != nil)
+    #expect(loader.loads.filter { $0 == "sb01.decode_t16" }.count == 2)
 }
 
 @Test(arguments: [1, 2, 4]) func theEagerFunctionsLoadAheadAsManyAtOnceAsThePolicyAllows(_ threads: Int) throws {
@@ -554,7 +588,7 @@ func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels(_ policy:
         #expect(residency.sets == [["sb00.prefill_t16"], ["sb01.prefill_t16"]])
         #expect(calls.allSatisfy { $0.1 == [$0.0] })
     } else {
-        // ADR-040: the second prefill function loads while the first runs its chunks; never a third beside them
+        // ADR-041: the second prefill function loads while the first runs its chunks; never a third beside them
         #expect(residency.sets == [["sb00.prefill_t16"], ["sb00.prefill_t16", "sb01.prefill_t16"]])
         #expect(first.allSatisfy { $0.1 == ["sb00.prefill_t16", "sb01.prefill_t16"] })
         #expect(second.allSatisfy { $0.1 == ["sb01.prefill_t16"] })
@@ -695,7 +729,7 @@ final class Held: @unchecked Sendable {
     #expect(session.stats.kvHandOvers == 4)
 }
 
-// ------------------------------------------------------------------ prefill routes (ADR-040)
+// ------------------------------------------------------------------ prefill routes (ADR-041)
 
 @Test func aSessionPrefillsByDecodeStepsWhenItsRouteSaysSo() throws {
     // By decode steps: no prefill function loads, the decode program's stay loaded, the tokens count as prefilled
@@ -724,30 +758,64 @@ final class Held: @unchecked Sendable {
     let runtime = try Runtime(url: try twoSegments(scratch), loader: loader)
     let decode: Set = ["sb00.decode_t16", "sb01.decode_t16", "head_00.head"]
     // Nothing measured: the prefill program. The decode step after its one chunk loads the decode set again, which
-    // completes the staged cost; the next one, which loads nothing, is the step's.
-    let first = try runtime.session()
+    // gives a staged sample; the next one, which loads nothing, a step. One staged sample is not enough to choose.
+    let first = try runtime.session(prefill: .auto)
     try first.prefill([1, 2])
     #expect(first.stats.prefillDecodeTokens == 0 && runtime.costs.isEmpty)
     try first.decode(3)
-    #expect(runtime.costs["decode_t16"]?.staged != nil && runtime.costs["decode_t16"]?.step == nil)
+    #expect(runtime.costs["decode_t16"]?.stagedCount == 1 && runtime.costs["decode_t16"]?.step == nil)
     try first.decode(4)
-    #expect(runtime.costs["decode_t16"]?.step != nil)
-    // A step of 100 and a staged prefill of 1000: decode steps reach the first token sooner up to 8 tokens.
-    let costs = PrefillCosts(step: 100, staged: 1000)
-    #expect(costs.threshold == 8 && PrefillCosts(step: 100, staged: 1001).threshold == 9)
-    #expect(PrefillCosts(step: 100, staged: nil).threshold == nil && PrefillCosts(step: 600, staged: 1000).threshold == 0)
+    #expect(runtime.costs["decode_t16"]?.step != nil && runtime.costs["decode_t16"]?.threshold == nil)
+    // A step of 100 and staged prefills of at least 1000: decode steps reach the first token sooner up to 8 tokens.
+    let costs = PrefillCosts(steps: [100], staged: [1000, 1500])
     runtime.costs["decode_t16"] = costs
-    let second = try runtime.session()
+    let second = try runtime.session(prefill: .auto)
     try second.prefill(Array(1...8))                          // the decode set loaded: decode steps
     #expect(second.stats.prefillDecodeTokens == 8 && runtime.loaded == decode)
+    let pinned = try runtime.session()                        // the default route is the program's, whatever the costs
     runtime.costs["decode_t16"] = costs
-    let third = try runtime.session()
+    try pinned.prefill(Array(1...8))
+    #expect(pinned.route == .program && pinned.stats.prefillDecodeTokens == 0 && runtime.loaded.isEmpty)
+    try pinned.decode(3)
+    runtime.costs["decode_t16"] = costs
+    let third = try runtime.session(prefill: .auto)
     try third.prefill(Array(1...9))                           // one token more: the prefill program
     #expect(third.stats.prefillDecodeTokens == 0 && runtime.loaded.isEmpty)
     runtime.costs["decode_t16"] = costs
-    let fourth = try runtime.session()
+    let fourth = try runtime.session(prefill: .auto)
     try fourth.prefill([1, 2])                                // the decode set not loaded: the prefill program
     #expect(fourth.stats.prefillDecodeTokens == 0)
     try fourth.reset()
     #expect(fourth.stats == SessionStats())
+}
+
+@Test func theCostModelTakesTheMedianStepAndTheLeastStagedPrefill() {
+    // The threshold is the largest n with (n + 1) steps under the staged cost. It needs two staged samples; the least
+    // of them counts, so a first, cold one gives way; the step is the median of the latest nine, so one slow step
+    // does not move it.
+    #expect(PrefillCosts(steps: [100], staged: [1000, 1000]).threshold == 8)
+    #expect(PrefillCosts(steps: [100], staged: [1001, 1001]).threshold == 9)
+    #expect(PrefillCosts(steps: [600], staged: [1000, 1000]).threshold == 0)
+    #expect(PrefillCosts(steps: [100], staged: [1000]).threshold == nil)
+    #expect(PrefillCosts(steps: [], staged: [1000, 1000]).threshold == nil)
+    #expect(PrefillCosts(steps: [100], staged: [10_000, 1000]).threshold == 8)
+    #expect(PrefillCosts(steps: [100], staged: [1000, 10_000]).threshold == 8)
+    var costs = PrefillCosts(steps: Array(repeating: 100, count: 8) + [5000], staged: [1000, 1000])
+    #expect(costs.step == 100 && costs.threshold == 8)
+    for _ in 0..<9 { costs.record(step: 200) }                  // only the latest nine count
+    #expect(costs.recentSteps.count == 9 && costs.step == 200 && costs.threshold == 3)
+}
+
+@Test func aPrefillByDecodeStepsThatFailsLeavesNoLogits() throws {
+    // Its second decode step fails: the first one's logits, a prefill token's, are not the session's.
+    let scratch = try Scratch()
+    let loader = FakeLoader()
+    let runtime = try Runtime(url: try twoSegments(scratch), loader: loader)
+    let session = try runtime.session(prefill: .decodeSteps)
+    try session.decode(3)
+    #expect(session.logits != nil && session.nextToken != nil)
+    let head = try #require(runtime.host.loaded["head_00.head"] as? FakeFunction)
+    head.failsAtCall = head.calls + 1                         // the prefill's first step calls it; its second fails
+    #expect(throws: SolitonError.self) { try session.prefill([4, 5, 6]) }
+    #expect(session.logits == nil && session.nextToken == nil)
 }

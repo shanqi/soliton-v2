@@ -48,7 +48,7 @@ typedef enum {
 
 typedef enum {
     SOLITON_LOAD_AHEAD = 0,  /* a run loads the functions it calls on background threads, ahead of its calls (the
-                                default): every eager one, and on-demand ones up to `load_ahead` past the one it calls */
+                                default): every eager one, and the next on-demand ones within `load_window` */
     SOLITON_LOAD_ON_CALL = 1 /* each function loads when a run first calls it; one on-demand function at a time */
 } soliton_loading;
 
@@ -59,7 +59,8 @@ typedef struct soliton_open_opts {
     uint32_t kv_buffers;          /* a soliton_kv_buffers */
     const char* component;        /* the component to run; NULL: "text" */
     uint32_t loading;             /* a soliton_loading */
-    uint32_t load_ahead;          /* SOLITON_LOAD_AHEAD: on-demand functions loaded ahead of the one a run calls; 0: 1 */
+    uint32_t load_window;         /* SOLITON_LOAD_AHEAD: on-demand functions a run holds at once, the one it calls and
+                                     those loading ahead (1: one at a time, eager ones still ahead); 0: 2 */
     uint32_t load_threads;        /* SOLITON_LOAD_AHEAD: loads in flight at once; 0: 4 */
 } soliton_open_opts;
 
@@ -72,10 +73,10 @@ typedef struct soliton_sampling {
 } soliton_sampling;
 
 typedef enum {
-    SOLITON_PREFILL_AUTO = 0,    /* by decode steps when the decode program's functions are loaded and the runtime's
-                                    measured costs reach the first token sooner that way, else by the prefill program
-                                    (the default) */
-    SOLITON_PREFILL_PROGRAM = 1, /* by the bundle's prefill program (by decode steps where it has none) */
+    SOLITON_PREFILL_PROGRAM = 0, /* by the bundle's prefill program (by decode steps where it has none): the default */
+    SOLITON_PREFILL_AUTO = 1,    /* by decode steps when the decode program's functions are loaded and the runtime's
+                                    measured costs reach the first token sooner that way, else by the prefill program;
+                                    the route, and so the logits, then depend on what the runtime measured before */
     SOLITON_PREFILL_DECODE = 2   /* by decode steps */
 } soliton_prefill_route;
 

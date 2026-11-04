@@ -53,7 +53,7 @@ public final class Runtime {
     }
 
     /// A new session at KV capacity `capacity` (the largest bucket by default), prefilling as `prefill` says.
-    public func session(capacity: Int? = nil, sampling: SamplingParams = .greedy, prefill: PrefillRoute = .auto)
+    public func session(capacity: Int? = nil, sampling: SamplingParams = .greedy, prefill: PrefillRoute = .program)
         throws -> Session {
         lock.lock()
         defer { lock.unlock() }
@@ -63,30 +63,54 @@ public final class Runtime {
     }
 }
 
-/// How a session prefills a prompt (ADR-040). Both ways leave the states as the bundle's programs compute them, by
+/// How a session prefills a prompt (ADR-041). Both ways leave the states as the bundle's programs compute them, by
 /// different functions: their logits after the prompt differ by the two programs' rounding.
 public enum PrefillRoute: Sendable, Equatable {
-    /// By decode steps when the decode program's functions are loaded and the runtime's measured costs reach the first
-    /// token sooner that way (`PrefillCosts`), else by the prefill program: the default.
-    case auto
-    /// By the bundle's prefill program, stage by stage (by decode steps where the bundle has none).
+    /// By the bundle's prefill program, stage by stage (by decode steps where the bundle has none): the default, whose
+    /// results depend only on the session's own calls.
     case program
+    /// By decode steps when the decode program's functions are loaded and the runtime's measured costs reach the first
+    /// token sooner that way (`PrefillCosts`), else by the prefill program. Short prompts reach their first token
+    /// sooner, but the route, and so the logits, then depend on what the runtime measured before.
+    case auto
     /// By decode steps, one per token, the decode program's functions loaded.
     case decodeSteps
 }
 
-/// The costs a runtime's sessions have measured, from which `PrefillRoute.auto` chooses how to prefill: the latest
-/// decode step that loaded nothing, and the latest one-chunk prefill by the prefill program together with the decode
-/// step after it, which loaded the decode program's functions again. Prefilled by decode steps, a prompt of n tokens
-/// reaches its first token after n + 1 steps; by the prefill program, after the second cost.
+/// The costs a runtime's sessions have measured, from which `PrefillRoute.auto` chooses how to prefill. The step is
+/// the median of the latest few decode steps that loaded nothing; the staged cost, the least measured of a one-chunk
+/// prefill by the prefill program together with the decode step after it (which loads the decode program's functions
+/// again), so that a first, cold sample gives way to warmer ones. Prefilled by decode steps, a prompt of n tokens
+/// reaches its first token after n + 1 steps; by the prefill program, after the staged cost.
 struct PrefillCosts {
-    var step: UInt64?
-    var staged: UInt64?
+    /// The steps the median takes, and the staged samples a threshold needs.
+    static let steps = 9, stagedSamples = 2
+    private(set) var recentSteps: [UInt64] = []
+    private(set) var staged: UInt64?
+    private(set) var stagedCount = 0
+
+    init(steps: [UInt64] = [], staged: [UInt64] = []) {
+        for s in steps { record(step: s) }
+        for s in staged { record(staged: s) }
+    }
+
+    mutating func record(step nanos: UInt64) {
+        recentSteps.append(nanos)
+        if recentSteps.count > Self.steps { recentSteps.removeFirst(recentSteps.count - Self.steps) }
+    }
+
+    mutating func record(staged nanos: UInt64) {
+        staged = min(staged ?? nanos, nanos)
+        stagedCount += 1
+    }
+
+    /// The median of the latest steps (the upper one of an even count).
+    var step: UInt64? { recentSteps.isEmpty ? nil : recentSteps.sorted()[recentSteps.count / 2] }
 
     /// The most tokens decode steps prefill sooner than the prefill program: the largest n with (n + 1) steps under
-    /// the staged cost; nil until both costs are measured.
+    /// the staged cost; nil until a step and two staged samples are measured.
     var threshold: Int? {
-        guard let step, let staged, step > 0, staged > 0 else { return nil }
+        guard let step, let staged, stagedCount >= Self.stagedSamples, step > 0, staged > 0 else { return nil }
         return Int((staged - 1) / step) - 1
     }
 }
@@ -119,9 +143,10 @@ public struct SessionStats: Sendable, Equatable {
 /// - A step program runs in its stages (ADR-038): a prefill runs each stage over all of a prompt's chunks, so each
 ///   prefill function loads once per prompt. A session prefills a prompt and then decodes, never interleaving the two.
 /// - A run loads the functions it calls ahead of its calls, on background threads, as the runtime's `LoadPolicy`
-///   allows (ADR-040): the next prefill function loads while the last one runs its chunks.
-/// - A short prompt may be prefilled by decode steps instead, the decode program's functions staying loaded, when the
-///   runtime's measured costs reach the first token sooner that way (`PrefillRoute`, ADR-040).
+///   allows (ADR-041): the next prefill function loads while the last one runs its chunks.
+/// - A session on the `auto` route prefills a short prompt by decode steps instead, the decode program's functions
+///   staying loaded, when the runtime's measured costs reach the first token sooner that way (`PrefillRoute`,
+///   ADR-041).
 /// - Every tensor a step writes is kept and reused by the next run of its program, and each `predict` step's call
 ///   site (its inputs and output backings bound) is built once, so a decode step allocates no tensor and binds no
 ///   call.
@@ -172,7 +197,7 @@ public final class Session {
         let site: CallSite
     }
 
-    init(runtime: Runtime, capacity: Int?, sampler: Sampler, route: PrefillRoute = .auto) throws {
+    init(runtime: Runtime, capacity: Int?, sampler: Sampler, route: PrefillRoute = .program) throws {
         let p = sampler.params
         guard p.temperature >= 0, p.topP > 0, p.topP <= 1, p.topK >= 0 else {
             throw SolitonError.invalid("sampling at temperature \(p.temperature), top_p \(p.topP), top_k \(p.topK)")
@@ -227,15 +252,17 @@ public final class Session {
         nextToken = nil
         stagedPrefill = nil
         guard let program = bundle.programs[name], !byDecodeSteps(ids.count) else {
-            let stream = sampler.stream                  // the decode program's draws are not the session's
-            defer { sampler.stream = stream }
+            let stream = sampler.stream
+            defer {                                      // the decode program's draws and logits are not the session's,
+                sampler.stream = stream                  // even when a step fails
+                logits = nil
+                nextToken = nil
+            }
             for token in ids {
                 try step(token)
                 stats.prefillTokens += 1
                 stats.prefillDecodeTokens += 1
             }
-            logits = nil
-            nextToken = nil
             return
         }
         guard let chunk = program.first?.attrs["shape"]?.array?.last?.int, chunk > 0 else {
@@ -270,8 +297,8 @@ public final class Session {
 
     /// One decode step of `token` at the session's position: (logits (V,), the next token). The logits tensor is the
     /// session's, rewritten in place by its next decode step: copy what must outlive that. A step that loads nothing
-    /// is the runtime's latest measured step; the first step after a one-chunk prefill by the prefill program, which
-    /// loads the decode program's functions again, completes the latest measured cost of that route.
+    /// is one of the runtime's measured steps; the first step after a one-chunk prefill by the prefill program, which
+    /// loads the decode program's functions again, completes a measured cost of that route.
     @discardableResult
     public func decode(_ token: Int32) throws -> (logits: Tensor, next: Int32) {
         runtime.lock.lock()
@@ -284,9 +311,9 @@ public final class Session {
         stats.lastDecodeNanos = Clock.now() - start
         stats.lastDecodePredictNanos = predictNanos
         if stats.loads == loads {
-            runtime.costs[programName("decode"), default: PrefillCosts()].step = stats.lastDecodeNanos
+            runtime.costs[programName("decode"), default: PrefillCosts()].record(step: stats.lastDecodeNanos)
         } else if let prefill {
-            runtime.costs[programName("decode"), default: PrefillCosts()].staged = prefill + stats.lastDecodeNanos
+            runtime.costs[programName("decode"), default: PrefillCosts()].record(staged: prefill + stats.lastDecodeNanos)
         }
         return out
     }
@@ -395,7 +422,7 @@ public final class Session {
     /// Step program `name` over `chunks` (each chunk's inputs), each stage over every chunk before the next, so that a
     /// function loads once for all of them; one that loads on demand is released when the run next calls another.
     /// The run first releases every function but the eager ones it calls. When it comes to call a function it starts
-    /// the loads ahead its runtime's policy allows, so that they run during its calls (ADR-040). Without `keep`, a
+    /// the loads ahead its runtime's policy allows, so that they run during its calls (ADR-041). Without `keep`, a
     /// chunk's bindings that no later stage reads are dropped when it finishes a stage, as a long prompt's chunks would
     /// otherwise hold every segment's results. A kept run of one chunk (a decode step) reuses the tensors and call
     /// sites of the program's last such run. Returns each chunk's bindings, the persistent ones included.

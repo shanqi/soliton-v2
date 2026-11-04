@@ -18,7 +18,7 @@ STATUS = {1: "SOLITON_E_INVALID", 2: "SOLITON_E_IO", 3: "SOLITON_E_FORMAT", 4: "
 UNITS = {"cpu_and_ne": 0, "cpu_only": 1}
 KV_BUFFERS = {"surface": 0, "host": 1}
 LOADING = {"ahead": 0, "on_call": 1}
-PREFILL = {"auto": 0, "program": 1, "decode": 2}
+PREFILL = {"program": 0, "auto": 1, "decode": 2}
 RUNTIME = pathlib.Path(__file__).resolve().parents[2]
 
 
@@ -33,7 +33,7 @@ class SolitonError(RuntimeError):
 class OpenOpts(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("compute_units", ctypes.c_uint32),
                 ("verify_content_hash", ctypes.c_uint32), ("kv_buffers", ctypes.c_uint32),
-                ("component", ctypes.c_char_p), ("loading", ctypes.c_uint32), ("load_ahead", ctypes.c_uint32),
+                ("component", ctypes.c_char_p), ("loading", ctypes.c_uint32), ("load_window", ctypes.c_uint32),
                 ("load_threads", ctypes.c_uint32)]
 
 
@@ -53,6 +53,12 @@ class StepStats(ctypes.Structure):
                                              "load_ns", "last_decode_ns", "last_decode_predict_ns",
                                              "last_prefill_ns", "kv_handovers", "load_wait_ns",
                                              "prefill_decode_tokens")]
+
+
+def written(stats):
+    """A StepStats' fields that the library wrote: those that end within the `size` it returned."""
+    return {name: getattr(stats, name) for name, _ in StepStats._fields_ if name not in ("size", "reserved")
+            and getattr(StepStats, name).offset + getattr(StepStats, name).size <= stats.size}
 
 
 def library_path():
@@ -117,11 +123,12 @@ class Bundle:
     def __init__(self, lib, handle, path):
         self.lib, self.handle, self.path = lib, handle, path
 
-    def session(self, capacity=None, sampling_params=None, prefill="auto"):
+    def session(self, capacity=None, sampling_params=None, prefill="program"):
         """A session at KV capacity `capacity` (the largest bucket by default), its programs sampling with
-        `sampling_params` (a `sampling(...)`; greedy by default), prefilling by the prefill program ("program"), by
-        decode steps ("decode") or by whichever the runtime's measured costs make faster for the prompt ("auto",
-        the default)."""
+        `sampling_params` (a `sampling(...)`; greedy by default), prefilling by the prefill program ("program", the
+        default), by decode steps ("decode") or by whichever the runtime's measured costs make faster for the prompt
+        ("auto": faster for short prompts, but the route and so the logits depend on what the runtime measured
+        before)."""
         params = sampling_params
         opts = SessionOpts(ctypes.sizeof(SessionOpts), capacity or 0,
                            ctypes.pointer(params) if params is not None else None, PREFILL[prefill])
@@ -176,9 +183,10 @@ class Session:
         _check(self.lib, self.lib.soliton_reset(self.handle))
 
     def stats(self):
+        """The session's diagnostics: the fields the library wrote (an older library of the same ABI writes fewer)."""
         out = StepStats(ctypes.sizeof(StepStats))
         _check(self.lib, self.lib.soliton_stats(self.handle, ctypes.byref(out)))
-        return {name: getattr(out, name) for name, _ in StepStats._fields_ if name not in ("size", "reserved")}
+        return written(out)
 
     @property
     def position(self):
@@ -211,14 +219,15 @@ class Session:
 
 
 def open(path, units="cpu_and_ne", verify_hash=False, component="text", kv_buffers="surface",  # noqa: A001
-         loading="ahead", load_ahead=0, load_threads=0, lib=None):
+         loading="ahead", load_window=0, load_threads=0, lib=None):
     """The bundle at `path` on `units` ("cpu_and_ne" or "cpu_only"), its sessions' KV caches on IOSurface-backed
     buffers ("surface", the default) or page-aligned host memory ("host"), its functions loaded ahead of a run's calls
-    on background threads ("ahead", the default: `load_ahead` on-demand functions past the one a run calls and
-    `load_threads` loads at once, 0 for the library's defaults of 1 and 4) or as a run calls them ("on_call")."""
+    on background threads ("ahead", the default: at most `load_window` on-demand functions held at once and
+    `load_threads` loads in flight, 0 for the library's defaults of 2 and 4) or as a run calls them ("on_call").
+    A library older than an option ignores it (the C ABI's appended fields)."""
     lib = library(lib)
     opts = OpenOpts(ctypes.sizeof(OpenOpts), UNITS[units], int(verify_hash), KV_BUFFERS[kv_buffers], component.encode(),
-                    LOADING[loading], load_ahead, load_threads)
+                    LOADING[loading], load_window, load_threads)
     handle = ctypes.c_void_p()
     _check(lib, lib.soliton_bundle_open(str(path).encode(), ctypes.byref(opts), ctypes.byref(handle)))
     return Bundle(lib, handle, path)

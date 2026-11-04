@@ -103,8 +103,8 @@ public func soliton_bundle_open(_ path: UnsafePointer<CChar>?, _ opts: UnsafePoi
             if let name = field(opts, \.component), let name { component = String(cString: name) }
             switch field(opts, \.loading) ?? SOLITON_LOAD_AHEAD.rawValue {
             case SOLITON_LOAD_AHEAD.rawValue:
-                let ahead = field(opts, \.load_ahead) ?? 0, threads = field(opts, \.load_threads) ?? 0
-                loading = LoadPolicy(ahead: ahead == 0 ? LoadPolicy.ahead.ahead : Int(ahead),
+                let window = field(opts, \.load_window) ?? 0, threads = field(opts, \.load_threads) ?? 0
+                loading = LoadPolicy(ahead: window == 0 ? LoadPolicy.ahead.ahead : Int(window) - 1,
                                      threads: threads == 0 ? LoadPolicy.ahead.threads : Int(threads))
             case SOLITON_LOAD_ON_CALL.rawValue: loading = .onCall
             case let other: throw SolitonError.invalid("soliton_bundle_open: loading \(other)")
@@ -128,13 +128,13 @@ public func soliton_session_create(_ b: OpaquePointer?, _ opts: UnsafePointer<so
         guard let b, let out else { throw SolitonError.invalid("soliton_session_create: b and out must not be NULL") }
         out.pointee = nil
         let bundle = Unmanaged<BundleHandle>.fromOpaque(UnsafeRawPointer(b)).takeUnretainedValue()
-        var capacity: Int?, params = SamplingParams.greedy, route = PrefillRoute.auto
+        var capacity: Int?, params = SamplingParams.greedy, route = PrefillRoute.program
         if let opts {
             if let c = field(opts, \.capacity), c > 0 { capacity = Int(c) }
             if let p = field(opts, \.sampling) { params = try sampling(p) }
-            switch field(opts, \.prefill) ?? SOLITON_PREFILL_AUTO.rawValue {
-            case SOLITON_PREFILL_AUTO.rawValue: route = .auto
+            switch field(opts, \.prefill) ?? SOLITON_PREFILL_PROGRAM.rawValue {
             case SOLITON_PREFILL_PROGRAM.rawValue: route = .program
+            case SOLITON_PREFILL_AUTO.rawValue: route = .auto
             case SOLITON_PREFILL_DECODE.rawValue: route = .decodeSteps
             case let other: throw SolitonError.invalid("soliton_session_create: prefill route \(other)")
             }

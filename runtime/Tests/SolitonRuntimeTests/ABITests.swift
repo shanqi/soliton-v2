@@ -28,7 +28,7 @@ let openSize = UInt32(MemoryLayout<soliton_open_opts>.size)
 func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, OpaquePointer?) {
     var handle: OpaquePointer?
     var o = opts ?? soliton_open_opts(size: openSize, compute_units: 1, verify_content_hash: 0, kv_buffers: 0,
-                                      component: nil, loading: 0, load_ahead: 0, load_threads: 0)
+                                      component: nil, loading: 0, load_window: 0, load_threads: 0)
     let status = url.path.withCString { soliton_bundle_open($0, &o, &handle) }
     return (status, handle)
 }
@@ -47,7 +47,7 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     #expect(lastError().contains("the bundle needs macOS 99.0"))
     let url = try syntheticBundle(scratch)
     var opts = soliton_open_opts(size: openSize, compute_units: 7, verify_content_hash: 0, kv_buffers: 0, component: nil,
-                                 loading: 0, load_ahead: 0, load_threads: 0)
+                                 loading: 0, load_window: 0, load_threads: 0)
     #expect(open(url, opts).0 == SOLITON_E_INVALID && lastError().contains("compute units 7"))
     opts.compute_units = 1
     opts.kv_buffers = 7
@@ -100,7 +100,7 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     opts.prefill = 7
     var older: OpaquePointer?
     #expect(soliton_session_create(bundle, &opts, &older) == SOLITON_OK)
-    #expect(Unmanaged<SessionHandle>.fromOpaque(UnsafeRawPointer(older!)).takeUnretainedValue().session.route == .auto)
+    #expect(Unmanaged<SessionHandle>.fromOpaque(UnsafeRawPointer(older!)).takeUnretainedValue().session.route == .program)
     soliton_session_destroy(older)
     opts.size = UInt32(MemoryLayout<soliton_session_opts>.size)
     opts.prefill = 0
@@ -184,7 +184,8 @@ final class Seen: @unchecked Sendable {
 
 @Test func theLoadingOptionsSetTheRuntimesPolicyAndZeroTakesTheirDefaults() throws {
     // The fields after `component` are ABI 1's later ones: a caller's struct that ends before them, or zeros in them,
-    // take the defaults (one function ahead, four loads at a time).
+    // take the defaults (two on-demand functions held at once, four loads at a time). A window of one holds one
+    // on-demand function at a time and still loads the eager ones ahead.
     let scratch = try Scratch()
     let url = try syntheticBundle(scratch)
     func policy(_ opts: soliton_open_opts) throws -> LoadPolicy {
@@ -194,11 +195,13 @@ final class Seen: @unchecked Sendable {
         return Unmanaged<BundleHandle>.fromOpaque(UnsafeRawPointer(handle!)).takeUnretainedValue().runtime.loading
     }
     var opts = soliton_open_opts(size: openSize, compute_units: 1, verify_content_hash: 0, kv_buffers: 0, component: nil,
-                                 loading: 0, load_ahead: 0, load_threads: 0)
+                                 loading: 0, load_window: 0, load_threads: 0)
     #expect(try policy(opts) == .ahead && LoadPolicy.ahead == LoadPolicy(ahead: 1, threads: 4))
-    opts.load_ahead = 2
-    opts.load_threads = 4
-    #expect(try policy(opts) == LoadPolicy(ahead: 2, threads: 4))
+    opts.load_window = 3
+    opts.load_threads = 2
+    #expect(try policy(opts) == LoadPolicy(ahead: 2, threads: 2))
+    opts.load_window = 1
+    #expect(try policy(opts) == LoadPolicy(ahead: 0, threads: 2))
     opts.size = UInt32(MemoryLayout<soliton_open_opts>.offset(of: \.loading)!)    // an ABI 1 struct before them
     #expect(try policy(opts) == .ahead)
     opts.size = openSize

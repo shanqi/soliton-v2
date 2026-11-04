@@ -34,7 +34,7 @@ public protocol FunctionLoader: Sendable {
     func load(_ spec: FunctionSpec, bundle: URL) throws -> LoadedFunction
 }
 
-/// When a runtime loads the functions a step program calls (ADR-040). Loading ahead, a run starts each function's
+/// When a runtime loads the functions a step program calls (ADR-041). Loading ahead, a run starts each function's
 /// load on a background thread before it calls it, in the order it calls them: every eager function of the program,
 /// and on-demand ones up to `ahead` past the one it calls, so their loads overlap its calls. At most `threads` loads
 /// are in flight at once. On call, a function loads when the run first calls it, and one on-demand function is
@@ -258,7 +258,7 @@ struct LoadTime {
     let wait: UInt64
 }
 
-/// The functions a runtime holds loaded (11-runtime.md's ModelHost), with ADR-035's, ADR-038's and ADR-040's
+/// The functions a runtime holds loaded (11-runtime.md's ModelHost), with ADR-035's, ADR-038's and ADR-041's
 /// residency: a step program's run first releases every function but the eager ones it calls; an eager function stays
 /// loaded until another program runs; an on-demand one is released when the run next calls another. A run may start
 /// loads ahead on background threads (`load(ahead:)`); a function loading counts as resident from the start of its
@@ -320,29 +320,42 @@ final class ModelHost {
         }
     }
 
-    /// The function `key`: loaded already, its load ahead waited for, or loaded now on this thread. Returns the
-    /// function, its load's generation, and the load's time if this call took the load (nil if it was loaded).
+    /// The function `key`: loaded already, its load ahead waited for, or loaded now on this thread. A load ahead that
+    /// failed (one of several at once under memory pressure, say) is made again here, as a load on call would be, so
+    /// only a load made when the function is called fails the run. Returns the function, its load's generation, and
+    /// the load's time if this call took the load (nil if it was loaded).
     func function(_ key: String) throws -> (LoadedFunction, Int, LoadTime?) {
         if let f = loaded[key] { return (f, generations[key]!, nil) }
         let f: LoadedFunction, time: LoadTime
         if let load = pending.removeValue(forKey: key) {
             let start = Clock.now()
             let (result, nanos) = load.take()
-            let waited = Clock.now() - start
-            f = try result.get()                            // a load ahead that failed fails here, as a load would
-            time = LoadTime(load: nanos, wait: waited)
+            if case .success(let taken) = result {
+                f = taken
+                time = LoadTime(load: nanos, wait: Clock.now() - start)
+            } else {
+                let (again, retried) = try loadNow(key)
+                f = again
+                time = LoadTime(load: nanos + retried, wait: Clock.now() - start)
+            }
         } else {
-            let spec = try spec(key)
-            onLoad?(resident.union([key]))
-            let start = Clock.now()
-            f = try loader.load(spec, bundle: bundle.url)
-            let nanos = Clock.now() - start
+            let (now, nanos) = try loadNow(key)
+            f = now
             time = LoadTime(load: nanos, wait: nanos)
         }
         generation += 1
         loaded[key] = f
         generations[key] = generation
         return (f, generation, time)
+    }
+
+    /// The function `key` loaded on this thread, and the load's time.
+    private func loadNow(_ key: String) throws -> (LoadedFunction, UInt64) {
+        let spec = try spec(key)
+        onLoad?(resident.union([key]))
+        let start = Clock.now()
+        let f = try loader.load(spec, bundle: bundle.url)
+        return (f, Clock.now() - start)
     }
 
     /// Release every function but `keep`, loaded or loading.
