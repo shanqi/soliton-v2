@@ -104,11 +104,13 @@ def test_teacher_forced_and_greedy_agree_on_a_hybrid_model():
 def fake_reference(argv):
     """What reference mode writes, for a one-prompt set."""
     arg = dict(zip(argv[3::2], argv[4::2], strict=True))
-    out, positions = pathlib.Path(arg["--out"]), int(arg["--positions"])
+    job = json.loads(pathlib.Path(arg["--job"]).read_text())
+    out, positions = pathlib.Path(arg["--out"]), job["protocol"]["teacher_forced"]["positions"]
     np.save(out / "logprobs.npy", np.zeros((1, positions, 4), np.float16))
     build = {"settings": {"mode": "fp32", "device": "Device(gpu, 0)", "activations": "float32",
                           "tf32": {"MLX_ENABLE_TF32": "0", "matmul_error": 6e-7, "limit": 1e-5}},
-             "versions": {"mlx": importlib.metadata.version("mlx")}, "prompts": [{"index": 0, "tokens": [1, 2]}]}
+             "versions": {"mlx": importlib.metadata.version("mlx"), "mlx_lm": importlib.metadata.version("mlx-lm")},
+             "prompts": [{"index": 0, "tokens": [1, 2]}]}
     (out / "build.json").write_text(json.dumps(build))
 
 
@@ -150,15 +152,171 @@ def test_an_entry_with_another_key_is_an_error(tmp_path):
 
 
 def test_the_key_names_every_input():
-    base = refs.key("sha256:aa", "v1", 32)
-    assert refs.key("sha256:aa", "v1", 32) == base
-    assert len({base[1], refs.key("sha256:bb", "v1", 32)[1], refs.key("sha256:aa", "v1", 16)[1]}) == 3
+    v1 = prompts.revision("v1")
+    base = refs.key("sha256:aa", v1, refs.protocol(32))
+    assert refs.key("sha256:aa", v1, refs.protocol(32)) == base
+    others = {refs.key("sha256:bb", v1, refs.protocol(32))[1], refs.key("sha256:aa", v1, refs.protocol(16))[1],
+              refs.key("sha256:aa", prompts.revision("oracles-v1"), refs.protocol(32))[1]}
+    assert len({base[1], *others}) == 4
     assert set(base[0]) == {"checkpoint_hash", "mlx", "mode", "dataset", "protocol"}
 
 
-def test_prompt_set_v1_is_pinned():
+def test_m0_entries_keep_their_keys():
+    """M0's protocol is unchanged, so the entries `soliton eval refs <checkpoint>` built before step 1.8 are read
+    again (the 27B's v1 entry, 2dc796e8a0f942a1, has this protocol hash)."""
+    assert refs.sha256(refs.protocol(32)) == "sha256:08c0ebaf4c65a3eade59e377966f70bfb422faa728265895d41dfdd43fdc8ac8"
+
+
+def test_prompt_sets_are_pinned():
     assert prompts.revision("v1") == "soliton-prompts/v1@sha256:8beca2b4352040ef"
+    assert prompts.revision("oracles-v1") == "soliton-prompts/oracles-v1@sha256:c976405c36e6a9b2"
+
+
+def test_document_sets_are_pinned_and_refuse_other_texts(monkeypatch):
+    from soliton_harness.eval import documents
+
+    parity = documents.texts("parity-v1")
+    assert len(parity) == len(documents.DOCUMENT_SETS["parity-v1"]["prefill"]) == 8
+    assert len(documents.texts("long-v1")) == 2
+    assert documents.revision("parity-v1") == "soliton-documents/parity-v1@sha256:53d8db2db614ba98"
+    real = documents._read
+    monkeypatch.setattr(documents, "_read", lambda kind, name: real(kind, name) + " ")
+    with pytest.raises(documents.DatasetError, match="not the pinned ones"):
+        documents.texts("parity-v1")
+
+
+class Words:
+    """A tokenizer of whitespace-separated words, with or without a chat template that renders messages verbatim."""
+
+    def __init__(self, template=True):
+        self.chat_template = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}" if template else None
+
+    def encode(self, text, add_special_tokens=True):
+        return [len(w) for w in text.split()]
+
+    def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False, enable_thinking=False):
+        text = "".join(f"<{m['role']}> {m['content']} " for m in messages) + ("<assistant> " if add_generation_prompt
+                                                                               else "")
+        text += "<think-on> " if enable_thinking else ""
+        return self.encode(text) if tokenize else text
+
+
+def test_render_takes_raw_text_ids_and_chat_messages():
+    words = Words()
+    chat = {"mode": "chat", "messages": [{"role": "user", "content": "a bb"}]}
+    assert prompts.render(words, "a bb ccc") == [1, 2, 3]
+    assert prompts.render(words, {"mode": "raw", "text": "a bb"}) == [1, 2]
+    assert prompts.render(words, {"mode": "ids", "ids": [7, 8]}) == [7, 8]
+    assert prompts.render(words, chat) == words.encode("<user> a bb <assistant> ")
+    assert prompts.render(words, {**chat, "mode": "chat-thinking"})[-1] == len("<think-on>")
+    assert prompts.render(Words(template=False), chat) == [len("User:"), 1, 2, len("Assistant:")]
+
+
+def test_the_turn_suffix_is_what_follows_the_first_answer():
+    assert prompts.turn_suffix(Words(), "a", "b cc") == Words().encode("<user> b cc <assistant> ")
+    assert prompts.turn_suffix(Words(template=False), "a", "b cc") == [len("User:"), 1, 2, len("Assistant:")]
+
+
+def component(steps, outputs=("hidden_out", "kv_k_new")):
+    functions = [{"package": f"components/text/{f}.mlpackage", "name": "decode_t64",
+                  "outputs": [{"name": o, "role": o} for o in outputs]} for f in ("sb00", "sb01", "head_00")]
+    functions[-1]["outputs"] = [{"name": "logits", "role": "logits"}]
+    return {"functions": functions, "step_programs": {"decode_t64": steps, "prefill_t64": []}}
+
+
+def test_segments_are_placed_at_the_last_layer_they_bind():
+    steps = [{"op": "host.embedding_lookup"},
+             {"op": "predict", "function": "sb00.decode_t64", "in": {"hidden": "h", "kv_k_3": "kv_k[3]"},
+              "states": ["conv[0]", "recurrent[2]"]},
+             {"op": "predict", "function": "sb01.decode_t64", "in": {"hidden": "x", "kv_k_3": "kv_k[7]"},
+              "states": ["conv[4]"]},
+             {"op": "predict", "function": "head_00.decode_t64", "in": {"hidden": "y"}}]
+    assert refs.segments(component(steps)) == [("sb00", 3), ("sb01", 7)]
+    assert refs.boundary_layers(component(steps)) == [3, 7]
+    steps[2]["in"], steps[2]["states"] = {"hidden": "x"}, []
+    assert refs.segments(component(steps)) is None                  # a segment that binds no layered state
+    steps[2]["in"] = {"hidden": "x", "kv_k_3": "kv_k[1]"}
+    assert refs.segments(component(steps)) is None                  # layers that do not rise
+
+
+def test_a_bundle_names_its_source_checkpoint():
+    manifest = {"model": {"source": "org/model", "revision": "a" * 40}}
+    assert refs.bundle_source(manifest) == ("org/model", "a" * 40)
+    assert refs.bundle_source(manifest, "/local/dir") == ("/local/dir", None)
+    with pytest.raises(refs.RefsError, match="--reference"):
+        refs.bundle_source({})
 
 
 def test_eval_refs_rejects_bad_positions():
-    assert cli.main(["eval", "refs", "some/checkpoint", "--positions", "0"]) == 2
+    for argv in (["refs", "some/checkpoint", "--positions", "0"], ["parity", "b.soliton", "--positions", "-1"],
+                 ["long", "b.soliton", "--max-position", "0"], ["parity", "b.soliton", "--boundary-positions", "-2"]):
+        with pytest.raises(SystemExit) as stop:
+            cli.main(["eval", *argv])
+        assert stop.value.code == 2, argv
+    with pytest.raises(SystemExit):
+        cli.main(["eval", "parity", "b.soliton", "--max-position", "64"])       # long's and refs' option alone
+
+
+def test_an_entry_built_by_another_mlx_lm_is_refused(tmp_path):
+    ckpt, root = checkpoint(tmp_path), tmp_path / "results"
+    folder, meta, _ = refs.refs(ckpt, root=root, runner=fake_reference)
+    (folder / "meta.json").write_text(json.dumps({**meta, "versions": {**meta["versions"], "mlx_lm": "0.0.1"}}))
+    with pytest.raises(refs.RefsError, match="built with mlx-lm 0.0.1"):
+        refs.refs(ckpt, root=root, runner=fake_reference)
+
+
+def test_each_protocol_places_its_evaluated_positions():
+    tokens = list(range(100))
+    m0 = refs.protocol(8)
+    assert reference.evaluated(m0, tokens, 0) == (tokens, [[92, 100]])
+    docs = refs.document_protocol((5, 30), 16)
+    assert reference.evaluated(docs, tokens, 1) == (tokens[:46], [[30, 46]])
+    bands = refs.band_protocol([(0, 32), (32, 64)], 8)
+    assert reference.evaluated(bands, tokens, 0) == (tokens[:64], [[24, 32], [56, 64]])
+    with pytest.raises(ValueError, match="too few"):
+        reference.evaluated(refs.document_protocol((95,), 16), tokens, 0)
+
+
+def test_long_bands_double_up_to_the_largest_position():
+    from soliton_harness.eval import long
+
+    assert long.bands(8192) == [(0, 512), (512, 1024), (1024, 2048), (2048, 4096), (4096, 8192)]
+    assert long.bands(3000) == [(0, 512), (512, 1024), (1024, 2048), (2048, 3000)]
+    assert long.bands(512) == [(0, 512)]
+
+
+def test_positions_spread_evenly_over_a_dataset():
+    from soliton_harness.eval import parity
+
+    data = refs.prompt_dataset("v1")
+    assert parity.per_text(data, 256) == 32 and parity.default_positions(data) == 256
+    with pytest.raises(refs.RefsError, match="spread evenly"):
+        parity.per_text(data, 100)
+    with pytest.raises(refs.RefsError):
+        parity.per_text(data, 0)
+
+
+def test_a_document_protocol_names_its_boundaries_and_chunks():
+    spec = refs.boundary_spec([3, 7], 64)
+    protocol = refs.document_protocol((37, 64), 256, spec)
+    assert protocol["boundaries"] == {"layers": [3, 7], "positions": 64, "dtype": "float32"}
+    assert protocol["chunk"] == refs.CHUNK and protocol["repeat"] == "first text"
+    assert refs.sha256(protocol) != refs.sha256(refs.document_protocol((37, 64), 256))
+    assert refs.boundary_spec(None, 64) is None and refs.boundary_spec([3], 0) is None
+
+
+def test_boundaries_are_placed_from_the_largest_buckets_decode_program():
+    steps = {size: [{"op": "predict", "function": f"sb00.decode_t{size}", "in": {"kv": f"kv_k[{layer}]"}}]
+             for size, layer in ((512, 3), (4096, 5))}
+    found = {"functions": [{"package": "components/text/sb00.mlpackage", "name": f"decode_t{size}",
+                            "outputs": [{"name": "hidden_out", "role": "hidden_out"}]} for size in (512, 4096)],
+             "states": [{"kind": "kv", "buckets": [512, 4096]}],
+             "step_programs": {"decode_t512": steps[512], "decode_t4096": steps[4096]}}
+    assert refs.decode_program(found) == "decode_t4096" and refs.segments(found) == [("sb00", 5)]
+
+
+def test_the_reference_keeps_each_positions_top_two():
+    lp = np.log(np.array([[0.1, 0.6, 0.3], [0.5, 0.2, 0.3]], np.float32))
+    ids, gaps = reference.top_two(lp)
+    assert ids.tolist() == [[1, 2], [0, 2]] and gaps.tolist() == pytest.approx([np.log(2), np.log(5 / 3)])
+    assert np.isfinite(lp).all()                                   # the rows are given back as they were
