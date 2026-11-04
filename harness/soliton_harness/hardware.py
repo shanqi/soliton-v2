@@ -23,14 +23,16 @@ class HardwareError(RuntimeError):
     """A fingerprint field that could not be read."""
 
 
-def command(*argv):
-    """A tool's standard output; a tool named without a path is one of TOOLS, by its absolute path."""
+def command(*argv, timeout_s=120):
+    """A tool's standard output; a tool named without a path is one of TOOLS, by its absolute path. A tool that runs
+    longer than `timeout_s` is stopped and fails."""
     argv = [TOOLS.get(argv[0], argv[0]), *argv[1:]]
     if not os.path.isabs(argv[0]):
         raise HardwareError(f"`{argv[0]}` must be given by an absolute path")
     try:
-        return subprocess.run(argv, capture_output=True, text=True, check=True, close_fds=False).stdout.strip()
-    except (OSError, subprocess.CalledProcessError) as exc:
+        return subprocess.run(argv, capture_output=True, text=True, check=True, close_fds=False,
+                              timeout=timeout_s).stdout.strip()
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise HardwareError(f"`{' '.join(argv)}` failed: {exc}") from None
 
 

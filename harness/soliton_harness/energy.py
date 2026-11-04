@@ -97,16 +97,17 @@ class Capture:
                 except (subprocess.TimeoutExpired, OSError):
                     continue
             # under sudo, SIGKILL ends sudo but not the root powermetrics it started
-            self.stuck = proc.poll() is None or (self.prefix[0] == SUDO and powermetrics_running())
+            self.stuck = proc.poll() is None or (self.prefix[0] == SUDO and capture_running(self.path))
         finally:
             self.log.close()
             self.proc = None
 
 
-def powermetrics_running():
-    """Whether a powermetrics process runs on this machine (`pgrep`, spawned without forking)."""
+def capture_running(path):
+    """Whether a process writing this capture (its argv holds `-o <path>`) still runs (`pgrep -f`, spawned without
+    forking); another powermetrics on the machine does not count."""
     try:
-        found = subprocess.run(["/usr/bin/pgrep", "-x", "powermetrics"], capture_output=True, close_fds=False,
+        found = subprocess.run(["/usr/bin/pgrep", "-f", "--", f"-o {path}"], capture_output=True, close_fds=False,
                                timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return True  # unknown: assume the worst

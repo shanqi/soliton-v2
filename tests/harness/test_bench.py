@@ -489,13 +489,40 @@ def test_terminations_stop_a_bench_at_its_next_safe_point():
     import signal
 
     before = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(KeyboardInterrupt, match="signal 15"), bench.terminations_interrupt():
+    with bench.terminations_interrupt():
         os.kill(os.getpid(), signal.SIGTERM)
-        for _ in range(1000):  # the handler only notes the signal
+        for _ in range(1000):  # the handler only notes the signal: nothing is raised here
             pass
-        assert bench.Termination.requested == signal.SIGTERM
-        bench.interruptible_sleep(5)  # a safe point: it raises within half a second
+        noted = bench.Termination.requested
+        with pytest.raises(KeyboardInterrupt, match="signal 15"):
+            bench.interruptible_sleep(5)  # a safe point: it raises within half a second
+    assert noted == signal.SIGTERM
     assert signal.getsignal(signal.SIGTERM) == before and bench.Termination.requested is None
+
+
+def test_a_second_signal_stops_at_once():
+    import signal
+
+    with bench.terminations_interrupt():
+        os.kill(os.getpid(), signal.SIGINT)
+        for _ in range(1000):
+            pass
+        with pytest.raises(KeyboardInterrupt, match="a second time"):
+            os.kill(os.getpid(), signal.SIGINT)
+            for _ in range(100000):  # not a safe point: only an immediate raise ends this
+                pass
+
+
+CHILD = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
+
+
+def gone(pid_file):
+    pid = int(pid_file.read_text())
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def test_a_termination_stops_the_engine_process_within_a_guard_interval(tmp_path, monkeypatch):
@@ -503,11 +530,111 @@ def test_a_termination_stops_the_engine_process_within_a_guard_interval(tmp_path
     import time
 
     monkeypatch.setattr(bench, "GUARD_INTERVAL_S", 0.1)
-    start = time.monotonic()
-    with pytest.raises(KeyboardInterrupt), bench.terminations_interrupt():
-        bench.Termination.requested = signal.SIGTERM
-        bench.run_engine([sys.executable, "-c", "import time; time.sleep(60)"], tmp_path / "a.log")
-    assert time.monotonic() - start < 20
+    pid_file = tmp_path / "pid"
+    with bench.terminations_interrupt():
+        def stop_soon():
+            time.sleep(0.5)
+            bench.Termination.requested = signal.SIGTERM
+
+        import threading
+        threading.Thread(target=stop_soon).start()
+        start = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            bench.run_engine([sys.executable, "-c", CHILD, str(pid_file)], tmp_path / "a.log")
+        assert time.monotonic() - start < 20 and gone(pid_file)
+
+
+def test_an_engine_killed_by_a_group_signal_is_a_stop_not_an_engine_failure(tmp_path):
+    """A terminal's Ctrl-C reaches the engine too and ends it; the bench must stop, not record an engine failure, and
+    an interrupt in the last run must not be lost."""
+    import signal
+
+    def runner(argv, log_path, timeout_s, guard):
+        bench.Termination.requested = signal.SIGINT  # the group's signal: the harness's handler noted it...
+        return bench.run_engine([sys.executable, "-c", "import os, signal; signal.signal(signal.SIGINT, "
+                                 "signal.SIG_DFL); os.kill(os.getpid(), signal.SIGINT)"], log_path, timeout_s, guard)
+
+    with bench.terminations_interrupt(), pytest.raises(KeyboardInterrupt):  # ...and the engine died of it
+        run_bench(tmp_path, [ne_arm(tmp_path)], runner, runs=1)
+    results_store = store.Store(tmp_path / "results")
+    recs = results_store.read_run(results_store.run_ids()[0])
+    assert not [r for r in recs if r["kind"] == "error"]
+    assert recs[-1]["kind"] == "partial" and recs[-1]["plan_index"] == 0 and recs[-1]["completed"] == 0
+
+
+def test_a_log_that_cannot_print_never_stops_a_bench(tmp_path):
+    def log(line):
+        raise OSError(5, "Input/output error")  # a closed terminal
+
+    run, results = bench.benchmark([mlx_arm(tmp_path), ne_arm(tmp_path)], ["W1-short"], runs=1,
+                                   root=tmp_path / "results", log=log, runner=FakeEngines(lambda argv: 10.0),
+                                   fingerprint=FINGERPRINT, environment=lambda: dict(ENV),
+                                   guard=bench.MemoryGuard(Readings()), sleep=lambda s: None)
+    assert results and results_of(run)[0][-1]["kind"] == "result"
+
+
+def test_a_guard_stop_is_marked_on_the_run_for_the_exit_status(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "GUARD_INTERVAL_S", 0.05)
+
+    def runner(argv, log_path, timeout_s, guard):
+        return bench.run_engine([sys.executable, "-c", "import time; time.sleep(60)"], log_path, timeout_s, guard)
+
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], runner, runs=1,
+                       guard=bench.MemoryGuard(Readings(pressure=[4, 4, 4])))
+    assert run.stopped.startswith("memory guard: memory pressure critical")
+
+
+def test_a_prompt_that_cannot_be_made_is_an_error_record_and_the_bench_goes_on(tmp_path, monkeypatch):
+    real = workloads.prompt_tokens
+
+    def prompt_tokens(seed, count, vocab):
+        if seed == 0:
+            raise OSError(28, "No space left on device")
+        return real(seed, count, vocab)
+
+    monkeypatch.setattr(workloads, "prompt_tokens", prompt_tokens)
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=2)
+    recs, results = results_of(run)
+    assert [(r["plan_index"], r["message"][:30]) for r in recs if r["kind"] == "error"] == [
+        (0, "the prompt could not be writte")]
+    assert results[("soliton/coreml/ne", "decode_tok_s")]["n_runs"] == 1
+
+
+def test_a_raw_output_that_cannot_be_kept_still_gives_samples(tmp_path):
+    engines = FakeEngines(lambda argv: 10.0)
+
+    def runner(argv, log_path, timeout_s, guard):
+        (log_path.parent / "000.json").mkdir(exist_ok=True)  # the raw output's path is taken
+        return engines(argv, log_path, timeout_s, guard)
+
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], runner, runs=1)
+    recs, results = results_of(run)
+    assert [r["message"][:39] for r in recs if r["kind"] == "error"] == ["the engine's raw output could not be ke"]
+    assert len([r for r in recs if r["kind"] == "sample"]) == 4 and results
+
+
+def test_an_energy_type_error_keeps_the_samples(tmp_path, monkeypatch):
+    fake = tmp_path / "powermetrics"
+    fake.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(600)\n")
+    fake.chmod(0o755)
+
+    def broken(capture, started_ns, result):
+        raise TypeError("an unexpected plist value")
+
+    monkeypatch.setattr(bench, "run_energy", broken)
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=1, energy_runs=True,
+                       energy_prefix=[str(fake)], idle_s=0)
+    recs, _ = results_of(run)
+    assert [r["message"][:34] for r in recs if r["kind"] == "error"] == ["energy: an unexpected plist value;"]
+    assert len([r for r in recs if r["kind"] == "sample" and r["plan_index"] == 1]) == 4
+
+
+def test_the_fingerprint_comes_from_the_benchs_one_driver(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(hardware, "fingerprint", lambda driver=None: seen.append(driver) or FINGERPRINT)
+    bench.benchmark([ne_arm(tmp_path)], ["W1-short"], runs=1, root=tmp_path / "results", log=lambda line: None,
+                    runner=FakeEngines(lambda argv: 10.0), environment=lambda: dict(ENV), sleep=lambda s: None)
+    assert seen == [tmp_path / "soliton-bench-driver"]
 
 
 def test_a_neural_engine_baseline_arm_carries_the_placement_verdict(tmp_path):
@@ -669,8 +796,9 @@ def test_a_capture_that_cannot_be_stopped_stops_the_bench(tmp_path, monkeypatch)
     run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=2, energy_runs=True,
                        energy_prefix=[str(fake)], idle_s=0)
     recs, _ = results_of(run)
-    assert recs[-1]["kind"] == "partial" and recs[-1]["completed"] == 2
+    assert recs[-1]["kind"] == "partial" and recs[-1]["completed"] == 2 and "plan_index" not in recs[-1]
     assert [r["message"][:30] for r in recs if r["kind"] == "error"][-1] == "energy capture: powermetrics o"
+    assert run.stopped.startswith("energy capture")
 
 
 def test_the_hello_names_the_commit_the_harness_ran_from(tmp_path):

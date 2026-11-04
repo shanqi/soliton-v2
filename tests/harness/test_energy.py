@@ -170,3 +170,21 @@ def test_an_energy_run_whose_capture_cannot_be_read_keeps_its_samples(tmp_path, 
     assert len(energy_samples) == 4 and not any("energy" in s for s in energy_samples)
     assert {s["run_kind"] for s in energy_samples} == {"diagnostic"}
     assert "energy_per_token_mj" not in {r["metric"] for r in results}
+
+
+
+def test_a_capture_counts_as_running_only_while_its_own_process_runs(tmp_path):
+    import subprocess
+
+    script = tmp_path / "pm"
+    script.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+    script.chmod(0o755)
+    mine, other = tmp_path / "mine.plist", tmp_path / "other.plist"
+    proc = subprocess.Popen([str(script), "-i", "200", "-f", "plist", "-o", str(other)])
+    try:
+        time.sleep(0.5)
+        assert energy.capture_running(other) and not energy.capture_running(mine)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert not energy.capture_running(other)

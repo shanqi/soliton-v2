@@ -208,8 +208,8 @@ SOURCE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 def source_revision(root=SOURCE_ROOT):
-    """The working tree's commit as a version suffix (`+g<sha>`, `.dirty` with uncommitted changes to tracked files),
-    or "" outside a git checkout; git is spawned by its absolute path, without forking."""
+    """The working tree's commit as a version suffix (`+g<sha>`, `.dirty` when the tree differs from it), or ""
+    outside a git checkout; git is spawned by its absolute path, without forking."""
     def git(*argv):
         return subprocess.run(["/usr/bin/git", "-C", str(root), *argv], capture_output=True, text=True,
                               close_fds=False, timeout=30)
@@ -217,7 +217,7 @@ def source_revision(root=SOURCE_ROOT):
         head = git("rev-parse", "--short=12", "HEAD")
         if head.returncode != 0:
             return ""
-        dirty = git("status", "--porcelain", "--untracked-files=no").stdout.strip()
+        dirty = git("status", "--porcelain").stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return f"+g{head.stdout.strip()}" + (".dirty" if dirty else "")
@@ -290,13 +290,15 @@ class MemoryGuard:
 
 
 def stop_process(proc):
+    """SIGTERM, then SIGKILL; it gives up waiting after SIGKILL's 30 s rather than block the bench's stop forever."""
     if proc.poll() is None:
         proc.terminate()
         try:
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=30)
 
 
 def run_engine(argv, log_path, timeout_s=TIMEOUT_S, guard=None):
@@ -325,6 +327,9 @@ def run_engine(argv, log_path, timeout_s=TIMEOUT_S, guard=None):
         except BaseException:
             stop_process(proc)
             raise
+    # a signal sent to the process group (a terminal's Ctrl-C or hang-up) ends the engine too: the stop it asked for
+    # comes first, so the run counts as stopped, not as an engine failure
+    check_termination()
     text = pathlib.Path(log_path).read_text(encoding="utf-8", errors="replace")
     for line in reversed(text.splitlines()):
         if line.startswith(RESULT_PREFIX):
@@ -398,8 +403,8 @@ def measured_run(ctx, entry, arm, workload, point, prompt_file, error):
     log_path = ctx.run.path / "engine" / f"{entry['index']:03d}.log"
     wired_before = ctx.guard.baseline() if ctx.guard is not None else None
     if ctx.guard is not None and wired_before is None:
-        error(entry, "runtime_error", "the wired memory before the run could not be read: its wired_growth_gb and "
-                                      "memory_gb are not measured; its other measurements are kept")
+        error(entry, "runtime_error", "the wired memory before the run could not be read: its wired_growth_gb (and a "
+                                      "bundle engine's memory_gb) are not measured; its other measurements are kept")
     capture = None
     try:
         if entry.get("energy"):
@@ -548,6 +553,7 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
                     except soliton_coreml.BundleRefused as exc:
                         raise BenchError(f"{workload.name} on {arm.model}: {exc}") from None
     sleep = sleep or interruptible_sleep
+    log = quiet_failures(log)
     driver = pathlib.Path(driver) if driver is not None else hardware.driver_path()
     if environment is None:
         def environment():
@@ -585,13 +591,18 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
                    "message": (message or kind)[:500]})
         log(f"    {kind}: {message[:200]}")
 
+    def stuck_capture(entry):
+        if ctx.capture_stuck:
+            error(entry, "runtime_error", "energy capture: powermetrics outlived SIGINT, SIGTERM and SIGKILL and may "
+                                          "still run")
+
     written = set()  # (arm, workload, point, metric) of every result written, so none is ever written twice
 
     def finish(keys=None):
         todo = set(last_of_cell) if keys is None else set(keys)
         results.extend(write_results(run, arms, cells, bars, metrics, keys=todo, skip=written))
 
-    completed, entry = 0, None  # completed: the entries whose run went to its end, records and all
+    completed, entry = 0, None  # completed: the entries done with, their run ended or skipped with an error record
     with run:
         if unavailable:
             error(None, "requirement_not_met", unavailable)
@@ -611,13 +622,20 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
                     finish([(entry["workload"], point)])
         except (GuardStop, energy.CaptureStuck) as exc:
             # the results of what ran, then the partial record, which ends the stream
-            what = "memory guard" if isinstance(exc, GuardStop) else "energy capture"
+            guard_stop = isinstance(exc, GuardStop)
+            what = "memory guard" if guard_stop else "energy capture"
             error(entry, "runtime_error", f"{what}: {exc}")
+            if guard_stop:
+                stuck_capture(entry)
             finish()
-            run.write({"kind": "partial", "plan_index": entry["index"], "completed": completed,
+            # a guard stop names the run it stopped; a capture stop comes after its run ended
+            run.write({"kind": "partial", **({"plan_index": entry["index"]} if guard_stop else {}),
+                       "completed": completed,
                        "message": f"stopped by the {what} after {completed} of {len(entries)} runs: {exc}"})
             log(f"  STOPPED by the {what}: {exc}")
+            run.stopped = f"{what}: {exc}"
         except KeyboardInterrupt:
+            stuck_capture(entry)
             finish()
             run.write({"kind": "partial", **({"plan_index": entry["index"]} if entry else {}), "completed": completed,
                        "message": f"interrupted after {completed} of {len(entries)} runs"})
@@ -792,6 +810,14 @@ def check_termination():
         raise KeyboardInterrupt(f"signal {Termination.requested}")
 
 
+def quiet_failures(log):
+    """`log` whose failures to print (a closed terminal raises EIO) never stop a bench."""
+    def say(line):
+        with contextlib.suppress(OSError):
+            log(line)
+    return say
+
+
 def interruptible_sleep(seconds):
     """time.sleep in slices of at most 0.5 s, each followed by check_termination()."""
     end = time.monotonic() + seconds
@@ -803,9 +829,12 @@ def interruptible_sleep(seconds):
 @contextlib.contextmanager
 def terminations_interrupt():
     """While a bench runs, SIGINT, SIGTERM and SIGHUP ask it to stop at its next safe point (check_termination), so
-    that it stops its engine process and any capture and writes its partial record instead of leaving them running.
-    A signal this process ignores (SIGHUP under nohup) stays ignored."""
+    that it stops its engine process and any capture and writes its partial record instead of leaving them running;
+    a second signal stops it at once, wherever it is blocked. A signal this process ignores (SIGHUP under nohup) stays
+    ignored."""
     def request(signum, frame):
+        if Termination.requested is not None:  # asked twice: stop now, wherever the bench is blocked
+            raise KeyboardInterrupt(f"signal {signum}, a second time")
         Termination.requested = signum
 
     Termination.requested = None
@@ -820,6 +849,7 @@ def terminations_interrupt():
 
 
 def run_command(args):
+    say = quiet_failures(print)
     if args.runs is not None and args.runs < 1:
         print("error: --runs must be at least 1")
         return 2
@@ -838,10 +868,13 @@ def run_command(args):
         print(f"error: {exc}")
         return 1
     except KeyboardInterrupt as exc:
-        print(f"interrupted ({exc or 'keyboard'}): the run's records end with a partial record")
+        say(f"interrupted ({exc or 'keyboard'}): the run's records end with a partial record")
         return 130
-    print(summary(arms, results))
-    print(f"records: {run.path / 'records.jsonl'}")
+    say(summary(arms, results))
+    say(f"records: {run.path / 'records.jsonl'}")
+    if getattr(run, "stopped", None):
+        say(f"stopped by the {run.stopped}: the run's records end with a partial record")
+        return 3
     return 0
 
 
