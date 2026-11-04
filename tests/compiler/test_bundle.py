@@ -356,6 +356,8 @@ def test_the_bundles_mode_reads_the_lowerings_int8_selectors():
     assert bundle._mode(scaled) == "int8-pc"                                        # no record: the encodings alone
     assert bundle._mode(scaled, {"mode": "int8-pc", "int8": []}) == "int8-pc"
     assert bundle._mode(scaled, {"mode": "int8-pc", "int8": ["lm_head"]}) == "int8-pc"
-    assert bundle._mode(scaled, {"mode": "fp16", "int8": ["lm_head"]}) == "mixed"
+    for mode in ("fp16", "exact", "lut4-g32"):      # a model whose only native projection is its int8-pc head
+        assert bundle._mode(scaled, {"mode": mode, "int8": ["lm_head"]}) == "mixed", mode
+    assert bundle._mode([{"target_encoding": "fp16"}], {"mode": "fp16", "int8": ["lm_head"]}) == "fp16"  # none chosen
     assert bundle._mode([{"target_encoding": e} for e in ("fp16", "lut4-g32")], {"mode": "lut4-g32", "int8": []}) \
         == "lut4-g32"

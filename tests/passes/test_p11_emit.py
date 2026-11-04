@@ -47,11 +47,11 @@ def test_each_called_function_runs_on_the_cpu_as_the_interpreter_does(traced, en
     _runs_as_the_interpreter_does(traced, entry, mode)
 
 
-@pytest.mark.parametrize("mode", ["lut4-g32", "exact", "fp16"])
 @pytest.mark.parametrize("entry", ["head", "head/mixed", "head/bf16"])
-def test_a_mixed_head_runs_on_the_cpu_as_the_interpreter_does(traced, entry, mode):
-    """Each mode with the LM head int8-pc (its four shards cut anywhere), the 8-bit head of "…/mixed" among them."""
-    _runs_as_the_interpreter_does(traced, entry, mode, ("lm_head",))
+def test_a_mixed_head_runs_on_the_cpu_as_the_interpreter_does(traced, entry):
+    """lut4-g32 with the LM head int8-pc (its four shards cut anywhere), the 8-bit head of "…/mixed" among them.
+    The head module's only projection is the head, so it lowers alike in every mode."""
+    _runs_as_the_interpreter_does(traced, entry, "lut4-g32", ("lm_head",))
 
 
 def _runs_as_the_interpreter_does(traced, entry, mode, int8=()):
