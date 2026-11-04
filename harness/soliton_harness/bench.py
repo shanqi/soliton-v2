@@ -23,6 +23,7 @@ engine/ folder, its prompt in prompts/ and its power samples in energy/.
 """
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import importlib.metadata
 import json
@@ -49,7 +50,7 @@ CRITICAL, CRITICAL_STREAK = 4, 3
 SETTLE_S = 5.0  # at least this long between runs, so that a run's wired memory is released before the next baseline
 SWAP_GROWTH_LIMIT = 6e9
 WIRED_LIMIT = 22.5e9
-TOOL_TIMEOUT_S = 120  # every tool the bench spawns (the driver's env, vm_stat, sysctl) is stopped after this
+TOOL_TIMEOUT_S = 120  # every tool the bench spawns (the fingerprint's, the driver's env, the guard's) stops after this
 # Each engine's own memory measures; across a bundle engine and mlx/gpu only `memory_gb` compares like with like.
 OWN_MEASURES = ("peak_footprint_gb", "wired_growth_gb")
 
@@ -333,7 +334,10 @@ def run_engine(argv, log_path, timeout_s=TIMEOUT_S, guard=None):
                     raise subprocess.TimeoutExpired(argv, timeout_s)
         except BaseException as exc:
             if not stop_process(proc):
-                raise EngineStuck(f"the engine process {proc.pid} outlived SIGTERM and SIGKILL") from exc
+                why = (f"signal {Termination.requested}" if isinstance(exc, KeyboardInterrupt)
+                       else str(exc) or type(exc).__name__)
+                raise EngineStuck(f"the engine process {proc.pid} outlived SIGTERM and SIGKILL (stopped for: "
+                                  f"{why})") from exc
             raise
     # a signal sent to the process group (a terminal's Ctrl-C or hang-up) ends the engine too: the stop it asked for
     # comes first, so the run counts as stopped, not as an engine failure
@@ -578,8 +582,8 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
             energy_runs, unavailable = False, energy.UNAVAILABLE
     run_plan = plan(arms, workload_list, runs, seed, run_kind=run_kind, energy_runs=energy_runs,
                     cooldown_s=cooldown_s, success_bars=success_bars, source=source, interleave=interleave)
-    run = store.Store(root).create_run(hello(arms, fingerprint or hardware.fingerprint(driver), run_kind, energy_runs),
-                                       run_plan)
+    fingerprint = fingerprint or hardware.fingerprint(driver, timeout_s=TOOL_TIMEOUT_S)
+    run = store.Store(root).create_run(hello(arms, fingerprint, run_kind, energy_runs), run_plan)
     for folder in ("engine", "prompts") + (("energy",) if energy_runs else ()):
         (run.path / folder).mkdir()
     ctx = Context(run, log, runner, guard, energy_prefix, sleep, timeout_s, idle_s, interval_ms, driver)
@@ -819,14 +823,16 @@ def check_termination():
 
 
 def quiet_failures(log):
-    """`log` whose failures to print (a closed terminal raises EIO) never stop a bench. After one, standard output goes
-    to /dev/null, so that the interpreter's flush at exit cannot fail and change the exit status."""
+    """`log` whose failures to print never stop a bench. After one that says standard output is gone (a closed
+    terminal's EIO, a closed pipe's EPIPE), standard output goes to /dev/null, so that the interpreter's flush at exit
+    cannot fail and change the exit status; any other failure only loses its line."""
     def say(line):
         try:
             log(line)
-        except OSError:
-            with contextlib.suppress(OSError):
-                sys.stdout = open(os.devnull, "w", encoding="utf-8")  # it lives until the process exits
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EPIPE):
+                with contextlib.suppress(OSError):
+                    sys.stdout = open(os.devnull, "w", encoding="utf-8")  # it lives until the process exits
     return say
 
 

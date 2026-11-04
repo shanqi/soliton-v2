@@ -575,7 +575,7 @@ def test_an_engine_killed_by_a_group_signal_is_a_stop_not_an_engine_failure(tmp_
 
 def test_a_log_that_cannot_print_never_stops_a_bench(tmp_path):
     def log(line):
-        raise OSError(5, "Input/output error")  # a closed terminal
+        raise BlockingIOError(35, "Resource temporarily unavailable")  # a slow, non-blocking stdout
 
     run, results = bench.benchmark([mlx_arm(tmp_path), ne_arm(tmp_path)], ["W1-short"], runs=1,
                                    root=tmp_path / "results", log=log, runner=FakeEngines(lambda argv: 10.0),
@@ -642,10 +642,11 @@ def test_an_energy_type_error_keeps_the_samples(tmp_path, monkeypatch):
 
 def test_the_fingerprint_comes_from_the_benchs_one_driver(tmp_path, monkeypatch):
     seen = []
-    monkeypatch.setattr(hardware, "fingerprint", lambda driver=None: seen.append(driver) or FINGERPRINT)
+    monkeypatch.setattr(hardware, "fingerprint",
+                        lambda driver=None, timeout_s=None: seen.append((driver, timeout_s)) or FINGERPRINT)
     bench.benchmark([ne_arm(tmp_path)], ["W1-short"], runs=1, root=tmp_path / "results", log=lambda line: None,
                     runner=FakeEngines(lambda argv: 10.0), environment=lambda: dict(ENV), sleep=lambda s: None)
-    assert seen == [tmp_path / "soliton-bench-driver"]
+    assert seen == [(tmp_path / "soliton-bench-driver", bench.TOOL_TIMEOUT_S)]
 
 
 def test_a_neural_engine_baseline_arm_carries_the_placement_verdict(tmp_path):
@@ -836,6 +837,7 @@ def test_an_engine_that_outlives_sigkill_stops_the_bench(tmp_path, monkeypatch):
     recs, _ = results_of(run)
     assert len(calls) == 1 and recs[-1]["kind"] == "partial" and recs[-1]["completed"] == 0
     assert [r["message"][:30] for r in recs if r["kind"] == "error"] == ["engine process: the engine pro"]
+    assert "stopped for: memory pressure critical" in recs[-1]["message"]  # what it was stopped for is kept
     assert run.stopped.startswith("engine process")
 
 
@@ -883,3 +885,65 @@ def test_a_tool_that_hangs_is_stopped():
     with pytest.raises(hardware.HardwareError):
         hardware.command(sys.executable, "-c", "import time; time.sleep(30)", timeout_s=0.5)
     assert time.monotonic() - start < 10
+
+
+
+def test_the_guard_bounds_every_reading():
+    seen = []
+
+    class Watched(Readings):
+        def memory_pressure(self, timeout_s=None):
+            seen.append(timeout_s)
+            return 1
+
+        def wired_bytes(self, timeout_s=None):
+            seen.append(timeout_s)
+            return 1 << 30
+
+        def swap_used_bytes(self, timeout_s=None):
+            seen.append(timeout_s)
+            return 0
+
+    guard = bench.MemoryGuard(Watched())
+    guard.baseline()
+    guard.check()
+    assert seen == [bench.TOOL_TIMEOUT_S] * 5
+
+
+def test_the_fingerprint_bounds_every_tool(monkeypatch):
+    calls = []
+
+    def command(*argv, timeout_s=None):
+        calls.append((argv[0], timeout_s))
+        return {"env": '{"thermal_state": "nominal", "low_power_mode": false, "ne_cores": 16}',
+                "-productVersion": "27.2", "-buildVersion": "26B123", "-version": "Xcode 27.2\nBuild version 27B52",
+                "ps": "Now drawing from 'AC Power'", "SPDisplaysDataType": "{}"}.get(argv[-1], "1")
+
+    monkeypatch.setattr(hardware, "command", command)
+    record = hardware.fingerprint("/x/driver", timeout_s=7)
+    assert record["os_build"] == "26B123" and calls and {t for _, t in calls} == {7}
+
+
+def test_only_a_closed_stdout_sends_it_to_dev_null():
+    import subprocess
+
+    code = """
+import os, sys
+from soliton_harness import bench
+r, w = os.pipe()
+os.close(r)
+os.dup2(w, 1)            # standard output: a pipe nobody reads
+say = bench.quiet_failures(print)
+for _ in range(100):
+    say("x" * 1000)      # EPIPE once the pipe's buffer fills: stdout goes to /dev/null
+sys.exit(3)
+"""
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, close_fds=False)
+    assert proc.returncode == 3, proc.stderr  # the flush at exit cannot turn it into 120
+    before = sys.stdout
+
+    def blocked(line):
+        raise BlockingIOError(35, "Resource temporarily unavailable")
+
+    bench.quiet_failures(blocked)("a line")
+    assert sys.stdout is before  # a slow stdout only loses its line

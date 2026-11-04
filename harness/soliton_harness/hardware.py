@@ -7,6 +7,7 @@ Every tool is spawned by its absolute path with `close_fds=False`, so that Pytho
 rather than forking this process: a fork leaves every writable page copy-on-write, and a timed process must
 never fork (kb/measurement/benchmark-protocol.md, item 8).
 """
+import contextlib
 import json
 import os
 import pathlib
@@ -30,10 +31,19 @@ def command(*argv, timeout_s=None):
     if not os.path.isabs(argv[0]):
         raise HardwareError(f"`{argv[0]}` must be given by an absolute path")
     try:
-        return subprocess.run(argv, capture_output=True, text=True, check=True, close_fds=False,
-                              timeout=timeout_s).stdout.strip()
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, close_fds=False)
+    except OSError as exc:
         raise HardwareError(f"`{' '.join(argv)}` failed: {exc}") from None
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):  # a tool that outlives SIGKILL is given up
+            proc.communicate(timeout=5)
+        raise HardwareError(f"`{' '.join(argv)}` ran longer than {timeout_s} s") from None
+    if proc.returncode != 0:
+        raise HardwareError(f"`{' '.join(argv)}` failed with status {proc.returncode}: {err.strip()[-300:]}")
+    return out.strip()
 
 
 def sysctl(name, timeout_s=None):
@@ -92,16 +102,16 @@ def swap_used_bytes(timeout_s=None):
     return int(float(match.group(1)) * 2**20)
 
 
-def cpu_cores():
-    levels = int(sysctl("hw.nperflevels"))
-    return {"performance": int(sysctl("hw.perflevel0.physicalcpu")),
-            "efficiency": int(sysctl("hw.perflevel1.physicalcpu")) if levels > 1 else 0}
+def cpu_cores(timeout_s=None):
+    levels = int(sysctl("hw.nperflevels", timeout_s))
+    return {"performance": int(sysctl("hw.perflevel0.physicalcpu", timeout_s)),
+            "efficiency": int(sysctl("hw.perflevel1.physicalcpu", timeout_s)) if levels > 1 else 0}
 
 
-def gpu_cores():
+def gpu_cores(timeout_s=None):
     """GPU core count from system_profiler; no Metal property reports it."""
     try:
-        displays = json.loads(command("system_profiler", "-json", "SPDisplaysDataType"))
+        displays = json.loads(command("system_profiler", "-json", "SPDisplaysDataType", timeout_s=timeout_s))
     except (HardwareError, json.JSONDecodeError):
         return None
     for gpu in displays.get("SPDisplaysDataType", []):
@@ -111,9 +121,9 @@ def gpu_cores():
     return None
 
 
-def xcode_version():
+def xcode_version(timeout_s=None):
     try:
-        lines = command("xcodebuild", "-version").splitlines()
+        lines = command("xcodebuild", "-version", timeout_s=timeout_s).splitlines()
     except HardwareError:
         return None
     version = lines[0].removeprefix("Xcode ").strip()
@@ -121,16 +131,18 @@ def xcode_version():
     return f"{version} ({build})" if build else version
 
 
-def power_source():
-    return "battery" if "Battery Power" in command("pmset", "-g", "ps").splitlines()[0] else "ac"
+def power_source(timeout_s=None):
+    return "battery" if "Battery Power" in command("pmset", "-g", "ps", timeout_s=timeout_s).splitlines()[0] else "ac"
 
 
-def fingerprint(driver=None):
+def fingerprint(driver=None, timeout_s=None):
     """The `fingerprint` object of a hello record, for this machine now (the machine state from `driver`, else
-    driver_path())."""
-    env = driver_environment(driver)
-    return {"chip": sysctl("machdep.cpu.brand_string"), "machine_model": sysctl("hw.model"),
-            "cpu_cores": cpu_cores(), "memory_bytes": int(sysctl("hw.memsize")), "ne_cores": env.get("ne_cores"),
-            "gpu_cores": gpu_cores(), "os_version": command("sw_vers", "-productVersion"),
-            "os_build": command("sw_vers", "-buildVersion"), "xcode": xcode_version(), "power_source": power_source(),
-            "low_power_mode": env["low_power_mode"], "thermal_state": env["thermal_state"]}
+    driver_path()), each tool stopped after `timeout_s` (by default, no limit)."""
+    t = timeout_s
+    env = driver_environment(driver, t)
+    return {"chip": sysctl("machdep.cpu.brand_string", t), "machine_model": sysctl("hw.model", t),
+            "cpu_cores": cpu_cores(t), "memory_bytes": int(sysctl("hw.memsize", t)), "ne_cores": env.get("ne_cores"),
+            "gpu_cores": gpu_cores(t), "os_version": command("sw_vers", "-productVersion", timeout_s=t),
+            "os_build": command("sw_vers", "-buildVersion", timeout_s=t), "xcode": xcode_version(t),
+            "power_source": power_source(t), "low_power_mode": env["low_power_mode"],
+            "thermal_state": env["thermal_state"]}

@@ -210,3 +210,12 @@ def test_a_capture_path_with_regex_characters_is_matched_as_it_is(tmp_path, name
         proc.kill()
         proc.wait()
     assert not energy.capture_running(path)
+
+
+
+def test_a_pgrep_that_fails_counts_as_the_capture_running(monkeypatch, tmp_path):
+    import subprocess
+
+    monkeypatch.setattr(energy.subprocess, "run",
+                        lambda *a, **kw: subprocess.CompletedProcess(a[0], 2, b"", b"pgrep: bad pattern"))
+    assert energy.capture_running(tmp_path / "x.plist")
