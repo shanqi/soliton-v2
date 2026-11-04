@@ -264,10 +264,14 @@ def _footprint(modules, embedding_bytes, weights_bytes):
             "fixed_state_bytes": fixed}
 
 
-def _mode(encodings):
+def _mode(encodings, lowering=None):
     """The bundle's fidelity mode from its weights' target encodings: the one encoding besides `fp16` its weights take
     (`exact`, a palettized encoding or `int8-pc`), `fp16` when every weight is; `mixed` when they take more than one
-    besides `fp16` (a lut4-g32 model with an int8-pc head, say)."""
+    besides `fp16` (a lut4-g32 model with an int8-pc head, say), or when the lowering (functions.json's `fidelity`
+    record) made weights int8-pc by its int8 selectors in another mode: an fp16 model with an int8-pc head has the
+    encodings of an int8-pc one, whose small projections stay fp16 too."""
+    if lowering and lowering.get("int8") and lowering.get("mode") != "int8-pc":
+        return "mixed"
     kinds = {e["target_encoding"] for e in encodings} - {"fp16"}
     return "fp16" if not kinds else kinds.pop() if len(kinds) == 1 else "mixed"
 
@@ -402,7 +406,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
             "model": {"family": spec["family"], "source": spec["source"]["repo"],
                       "revision": spec["source"]["revision"]},
             "backend": {"kind": "coreml", "min_os": MIN_OS},
-            "fidelity": {"mode": _mode(encodings.values()), "encodings": "reports/weights.json"},
+            "fidelity": {"mode": _mode(encodings.values(), index.get("fidelity")), "encodings": "reports/weights.json"},
             "footprint": _footprint(modules, host_bytes, weights_bytes),
             "components": [{"name": COMPONENT, "kind": "decoder", "compute_policy": "ne",
                             "dims": {k: v for k, v in component["dims"].items() if isinstance(v, int)},

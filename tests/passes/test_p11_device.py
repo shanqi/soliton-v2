@@ -24,10 +24,11 @@ def test_each_called_function_runs_on_the_cpu_in_fp16_as_the_declared_rounding_d
     _runs_in_fp16_as_declared(traced, entry, mode)
 
 
+@pytest.mark.parametrize("mode", ["lut4-g32", "exact", "fp16"])
 @pytest.mark.parametrize("entry", ["head", "head/mixed", "head/bf16"])
-def test_a_mixed_head_runs_on_the_cpu_in_fp16_as_the_declared_rounding_does(traced, entry):
-    """lut4-g32 with the LM head int8-pc, as the 27B's mixed build: each shard one int8 kernel."""
-    _runs_in_fp16_as_declared(traced, entry, "lut4-g32", ("lm_head",))
+def test_a_mixed_head_runs_on_the_cpu_in_fp16_as_the_declared_rounding_does(traced, entry, mode):
+    """Each mode with the LM head int8-pc, as the 27B's mixed build (lut4-g32): each shard one int8 kernel."""
+    _runs_in_fp16_as_declared(traced, entry, mode, ("lm_head",))
 
 
 def _runs_in_fp16_as_declared(traced, entry, mode, int8=()):
@@ -37,15 +38,17 @@ def _runs_in_fp16_as_declared(traced, entry, mode, int8=()):
         f = module.function(name)
         want = interp.run(module, name, inputs, weights, instance=instance, rounding="declared")
         model = coreml.convert(coreml.emit(module, name, weights, instance), "fp16")
-        if mode == "exact":
-            codes = sum(1 for v in f.values if (v.const or {}).get("exact") == "codes")
-            assert mil_ops(model).count("constexpr_blockwise_shift_scale") == codes > 0, name
+        codes = sum(1 for v in f.values if (v.const or {}).get("exact") == "codes")
+        scaled = sum(1 for v in f.values if v.dtype == "int8" and "exact" not in v.const)
+        palettized = sum(1 for v in f.values if v.dtype == "uint4")
+        assert mil_ops(model).count("constexpr_blockwise_shift_scale") == codes + scaled, name
+        assert mil_ops(model).count("constexpr_lut_to_dense") == palettized, name
+        if mode == "exact" and not int8:
+            assert codes > 0, name
         if mode == "lut4-g32" and not int8:
-            palettized = sum(1 for v in f.values if v.dtype == "uint4")
-            assert mil_ops(model).count("constexpr_lut_to_dense") == palettized > 0, name
+            assert palettized > 0, name
         if mode == "int8-pc" or int8:
-            scaled = sum(1 for v in f.values if v.dtype == "int8" and "exact" not in v.const)
-            assert mil_ops(model).count("constexpr_blockwise_shift_scale") == scaled > 0, name
+            assert scaled > 0, name
         held = {s.name for s in model.get_spec().description.state}
         kinds = {s.name: s.kind for s in module.states}
         assert held == {n for p, n in zip(f.args, coreml.names(f.args), strict=True)

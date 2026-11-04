@@ -325,15 +325,18 @@ def test_a_palettized_bundle_records_its_mode_and_calibration(tmp_path, capsys):
     assert bundle._mode([{"target_encoding": "fp16"}]) == "fp16"
 
 
-def test_a_lut_bundle_with_an_int8_head_is_mixed(tmp_path):
-    """`--mode lut4-g32 --int8 lm_head`: the manifest's fidelity mode is `mixed`, reports/weights.json holds the head
-    int8-pc and every other projection as lut4-g32 holds it, and the bundle verifies."""
+@pytest.mark.parametrize("mode", ["lut4-g32", "fp16"])
+def test_a_bundle_with_an_int8_head_is_mixed(tmp_path, mode):
+    """`--int8 lm_head` beside lut4-g32 or fp16: the manifest's fidelity mode is `mixed`, reports/weights.json holds the
+    head int8-pc and every other projection as the mode holds it, and the bundle verifies. An fp16 model with an
+    int8-pc head has an int8-pc model's encodings (whose DeltaNet gates are fp16 too): the mode comes from the
+    lowering's record in functions.json."""
     from test_lower_stage import calibration_file
 
     root = tmp_path / "mixed"
     work, _ = workspace(root, "decode=1,128", "prefill=64,128", "head=1")
-    stats = calibration_file(tmp_path / "stats.safetensors", work)
-    assert run("lower", work, "--mode", "lut4-g32", "--calibration", stats, "--int8", "lm_head") == 0
+    stats = ("--calibration", calibration_file(tmp_path / "stats.safetensors", work)) if mode == "lut4-g32" else ()
+    assert run("lower", work, "--mode", mode, *stats, "--int8", "lm_head") == 0
     out = tmp_path / "mixed.soliton"
     assert package(work, out, residency(work)) == 0
     manifest = json.loads((out / "manifest.json").read_text())
@@ -343,7 +346,16 @@ def test_a_lut_bundle_with_an_int8_head_is_mixed(tmp_path):
     affine = {e["path"].rsplit(".", 2)[-2]: e["target_encoding"] for e in encodings
               if e["source_format"]["kind"] == "affine"}
     assert affine.pop("lm_head") == "int8-pc"
-    assert {k for k, v in affine.items() if v == "fp16"} == {"in_proj_a", "in_proj_b"}
-    assert set(affine.values()) == {"lut4-g32", "fp16"}
+    assert {k for k, v in affine.items() if v == "fp16"} >= {"in_proj_a", "in_proj_b"}
+    assert set(affine.values()) == {mode, "fp16"}
     assert bundle.verify(out) == []
-    assert bundle._mode([{"target_encoding": e} for e in ("fp16", "int8-pc")]) == "int8-pc"
+
+
+def test_the_bundles_mode_reads_the_lowerings_int8_selectors():
+    scaled = [{"target_encoding": e} for e in ("fp16", "int8-pc")]
+    assert bundle._mode(scaled) == "int8-pc"                                        # no record: the encodings alone
+    assert bundle._mode(scaled, {"mode": "int8-pc", "int8": []}) == "int8-pc"
+    assert bundle._mode(scaled, {"mode": "int8-pc", "int8": ["lm_head"]}) == "int8-pc"
+    assert bundle._mode(scaled, {"mode": "fp16", "int8": ["lm_head"]}) == "mixed"
+    assert bundle._mode([{"target_encoding": e} for e in ("fp16", "lut4-g32")], {"mode": "lut4-g32", "int8": []}) \
+        == "lut4-g32"

@@ -47,10 +47,11 @@ def test_each_called_function_runs_on_the_cpu_as_the_interpreter_does(traced, en
     _runs_as_the_interpreter_does(traced, entry, mode)
 
 
+@pytest.mark.parametrize("mode", ["lut4-g32", "exact", "fp16"])
 @pytest.mark.parametrize("entry", ["head", "head/mixed", "head/bf16"])
-def test_a_mixed_head_runs_on_the_cpu_as_the_interpreter_does(traced, entry):
-    """lut4-g32 with the LM head int8-pc (its four shards cut anywhere), the 8-bit head of "…/mixed" among them."""
-    _runs_as_the_interpreter_does(traced, entry, "lut4-g32", ("lm_head",))
+def test_a_mixed_head_runs_on_the_cpu_as_the_interpreter_does(traced, entry, mode):
+    """Each mode with the LM head int8-pc (its four shards cut anywhere), the 8-bit head of "…/mixed" among them."""
+    _runs_as_the_interpreter_does(traced, entry, mode, ("lm_head",))
 
 
 def _runs_as_the_interpreter_does(traced, entry, mode, int8=()):
@@ -169,6 +170,28 @@ def test_a_scaled_kernel_computes_on_the_cpu_in_fp16_as_its_codes_and_scales_say
         dense, xs = data.dense()[rows], x[0, :, 0, :].astype(np.float32)
         error = np.abs(got[name][0, :, 0, :] - dense @ xs) / (np.abs(dense) @ np.abs(xs))
         assert error.max() <= 5e-3, (name, error.max())
+
+
+def test_only_a_constant_with_no_exact_view_reads_scaled_codes():
+    """An `exact` bias view the verifier takes in any dtype, int8 among them, is the dense kernel the interpreter reads,
+    as before int8-pc (review): the emitter reads int8 as scaled codes only where the interpreter and verifier do."""
+    rng = np.random.default_rng(9)
+    codes = rng.integers(0, 2 ** 32, (8, 16), dtype=np.uint32)
+    data = (codes, rng.uniform(0.01, 0.1, (8, 2)).astype(np.float32), rng.uniform(-1, 1, (8, 2)).astype(np.float32))
+    values = [ir.Value("x", (1, 2, 1, 1), "fp32", "bc1s"),
+              ir.Value("b", (8, 2, 1, 1), "int8", "bc1s", const={"weight": "w", "exact": "bias"}),
+              ir.Value("y", (1, 8, 1, 1), "fp32", "bc1s")]
+    module = ir.Module("lowered", {}, [ir.Function("f", "block", [ir.Port("x", "hidden")], [ir.Port("y", "hidden_out")],
+                                                   [], values, [ir.Op("op0", "ne.conv1x1", ["x", "b"], ["y"])])],
+                       [ir.WeightRef("w", "w", (8, 16), {"kind": "affine", "bits": 4, "group_size": 64}, "exact",
+                                     "sha256:" + "0" * 64)])
+    assert ir.verify(module) == []
+    x = rng.standard_normal((1, 2, 1, 1)).astype(np.float32)
+    want = interp.run(module, "f", {"x": x}, {"w": data})["y"]
+    program = coreml.emit(module, "f", {"w": data}, precision="fp32", states="io")
+    assert "constexpr_blockwise_shift_scale" not in [op.op_type for op in program.functions["main"].operations]
+    got = coreml.convert(program, "fp32").predict({"hidden": x})["hidden_out"]
+    np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-6)
 
 
 def test_outputs_may_be_an_input_or_a_constant_and_names_stay_unique():

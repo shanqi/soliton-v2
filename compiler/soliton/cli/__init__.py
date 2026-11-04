@@ -197,11 +197,12 @@ def reuse(held, wanted, encode):
     return {k: held[k] for k in wanted}
 
 
-def coreml_backend(work, checkpoint=None, statistics=None):
+def coreml_backend(work, checkpoint=None, statistics=None, fidelity=None):
     """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint and
     held to the content hash the trace recorded (the spec pins the checkpoint's path and config, not its bytes); a
-    palettized weight's tables weighted by `statistics` (calibration()'s), which functions.json records. A package's
-    entry points share their weights, so each is encoded once."""
+    palettized weight's tables weighted by `statistics` (calibration()'s), which functions.json records, as it records
+    `fidelity`, the lowering's mode and int8 selectors. A package's entry points share their weights, so each is
+    encoded once."""
     from soliton.backends import coreml
     from soliton.lower import weights as P5
 
@@ -225,7 +226,7 @@ def coreml_backend(work, checkpoint=None, statistics=None):
                 return {k: made[by_key[k].id] for k in missing}
             data = reuse(last, list(by_key), encode)
             return {w.id: data[w.path, w.target_encoding] for w in refs}
-        coreml.build(modules, directory / "coreml", bind, calibration=record)
+        coreml.build(modules, directory / "coreml", bind, calibration=record, fidelity=fidelity)
     return write
 
 
@@ -245,8 +246,10 @@ def lower(args):
         return 2
     try:
         statistics = calibration(args.calibration) if args.calibration is not None else None
-        backend = coreml_backend(args.work, args.checkpoint, statistics) if args.backend == "coreml" else None
-        stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend, int8=tuple(args.int8 or ()))
+        int8 = tuple(dict.fromkeys(args.int8 or ()))
+        backend = coreml_backend(args.work, args.checkpoint, statistics, {"mode": args.mode, "int8": list(int8)}) \
+            if args.backend == "coreml" else None
+        stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend, int8=int8)
     except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton lower: {e}", file=sys.stderr)
         return 1

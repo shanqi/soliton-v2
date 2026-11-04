@@ -123,6 +123,7 @@ def test_a_lut_package_computes_what_its_calibrated_tables_hold(traced_work, tmp
     assert affine == {"language_model.lm_head.weight": "int8-pc" if int8 else "lut4-g32"}
     out = traced_work / "lowered" / "coreml"
     index = json.loads((out / "functions.json").read_text())
+    assert index["fidelity"] == {"mode": "lut4-g32", "int8": ["lm_head"] if int8 else []}
     store, importance = cli.weight_store(traced_work), cli.calibration(stats)[0]
     checked = 0
     for pkg, info in sorted(index["packages"].items()):

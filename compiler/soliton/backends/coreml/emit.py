@@ -124,7 +124,7 @@ def emit(module, name, weights, instance=None, precision="fp16", states="mlstate
             storage = types.np_int4_dtype if v.dtype == "int4" else np.int8
             return mb.constexpr_blockwise_shift_scale(data=kernel.astype(storage), scale=scale.astype(float_np),
                                                       name=f"w_{len(env)}")
-        if v.dtype == "int8":
+        if v.dtype == "int8" and "exact" not in v.const:
             codes, scale = views.scaled(v, data)
             return mb.constexpr_blockwise_shift_scale(data=codes.astype(np.int8), scale=scale.astype(float_np),
                                                       name=f"w_{len(env)}")
