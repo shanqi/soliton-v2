@@ -87,6 +87,7 @@ public func soliton_bundle_open(_ path: UnsafePointer<CChar>?, _ opts: UnsafePoi
         guard let path, let out else { throw SolitonError.invalid("soliton_bundle_open: path and out must not be NULL") }
         out.pointee = nil
         var units = ComputeUnits.cpuAndNeuralEngine, checkHash = false, component = "text", kv = KVBuffers.surface
+        var loading = LoadPolicy.ahead
         if let opts {
             switch field(opts, \.compute_units) ?? SOLITON_UNITS_CPU_AND_NE.rawValue {
             case SOLITON_UNITS_CPU_AND_NE.rawValue: units = .cpuAndNeuralEngine
@@ -100,9 +101,16 @@ public func soliton_bundle_open(_ path: UnsafePointer<CChar>?, _ opts: UnsafePoi
             case let other: throw SolitonError.invalid("soliton_bundle_open: KV buffers \(other)")
             }
             if let name = field(opts, \.component), let name { component = String(cString: name) }
+            switch field(opts, \.loading) ?? SOLITON_LOAD_AHEAD.rawValue {
+            case SOLITON_LOAD_AHEAD.rawValue:
+                let ahead = field(opts, \.load_ahead) ?? 0, threads = field(opts, \.load_threads) ?? 0
+                loading = LoadPolicy(ahead: ahead == 0 ? 1 : Int(ahead), threads: threads == 0 ? 1 : Int(threads))
+            case SOLITON_LOAD_ON_CALL.rawValue: loading = .onCall
+            case let other: throw SolitonError.invalid("soliton_bundle_open: loading \(other)")
+            }
         }
         let runtime = try Runtime(url: URL(fileURLWithPath: String(cString: path)), units: units, component: component,
-                                  checkHash: checkHash, kvBuffers: kv)
+                                  checkHash: checkHash, kvBuffers: kv, loading: loading)
         out.pointee = OpaquePointer(Unmanaged.passRetained(BundleHandle(runtime)).toOpaque())
     }
 }
@@ -207,6 +215,7 @@ public func soliton_stats(_ s: OpaquePointer?, _ out: UnsafeMutablePointer<solit
         stats.last_decode_predict_ns = st.lastDecodePredictNanos
         stats.last_prefill_ns = st.lastPrefillNanos
         stats.kv_handovers = UInt64(st.kvHandOvers)
+        stats.load_wait_ns = st.loadWaitNanos
         withUnsafeBytes(of: &stats) { bytes in
             UnsafeMutableRawPointer(out).copyMemory(from: bytes.baseAddress!, byteCount: min(size, bytes.count))
         }

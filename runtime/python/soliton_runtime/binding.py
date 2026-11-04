@@ -17,6 +17,7 @@ STATUS = {1: "SOLITON_E_INVALID", 2: "SOLITON_E_IO", 3: "SOLITON_E_FORMAT", 4: "
           5: "SOLITON_E_RESIDENCY", 6: "SOLITON_E_RUNTIME", 7: "SOLITON_E_CAPACITY", 8: "SOLITON_E_MEMORY"}
 UNITS = {"cpu_and_ne": 0, "cpu_only": 1}
 KV_BUFFERS = {"surface": 0, "host": 1}
+LOADING = {"ahead": 0, "on_call": 1}
 RUNTIME = pathlib.Path(__file__).resolve().parents[2]
 
 
@@ -31,7 +32,8 @@ class SolitonError(RuntimeError):
 class OpenOpts(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("compute_units", ctypes.c_uint32),
                 ("verify_content_hash", ctypes.c_uint32), ("kv_buffers", ctypes.c_uint32),
-                ("component", ctypes.c_char_p)]
+                ("component", ctypes.c_char_p), ("loading", ctypes.c_uint32), ("load_ahead", ctypes.c_uint32),
+                ("load_threads", ctypes.c_uint32)]
 
 
 class Sampling(ctypes.Structure):
@@ -47,7 +49,7 @@ class StepStats(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("reserved", ctypes.c_uint32)] + [
         (name, ctypes.c_uint64) for name in ("position", "decode_steps", "prefill_tokens", "predictions", "loads",
                                              "load_ns", "last_decode_ns", "last_decode_predict_ns",
-                                             "last_prefill_ns", "kv_handovers")]
+                                             "last_prefill_ns", "kv_handovers", "load_wait_ns")]
 
 
 def library_path():
@@ -203,11 +205,15 @@ class Session:
         self.close()
 
 
-def open(path, units="cpu_and_ne", verify_hash=False, component="text", kv_buffers="surface", lib=None):  # noqa: A001
+def open(path, units="cpu_and_ne", verify_hash=False, component="text", kv_buffers="surface",  # noqa: A001
+         loading="ahead", load_ahead=0, load_threads=0, lib=None):
     """The bundle at `path` on `units` ("cpu_and_ne" or "cpu_only"), its sessions' KV caches on IOSurface-backed
-    buffers ("surface", the default) or page-aligned host memory ("host")."""
+    buffers ("surface", the default) or page-aligned host memory ("host"), its functions loaded ahead of a run's calls
+    on background threads ("ahead", the default: `load_ahead` on-demand functions past the one a run calls and
+    `load_threads` loads at once, 0 for the library's default of 1 each) or as a run calls them ("on_call")."""
     lib = library(lib)
-    opts = OpenOpts(ctypes.sizeof(OpenOpts), UNITS[units], int(verify_hash), KV_BUFFERS[kv_buffers], component.encode())
+    opts = OpenOpts(ctypes.sizeof(OpenOpts), UNITS[units], int(verify_hash), KV_BUFFERS[kv_buffers], component.encode(),
+                    LOADING[loading], load_ahead, load_threads)
     handle = ctypes.c_void_p()
     _check(lib, lib.soliton_bundle_open(str(path).encode(), ctypes.byref(opts), ctypes.byref(handle)))
     return Bundle(lib, handle, path)

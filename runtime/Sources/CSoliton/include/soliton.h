@@ -46,12 +46,21 @@ typedef enum {
     SOLITON_KV_HOST = 1     /* KV caches on page-aligned host memory */
 } soliton_kv_buffers;
 
+typedef enum {
+    SOLITON_LOAD_AHEAD = 0,  /* a run loads the functions it calls on background threads, ahead of its calls (the
+                                default): every eager one, and on-demand ones up to `load_ahead` past the one it calls */
+    SOLITON_LOAD_ON_CALL = 1 /* each function loads when a run first calls it; one on-demand function at a time */
+} soliton_loading;
+
 typedef struct soliton_open_opts {
     uint32_t size;
     uint32_t compute_units;       /* a soliton_units */
     uint32_t verify_content_hash; /* nonzero: re-hash every file at open, as the bundle writer hashed them */
     uint32_t kv_buffers;          /* a soliton_kv_buffers */
     const char* component;        /* the component to run; NULL: "text" */
+    uint32_t loading;             /* a soliton_loading */
+    uint32_t load_ahead;          /* SOLITON_LOAD_AHEAD: on-demand functions loaded ahead of the one a run calls; 0: 1 */
+    uint32_t load_threads;        /* SOLITON_LOAD_AHEAD: loads in flight at once; 0: 1 */
 } soliton_open_opts;
 
 typedef struct soliton_sampling {
@@ -83,6 +92,7 @@ typedef struct soliton_step_stats {
     uint64_t last_decode_predict_ns; /* the part of it inside Core ML calls */
     uint64_t last_prefill_ns;        /* the last prefill, start to end, its loads included */
     uint64_t kv_handovers;           /* KV caches handed to Core ML without a copy (IOSurface-backed), over calls */
+    uint64_t load_wait_ns;           /* the time the session's runs waited for loads; load_ns less this overlapped */
 } soliton_step_stats;
 
 /* The ABI version this library implements; bindings check it before any other call. */

@@ -82,6 +82,25 @@ def test_a_staged_prefill_through_two_segments_gives_the_prototypes_logits(lib, 
     assert stats["loads"] == 2 + 6 and stats["predictions"] == 3 * 2 + 4 * 6
 
 
+@pytest.mark.parametrize("loading, ahead, threads", [("on_call", 0, 0), ("ahead", 0, 0), ("ahead", 2, 4)])
+def test_functions_loaded_ahead_give_the_prototypes_logits(lib, two_segments, loading, ahead, threads):  # noqa: F811
+    """The functions loaded as a run calls them (ADR-038) or ahead of its calls on background threads (ADR-040), one
+    or two on-demand functions ahead and one to four loads at once: the prototype's tokens and logits, each function
+    loaded once per prompt; a run made on call waits for all of its loads."""
+    ids = [int(t) for t in np.random.default_rng(2).integers(2, 1024, 151)]
+    want_tokens, want_logits = prototype_run(two_segments, ids, 4)
+    with binding.open(two_segments, units="cpu_only", loading=loading, load_ahead=ahead,
+                      load_threads=threads) as bundle, bundle.session() as session:
+        tokens, logits = session.generate(ids, 4)
+        stats = session.stats()
+    assert tokens == want_tokens and same(logits, want_logits)
+    assert stats["loads"] == 2 + 6 and 0 < stats["load_wait_ns"]
+    if loading == "on_call":
+        assert stats["load_wait_ns"] == stats["load_ns"]
+    with pytest.raises(KeyError):
+        binding.open(two_segments, units="cpu_only", loading="eager")
+
+
 def test_a_reset_or_a_second_session_repeats_a_run(lib, tiny):  # noqa: F811
     """Two prompts on one session, the second after decoding the first (at position 82, in the cache's second half),
     then a reset and both again, then a session on the bundle opened again: bitwise the same logits each time, the

@@ -1,6 +1,6 @@
 import CSoliton
 import Foundation
-import SolitonRuntime
+@testable import SolitonRuntime
 import Testing
 
 // The C ABI's contract (soliton.h) on bundles without compiled models: what fails before a function loads, and how
@@ -28,7 +28,7 @@ let openSize = UInt32(MemoryLayout<soliton_open_opts>.size)
 func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, OpaquePointer?) {
     var handle: OpaquePointer?
     var o = opts ?? soliton_open_opts(size: openSize, compute_units: 1, verify_content_hash: 0, kv_buffers: 0,
-                                      component: nil)
+                                      component: nil, loading: 0, load_ahead: 0, load_threads: 0)
     let status = url.path.withCString { soliton_bundle_open($0, &o, &handle) }
     return (status, handle)
 }
@@ -46,7 +46,8 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     #expect(open(try syntheticBundle(newer, minOS: "99.0")).0 == SOLITON_E_UNSUPPORTED_OS)
     #expect(lastError().contains("the bundle needs macOS 99.0"))
     let url = try syntheticBundle(scratch)
-    var opts = soliton_open_opts(size: openSize, compute_units: 7, verify_content_hash: 0, kv_buffers: 0, component: nil)
+    var opts = soliton_open_opts(size: openSize, compute_units: 7, verify_content_hash: 0, kv_buffers: 0, component: nil,
+                                 loading: 0, load_ahead: 0, load_threads: 0)
     #expect(open(url, opts).0 == SOLITON_E_INVALID && lastError().contains("compute units 7"))
     opts.compute_units = 1
     opts.kv_buffers = 7
@@ -55,6 +56,13 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     let (host, hostBundle) = open(url, opts)
     #expect(host == SOLITON_OK)
     soliton_bundle_close(hostBundle)
+    opts.loading = 7
+    #expect(open(url, opts).0 == SOLITON_E_INVALID && lastError().contains("loading 7"))
+    opts.loading = SOLITON_LOAD_ON_CALL.rawValue
+    let (onCall, onCallBundle) = open(url, opts)
+    #expect(onCall == SOLITON_OK)
+    soliton_bundle_close(onCallBundle)
+    opts.loading = SOLITON_LOAD_AHEAD.rawValue
     let vision = strdup("vision")!
     defer { free(vision) }
     opts.component = UnsafePointer(vision)
@@ -150,4 +158,28 @@ final class Seen: @unchecked Sendable {
     done.wait()
     #expect(seen.before == "" && seen.after.contains("no readable manifest"))
     #expect(mine.contains("must not be NULL") && lastError() == mine)
+}
+
+@Test func theLoadingOptionsSetTheRuntimesPolicyAndZeroTakesTheirDefaults() throws {
+    // The fields after `component` are ABI 1's later ones: a caller's struct that ends before them, or zeros in them,
+    // take the defaults (one function ahead, one load at a time).
+    let scratch = try Scratch()
+    let url = try syntheticBundle(scratch)
+    func policy(_ opts: soliton_open_opts) throws -> LoadPolicy {
+        let (status, handle) = open(url, opts)
+        try #require(status == SOLITON_OK, "\(lastError())")
+        defer { soliton_bundle_close(handle) }
+        return Unmanaged<BundleHandle>.fromOpaque(UnsafeRawPointer(handle!)).takeUnretainedValue().runtime.loading
+    }
+    var opts = soliton_open_opts(size: openSize, compute_units: 1, verify_content_hash: 0, kv_buffers: 0, component: nil,
+                                 loading: 0, load_ahead: 0, load_threads: 0)
+    #expect(try policy(opts) == .ahead)
+    opts.load_ahead = 2
+    opts.load_threads = 4
+    #expect(try policy(opts) == LoadPolicy(ahead: 2, threads: 4))
+    opts.size = UInt32(MemoryLayout<soliton_open_opts>.offset(of: \.loading)!)    // an ABI 1 struct before them
+    #expect(try policy(opts) == .ahead)
+    opts.size = openSize
+    opts.loading = SOLITON_LOAD_ON_CALL.rawValue
+    #expect(try policy(opts) == .onCall)
 }

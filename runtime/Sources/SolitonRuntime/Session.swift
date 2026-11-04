@@ -13,28 +13,40 @@ public final class Runtime {
     var hostOverride: ((Session, Step, [Tensor]) throws -> [Tensor]?)?
     public let kvBuffers: KVBuffers
 
-    /// Opens the bundle at `url` for `component`; `loader` replaces Core ML (the step executor's tests).
+    /// Opens the bundle at `url` for `component`, its functions loaded as `loading` says; `loader` replaces Core ML
+    /// (the step executor's tests).
     public init(url: URL, units: ComputeUnits = .cpuAndNeuralEngine, component: String = "text",
-                checkHash: Bool = false, kvBuffers: KVBuffers = .surface, loader: FunctionLoader? = nil) throws {
+                checkHash: Bool = false, kvBuffers: KVBuffers = .surface, loading: LoadPolicy = .ahead,
+                loader: FunctionLoader? = nil) throws {
         bundle = try BundleManifest(url: url, component: component, checkHash: checkHash)
         table = try EmbeddingTable(directory: bundle.embedding)
-        host = ModelHost(bundle: bundle, loader: loader ?? CoreMLLoader(units: units))
+        host = ModelHost(bundle: bundle, loader: loader ?? CoreMLLoader(units: units), policy: loading)
         self.kvBuffers = kvBuffers
     }
 
     /// A runtime on a manifest already read, without an embedding table (the step executor's tests).
-    init(bundle: BundleManifest, loader: FunctionLoader, kvBuffers: KVBuffers = .surface) {
+    init(bundle: BundleManifest, loader: FunctionLoader, kvBuffers: KVBuffers = .surface, loading: LoadPolicy = .ahead) {
         self.bundle = bundle
         table = nil
-        host = ModelHost(bundle: bundle, loader: loader)
+        host = ModelHost(bundle: bundle, loader: loader, policy: loading)
         self.kvBuffers = kvBuffers
     }
 
-    /// The functions loaded now.
+    /// How the runtime loads functions.
+    public var loading: LoadPolicy { host.policy }
+
+    /// The functions loaded now (not those still loading).
     public var loaded: Set<String> {
         lock.lock()
         defer { lock.unlock() }
         return Set(host.loaded.keys)
+    }
+
+    /// The functions loaded or loading now.
+    public var resident: Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return host.resident
     }
 
     /// A new session at KV capacity `capacity` (the largest bucket by default).
@@ -54,6 +66,9 @@ public struct SessionStats: Sendable, Equatable {
     public var predictions = 0
     public var loads = 0
     public var loadNanos: UInt64 = 0
+    /// The time the session's runs waited for loads: all of a load the run made itself, and for a load ahead, what
+    /// was left of it when the run came to call its function (with the hand-over from its thread).
+    public var loadWaitNanos: UInt64 = 0
     public var lastDecodeNanos: UInt64 = 0
     public var lastDecodePredictNanos: UInt64 = 0
     public var lastPrefillNanos: UInt64 = 0
@@ -69,6 +84,8 @@ public struct SessionStats: Sendable, Equatable {
 ///   the next function to use those states writes them into an MLState of its own (ADR-035).
 /// - A step program runs in its stages (ADR-038): a prefill runs each stage over all of a prompt's chunks, so each
 ///   prefill function loads once per prompt. A session prefills a prompt and then decodes, never interleaving the two.
+/// - A run loads the functions it calls ahead of its calls, on background threads, as the runtime's `LoadPolicy`
+///   allows (ADR-040): the next prefill function loads while the last one runs its chunks.
 /// - Every tensor a step writes is kept and reused by the next run of its program, and each `predict` step's call
 ///   site (its inputs and output backings bound) is built once, so a decode step allocates no tensor and binds no
 ///   call.
@@ -137,16 +154,23 @@ public final class Session {
 
     // ------------------------------------------------------------------------------------------- the driver
 
-    /// Ready the decode program (or `program`): every other function released and its eager ones loaded, so that
-    /// its first run is timed like the rest.
+    /// Ready the decode program (or `program`): every other function released and its eager ones loaded, in the
+    /// order it calls them (loaded ahead as the runtime's policy allows), so that its first run is timed like the rest.
     public func prepare(_ program: String? = nil) throws {
         runtime.lock.lock()
         defer { runtime.lock.unlock() }
         let name = program ?? programName("decode")
-        guard bundle.programs[name] != nil else { throw SolitonError.invalid("no step program \(name)") }
+        guard let steps = bundle.programs[name] else { throw SolitonError.invalid("no step program \(name)") }
         let keys = eager(name)
         try runtime.host.hold(keys)
-        for key in keys.sorted() { try load(key) }
+        var sequence: [String] = []
+        for step in steps where step.isPredict && keys.contains(step.function!) && !sequence.contains(step.function!) {
+            sequence.append(step.function!)
+        }
+        for k in sequence.indices {
+            try loadAhead(sequence, from: k)
+            try load(sequence[k])
+        }
     }
 
     /// Every token of `ids` into the states: the prefill program over the prompt's chunks, stage by stage (or decode
@@ -271,20 +295,42 @@ public final class Session {
     /// The function `key`, loaded if it is not (counted in the session's stats), and its load's generation.
     @discardableResult
     func load(_ key: String) throws -> (LoadedFunction, Int) {
-        let (function, generation, nanos) = try runtime.host.function(key)
-        if let nanos {
+        let (function, generation, time) = try runtime.host.function(key)
+        if let time {
             stats.loads += 1
-            stats.loadNanos += nanos
+            stats.loadNanos += time.load
+            stats.loadWaitNanos += time.wait
         }
         return (function, generation)
     }
 
+    /// Start the loads ahead that the runtime's policy allows when a run comes to call `sequence[k]`, the functions it
+    /// calls in order (one entry per run of calls to the same function): in that order, and without skipping one,
+    /// each function not loaded or loading, while fewer than `threads` loads are in flight and, for an on-demand
+    /// function, while it is at most `ahead` on-demand functions past the k-th.
+    func loadAhead(_ sequence: [String], from k: Int) throws {
+        let host = runtime.host, policy = host.policy
+        guard policy.threads > 0 else { return }
+        var onDemand = 0
+        for j in k..<sequence.count {
+            let key = sequence[j]
+            if j > k, bundle.functions[key]?.load == .onDemand {
+                onDemand += 1
+                if onDemand > policy.ahead { return }
+            }
+            if host.loaded[key] != nil || host.pending[key] != nil { continue }
+            if host.inFlight >= policy.threads { return }
+            try host.load(ahead: key)
+        }
+    }
+
     /// Step program `name` over `chunks` (each chunk's inputs), each stage over every chunk before the next, so that a
     /// function loads once for all of them; one that loads on demand is released when the run next calls another.
-    /// The run first releases every loaded function but the eager ones it calls. Without `keep`, a chunk's bindings
-    /// that no later stage reads are dropped when it finishes a stage, as a long prompt's chunks would otherwise hold
-    /// every segment's results. A kept run of one chunk (a decode step) reuses the tensors and call sites of the
-    /// program's last such run. Returns each chunk's bindings, the persistent ones included.
+    /// The run first releases every function but the eager ones it calls. When it comes to call a function it starts
+    /// the loads ahead its runtime's policy allows, so that they run during its calls (ADR-040). Without `keep`, a
+    /// chunk's bindings that no later stage reads are dropped when it finishes a stage, as a long prompt's chunks would
+    /// otherwise hold every segment's results. A kept run of one chunk (a decode step) reuses the tensors and call
+    /// sites of the program's last such run. Returns each chunk's bindings, the persistent ones included.
     func run(_ name: String, _ chunks: [[String: Tensor]], keep: Bool) throws -> [[String: Tensor]] {
         guard let program = bundle.programs[name] else { throw SolitonError.invalid("no step program \(name)") }
         let reuse = keep && chunks.count == 1
@@ -305,6 +351,14 @@ public final class Session {
             if function != after, bundle.functions[function ?? ""]?.load == .onDemand { released.insert(i) }
             after = function
         }
+        // The functions the run calls, in order, one entry per run of calls to the same function, and the step of
+        // `order` where each such run of calls begins; nothing to load ahead once every one is loaded.
+        var sequence: [String] = [], begins: [Int: Int] = [:]
+        for (i, (_, _, s)) in order.enumerated() where program[s].isPredict && program[s].function != sequence.last {
+            begins[i] = sequence.count
+            sequence.append(program[s].function!)
+        }
+        if sequence.allSatisfy({ runtime.host.loaded[$0] != nil }) { begins = [:] }
         var local = chunks
         if reuse { local[0] = (frames[name] ?? [:]).merging(chunks[0]) { $1 } }
         for (i, (n, c, s)) in order.enumerated() {
@@ -312,10 +366,13 @@ public final class Session {
             let results: [(String, Tensor)]
             do {
                 if step.isPredict {
-                    results = try predict(step, program: name, &local[c], cached: reuse)
-                    if released.contains(i) {
-                        try runtime.host.hold(Set(runtime.host.loaded.keys).subtracting([step.function!]))
+                    if let k = begins[i] {
+                        try loadAhead(sequence, from: k)        // this function's load too, if none is in flight
+                        try load(step.function!)
+                        try loadAhead(sequence, from: k)
                     }
+                    results = try predict(step, program: name, &local[c], cached: reuse)
+                    if released.contains(i) { try runtime.host.release([step.function!]) }
                 } else {
                     results = try host(step, &local[c])
                 }

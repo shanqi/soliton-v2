@@ -20,6 +20,9 @@ final class FakeFunction: LoadedFunction {
     var arraysOnly = false
     /// The KV caches each of its calls reports handing to the device, before it can fail.
     var handsOver = 0
+    /// Each call's time, in seconds, and what each call reports first, on the run's thread.
+    var callTime = 0.0
+    var onCall: ((String) -> Void)?
 
     init(_ spec: FunctionSpec) {
         self.spec = spec
@@ -72,11 +75,13 @@ final class FakeSite: CallSite {
     }
 
     func run(state: FunctionState?) throws {
+        function.onCall?(function.spec.key)
         handOvers = function.handsOver                       // as Core ML's call site: counted before the call can fail
         if function.fails {
             function.fails = false
             throw SolitonError.runtime("the call failed")
         }
+        if function.callTime > 0 { Thread.sleep(forTimeInterval: function.callTime) }
         function.calls += 1
         let states = function.spec.states.map(\.name), fake = state as? FakeState
         if outputs.values.allSatisfy({ $0.dtype == .int32 }) {
@@ -93,26 +98,93 @@ final class FakeSite: CallSite {
     }
 }
 
-final class FakeLoader: FunctionLoader {
-    var loads: [String] = []
-    var made: [(String, () -> FakeFunction?)] = []
-    var onLoad: ((FunctionSpec) -> Void)?
-    /// Functions whose first call fails.
-    var failing: Set<String> = []
+/// Makes fake functions. A runtime that loads ahead calls it from background threads, so its records are locked; the
+/// settings below are set before a run.
+final class FakeLoader: FunctionLoader, @unchecked Sendable {
+    private let lock = NSLock()
+    private var log: [String] = []
+    private var made: [(String, () -> FakeFunction?)] = []
+    private var failures: Set<String> = []
+    private var refusals: Set<String> = []
+    private var running = 0
+    private var peak = 0
+    private var loaders: Set<UInt> = []
     var arraysOnly = false
+    /// Each load's time and each call's, in seconds.
+    var loadTime = 0.0
+    var callTime = 0.0
+    /// Called by each function the loader makes as each call starts, on the run's thread.
+    var onCall: ((String) -> Void)?
+
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    /// The functions loaded, in the order their loads started.
+    var loads: [String] { locked { log } }
+    /// Functions whose first call fails.
+    var failing: Set<String> {
+        get { locked { failures } }
+        set { locked { failures = newValue } }
+    }
+    /// Functions whose next load fails, as a function Core ML cannot load.
+    var unloadable: Set<String> {
+        get { locked { refusals } }
+        set { locked { refusals = newValue } }
+    }
+    /// The most loads in flight at once.
+    var mostInFlight: Int { locked { peak } }
+    /// The threads the loads ran on.
+    var threads: Set<UInt> { locked { loaders } }
 
     func load(_ spec: FunctionSpec, bundle: URL) throws -> LoadedFunction {
-        onLoad?(spec)
-        loads.append(spec.key)
+        let refused = locked {
+            log.append(spec.key)
+            running += 1
+            peak = max(peak, running)
+            loaders.insert(currentThread())
+            return refusals.remove(spec.key) != nil
+        }
+        defer { locked { running -= 1 } }
+        if loadTime > 0 { Thread.sleep(forTimeInterval: loadTime) }
+        if refused { throw SolitonError(.residency, "\(spec.key): cannot load function \(spec.name)") }
         let f = FakeFunction(spec)
-        f.fails = failing.remove(spec.key) != nil
         f.arraysOnly = arraysOnly
-        made.append((spec.key, { [weak f] in f }))
+        f.callTime = callTime
+        f.onCall = onCall
+        locked {
+            f.fails = failures.remove(spec.key) != nil
+            made.append((spec.key, { [weak f] in f }))
+        }
         return f
     }
 
     /// The functions made for `key` that are still alive.
-    func alive(_ key: String) -> Int { made.filter { $0.0 == key && $0.1() != nil }.count }
+    func alive(_ key: String) -> Int { locked { made.filter { $0.0 == key && $0.1() != nil }.count } }
+}
+
+func currentThread() -> UInt { UInt(bitPattern: pthread_self()) }
+
+/// The load policies the executor's tests run under: ADR-038's, and loads ahead of a run's calls with one or more
+/// on-demand functions ahead and one or more loads at once.
+let policies: [LoadPolicy] = [.onCall, .ahead, LoadPolicy(ahead: 2, threads: 2), LoadPolicy(ahead: 1, threads: 4)]
+
+/// The on-demand functions a policy may hold loaded or loading at once.
+func onDemandLimit(_ policy: LoadPolicy) -> Int { 1 + (policy.threads > 0 ? policy.ahead : 0) }
+
+/// The most on-demand functions a runtime holds resident (loaded or loading) at once from now on, as each load starts.
+final class Residency {
+    var most = 0
+    var sets: [Set<String>] = []
+
+    init(_ runtime: Runtime) {
+        runtime.host.onLoad = { [unowned self, unowned runtime] resident in
+            self.sets.append(resident)
+            self.most = max(self.most, resident.filter { runtime.bundle.functions[$0]?.load == .onDemand }.count)
+        }
+    }
 }
 
 // --------------------------------------------------------------------------------- random step programs
@@ -195,7 +267,7 @@ func inOrder(_ steps: [Step], _ chunks: [[String: Int]], _ persistent: inout [St
     return out
 }
 
-func mixingRuntime(_ program: [Step]) -> (Runtime, FakeLoader) {
+func mixingRuntime(_ program: [Step], loading: LoadPolicy = .ahead) -> (Runtime, FakeLoader) {
     let int1 = TensorPort(name: "", shape: [1], dtype: "int32")
     var functions: [String: FunctionSpec] = [:]
     for k in 0..<4 {
@@ -213,7 +285,7 @@ func mixingRuntime(_ program: [Step]) -> (Runtime, FakeLoader) {
     let bundle = BundleManifest(url: URL(fileURLWithPath: "/nonexistent"), component: "text", states: states,
                                 functions: functions, programs: ["p": program])
     let loader = FakeLoader()
-    let runtime = Runtime(bundle: bundle, loader: loader)
+    let runtime = Runtime(bundle: bundle, loader: loader, loading: loading)
     var draws: [ObjectIdentifier: Int] = [:]
     runtime.hostOverride = { session, step, args in
         let values = args.map { Int($0.ints()[0]) }, id = step.attrs["id"]?.int ?? 0
@@ -263,21 +335,18 @@ func persistentValues(_ session: Session) throws -> [String: Int] {
     return out
 }
 
-@Test func aStagedRunEndsAsTheProgramRunChunkByChunk() throws {
-    var r = Stream(7), staged = 0
+@Test(arguments: policies) func aStagedRunEndsAsTheProgramRunChunkByChunk(_ policy: LoadPolicy) throws {
+    // Under every load policy: each run's values are the program's run in order, chunk by chunk, and no more
+    // on-demand functions are resident at once than the policy allows; loading ahead does fill its allowance.
+    var r = Stream(7), staged = 0, full = 0
     for _ in 0..<1000 {
         let program = randomProgram(&r)
         let chunks = (0..<r.int(1..<5)).map { c in ["tokens": 100 + c, "position": 64 * c] }
         var reference = persistentStates
         let want = inOrder(program, chunks, &reference)
         for keep in [true, false] {
-            let (runtime, loader) = mixingRuntime(program)
-            var most = 0
-            loader.onLoad = { [weak runtime] spec in
-                guard let runtime else { return }
-                let onDemand = runtime.host.loaded.keys.filter { runtime.bundle.functions[$0]?.load == .onDemand }.count
-                most = max(most, onDemand + (spec.load == .onDemand ? 1 : 0))
-            }
+            let (runtime, _) = mixingRuntime(program, loading: policy)
+            let residency = Residency(runtime)
             let session = try mixingSession(runtime)
             let inputs = try chunks.map { c in try c.mapValues { try int($0) } }
             let got = try session.run("p", inputs, keep: keep).map { values in
@@ -289,32 +358,125 @@ func persistentValues(_ session: Session) throws -> [String: Int] {
             } else {
                 #expect(got.allSatisfy { $0.isEmpty }, "\(program.map(\.op))")
             }
-            #expect(most <= 1, "\(program.map(\.op))")
+            #expect(residency.most <= onDemandLimit(policy), "\(program.map(\.op))")
+            #expect(runtime.host.pending.isEmpty, "a run left a load in flight")
+            full += residency.most > 1 ? 1 : 0              // the programs call two on-demand functions at most
             if keep { staged += session.staged["p"]!.count > 1 ? 1 : 0 }
         }
     }
     #expect(staged > 200, "\(staged) of 1000 programs ran in more than one stage")
+    #expect(policy.threads == 0 || full > 100, "\(full) runs loaded an on-demand function ahead")
 }
 
-@Test func aFailedRunLeavesNoOnDemandFunctionBesideTheNext() throws {
+@Test(arguments: policies) func aFailedRunLeavesNoOnDemandFunctionBesideTheNext(_ policy: LoadPolicy) throws {
     // A run that fails in its second function's stage leaves that function loaded; the next run releases it before it
-    // loads its first, so no two on-demand functions are loaded at once.
+    // loads its first, so no more on-demand functions are resident at once than the policy allows.
     let program = [step(0, op: "predict", function: "pkg.f1", named: [("i0", "tokens")], out: [("o0", "h")]),
                    step(1, op: "predict", function: "pkg.f3", named: [("i0", "h")], out: [("o0", "h2")])]
-    let (runtime, loader) = mixingRuntime(program)
+    let (runtime, loader) = mixingRuntime(program, loading: policy)
     let session = try mixingSession(runtime)
     let chunks = try (0..<2).map { ["tokens": try int($0)] }
     loader.failing = ["pkg.f3"]
     #expect(throws: SolitonError.self) { _ = try session.run("p", chunks, keep: false) }
-    #expect(loader.loads == ["pkg.f1", "pkg.f3"] && runtime.loaded == ["pkg.f3"])    // loaded, then its call failed
-    var most = 0
-    loader.onLoad = { [weak runtime] spec in
-        guard let runtime else { return }
-        let onDemand = runtime.host.loaded.keys.filter { runtime.bundle.functions[$0]?.load == .onDemand }.count
-        most = max(most, onDemand + (spec.load == .onDemand ? 1 : 0))
-    }
+    // both loaded (at once when several loads may run together), then f3's call failed
+    #expect(loader.loads.sorted() == ["pkg.f1", "pkg.f3"] && runtime.loaded == ["pkg.f3"])
+    let residency = Residency(runtime)
     _ = try session.run("p", chunks, keep: false)
-    #expect(most == 1 && runtime.loaded.isEmpty)
+    #expect(residency.most == min(onDemandLimit(policy), 2) && runtime.resident.isEmpty)
+    #expect(residency.sets.first == ["pkg.f1"])                             // the failed run's function released first
+}
+
+@Test(arguments: policies) func aRunThatFailsWithALoadAheadInFlightLeavesItToTheNextRunsRelease(_ policy: LoadPolicy)
+    throws {
+    // The first function's first call fails while the second loads ahead: the run leaves both resident, and the next
+    // run releases both (waiting for the load) before it loads anything.
+    let program = [step(0, op: "predict", function: "pkg.f1", named: [("i0", "tokens")], out: [("o0", "h")]),
+                   step(1, op: "predict", function: "pkg.f3", named: [("i0", "h")], out: [("o0", "h2")])]
+    let (runtime, loader) = mixingRuntime(program, loading: policy)
+    loader.loadTime = 0.02
+    let session = try mixingSession(runtime)
+    let chunks = try (0..<2).map { ["tokens": try int($0)] }
+    loader.failing = ["pkg.f1"]
+    #expect(throws: SolitonError.self) { _ = try session.run("p", chunks, keep: false) }
+    #expect(runtime.resident == (policy.threads > 0 ? ["pkg.f1", "pkg.f3"] : ["pkg.f1"]))
+    let residency = Residency(runtime)
+    _ = try session.run("p", chunks, keep: false)
+    #expect(residency.sets.first == ["pkg.f1"] && residency.most <= onDemandLimit(policy))
+    #expect(runtime.resident.isEmpty && loader.alive("pkg.f1") == 0 && loader.alive("pkg.f3") == 0)
+}
+
+/// A runtime of `n` on-demand functions called in a chain, each once per chunk.
+func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
+    let program = (0..<n).map { k in
+        step(k, op: "predict", function: "pkg.f\(2 * k + 1)", named: [("i0", k == 0 ? "tokens" : "h\(k - 1)")],
+             out: [("o0", "h\(k)")])
+    }
+    let int1 = TensorPort(name: "o0", shape: [1], dtype: "int32")
+    var functions: [String: FunctionSpec] = [:]
+    for k in 0..<n {
+        functions["pkg.f\(2 * k + 1)"] = FunctionSpec(
+            key: "pkg.f\(2 * k + 1)", package: "components/text/pkg.mlpackage", name: "f\(2 * k + 1)", displayName: nil,
+            load: .onDemand, inputs: [], outputs: [int1], states: [], plannedResidency: [:])
+    }
+    let bundle = BundleManifest(url: URL(fileURLWithPath: "/nonexistent"), component: "text", states: [],
+                                functions: functions, programs: ["p": program])
+    let loader = FakeLoader()
+    return (Runtime(bundle: bundle, loader: loader, loading: loading), loader)
+}
+
+@Test func loadsAheadOverlapTheCallsBeforeThem() throws {
+    // Six on-demand functions in a chain, each load and each call 40 ms: on call, the run waits for every load; ahead,
+    // each load after the first runs during the call before it, and the run waits for little of it.
+    var waited: [LoadPolicy: Double] = [:]
+    for policy in [LoadPolicy.onCall, .ahead] {
+        let (runtime, loader) = chainRuntime(6, loading: policy)
+        loader.loadTime = 0.04
+        loader.callTime = 0.04
+        let session = try runtime.session()
+        let out = try session.run("p", [["tokens": try int(3)]], keep: false)
+        #expect(out[0].isEmpty && runtime.resident.isEmpty && loader.loads.count == 6)
+        #expect(session.stats.loads == 6 && session.stats.loadNanos >= 6 * 40_000_000)
+        waited[policy] = Double(session.stats.loadWaitNanos) / Double(session.stats.loadNanos)
+        #expect(loader.threads.contains(currentThread()) == (policy.threads == 0))   // ahead: never on the run's
+    }
+    #expect(waited[.onCall] == 1)
+    #expect(waited[.ahead]! < 0.5, "the run waited for \(waited[.ahead]!) of the loads' time")
+}
+
+@Test func aLoadAheadThatFailsFailsTheRunAtItsFunctionsCall() throws {
+    let (runtime, loader) = chainRuntime(3, loading: .ahead)
+    let session = try runtime.session()
+    loader.unloadable = ["pkg.f3"]
+    do {
+        _ = try session.run("p", [["tokens": try int(3)]], keep: false)
+        Issue.record("a function that cannot load ran")
+    } catch let e as SolitonError {
+        #expect(e.kind == .residency && e.message.contains("step 1 of p (pkg.f3): pkg.f3: cannot load"), "\(e.message)")
+    }
+    // f1 was released after its call; f5 may be loading ahead, left to the next run's release
+    #expect(runtime.resident.isSubset(of: ["pkg.f5"]) && session.stats.loads == 1)
+    _ = try session.run("p", [["tokens": try int(3)]], keep: false)
+    #expect(Array(loader.loads.prefix(2)) == ["pkg.f1", "pkg.f3"])
+    #expect(Array(loader.loads.suffix(3)) == ["pkg.f1", "pkg.f3", "pkg.f5"] && runtime.resident.isEmpty)
+    #expect(session.stats.loads == 4)
+}
+
+@Test(arguments: [1, 2, 4]) func theEagerFunctionsLoadAheadAsManyAtOnceAsThePolicyAllows(_ threads: Int) throws {
+    // prepare() and a decode program's first run load its eager functions in the order it calls them, `threads` at a
+    // time, off the run's thread.
+    for prepared in [true, false] {
+        let scratch = try Scratch()
+        let loader = FakeLoader()
+        loader.loadTime = 0.03
+        let runtime = try Runtime(url: try twoSegments(scratch), loading: LoadPolicy(ahead: 1, threads: threads),
+                                  loader: loader)
+        let session = try runtime.session()
+        if prepared { try session.prepare() } else { try session.decode(3) }
+        let decode: Set = ["sb00.decode_t16", "sb01.decode_t16", "head_00.head"]
+        #expect(runtime.loaded == decode && Set(loader.loads) == decode && session.stats.loads == 3)
+        #expect(loader.mostInFlight == min(threads, 3) && !loader.threads.contains(currentThread()))
+        if threads == 1 { #expect(loader.loads == ["sb00.decode_t16", "sb01.decode_t16", "head_00.head"]) }
+    }
 }
 
 // ------------------------------------------------------------------ a two-segment bundle on fake functions
@@ -372,26 +534,43 @@ func twoSegments(_ scratch: Scratch, secondDecodeState: String = "conv[1]") thro
     }
 }
 
-@Test func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels() throws {
+@Test(arguments: [LoadPolicy.onCall, .ahead])
+func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels(_ policy: LoadPolicy) throws {
     let scratch = try Scratch()
     let loader = FakeLoader()
-    let runtime = try Runtime(url: try twoSegments(scratch), loader: loader)
+    let runtime = try Runtime(url: try twoSegments(scratch), loading: policy, loader: loader)
     let session = try runtime.session()
-    var held: [Set<String>] = []
-    loader.onLoad = { [weak runtime] _ in held.append(runtime?.loaded ?? []) }
+    let residency = Residency(runtime)
+    var calls: [(String, Set<String>)] = []                  // each call, and the functions resident then
+    loader.onCall = { [unowned runtime] key in calls.append((key, runtime.resident)) }
     #expect(runtime.loaded.isEmpty)                          // nothing loads before a program runs
     try session.prefill(Array(1...9))                        // three chunks
     #expect(loader.loads == ["sb00.prefill_t16", "sb01.prefill_t16"])     // each once, however many chunks
-    #expect(held.allSatisfy { $0.isEmpty } && runtime.loaded.isEmpty)
+    #expect(runtime.resident.isEmpty)
+    let first = calls.filter { $0.0 == "sb00.prefill_t16" }, second = calls.filter { $0.0 == "sb01.prefill_t16" }
+    #expect(first.count == 3 && second.count == 3)
+    if policy == .onCall {
+        // ADR-038: no function loaded while another loads; one prefill function at a time
+        #expect(residency.sets == [["sb00.prefill_t16"], ["sb01.prefill_t16"]])
+        #expect(calls.allSatisfy { $0.1 == [$0.0] })
+    } else {
+        // ADR-040: the second prefill function loads while the first runs its chunks; never a third beside them
+        #expect(residency.sets == [["sb00.prefill_t16"], ["sb00.prefill_t16", "sb01.prefill_t16"]])
+        #expect(first.allSatisfy { $0.1 == ["sb00.prefill_t16", "sb01.prefill_t16"] })
+        #expect(second.allSatisfy { $0.1 == ["sb01.prefill_t16"] })
+    }
     for t in [3, 4, 5] as [Int32] { try session.decode(t) }
     let decode: Set = ["sb00.decode_t16", "sb01.decode_t16", "head_00.head"]
     #expect(runtime.loaded == decode && Set(loader.loads.dropFirst(2)) == decode && loader.loads.count == 5)
+    #expect(residency.most == onDemandLimit(policy))
     try session.prefill([7])
     #expect(runtime.loaded.isEmpty)
     for key in decode { #expect(loader.alive(key) == 0, "\(key)'s model outlived its release") }
+    for key in ["sb00.prefill_t16", "sb01.prefill_t16"] { #expect(loader.alive(key) == 0, "\(key) outlived the prefill") }
     try session.prepare()
     #expect(runtime.loaded == decode)
     #expect(session.position == 13 && session.stats.decodeSteps == 3 && session.stats.prefillTokens == 10)
+    #expect(session.stats.loads == 10)
 }
 
 @Test func statesCarryFromPrefillIntoDecodeAndDecodeReusesItsCallSites() throws {

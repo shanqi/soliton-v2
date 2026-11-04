@@ -29,8 +29,31 @@ public protocol FunctionState: AnyObject {
     func write(_ port: String, from tensor: Tensor?) throws
 }
 
-public protocol FunctionLoader {
+/// Loads a bundle's functions. A runtime that loads ahead calls it from background threads, several loads at once.
+public protocol FunctionLoader: Sendable {
     func load(_ spec: FunctionSpec, bundle: URL) throws -> LoadedFunction
+}
+
+/// When a runtime loads the functions a step program calls (ADR-040). Loading ahead, a run starts each function's
+/// load on a background thread before it calls it, in the order it calls them: every eager function of the program,
+/// and on-demand ones up to `ahead` past the one it calls, so their loads overlap its calls. At most `threads` loads
+/// are in flight at once. On call, a function loads when the run first calls it, and one on-demand function is
+/// loaded at a time (ADR-038).
+public struct LoadPolicy: Sendable, Hashable {
+    /// On-demand functions loaded ahead of the one a run calls; 0 holds one at a time.
+    public var ahead: Int
+    /// Loads in flight at once on background threads; 0 loads each function on the run's own thread.
+    public var threads: Int
+
+    public init(ahead: Int, threads: Int) {
+        self.ahead = max(0, ahead)
+        self.threads = max(0, threads)
+    }
+
+    /// The next on-demand function loaded while the run calls the one before, one load at a time.
+    public static let ahead = LoadPolicy(ahead: 1, threads: 1)
+    /// ADR-038's residency: each function loads when first called, one on-demand function at a time.
+    public static let onCall = LoadPolicy(ahead: 0, threads: 0)
 }
 
 /// The memory of a session's KV caches: IOSurface-backed pixel buffers where their layout allows (the default:
@@ -194,26 +217,76 @@ final class CoreMLState: FunctionState {
     }
 }
 
-/// The functions a runtime holds loaded (11-runtime.md's ModelHost), with ADR-035's and ADR-038's residency: a step
-/// program's run first releases every function but the eager ones it calls; an eager function stays loaded until
-/// another program runs; an on-demand one is released when the run next calls another. Before a function is
-/// released, every session reads out the states in the MLStates it made.
+/// A function's load on a background thread, until a run takes it: the function or the loader's error, and the
+/// load's time.
+final class PendingLoad: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var result: Result<LoadedFunction, Error>?
+    private var nanos: UInt64 = 0
+
+    /// Whether the loader has returned.
+    var finished: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return result != nil
+    }
+
+    /// The loader's result, for a load that began at `start`; the caller keeps no reference to the function.
+    func finish(_ result: consuming Result<LoadedFunction, Error>, start: UInt64) {
+        condition.lock()
+        self.result = consume result
+        nanos = Clock.now() - start
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// The load's result and time, once the loader returns; the load keeps no reference to the function after.
+    func take() -> (Result<LoadedFunction, Error>, UInt64) {
+        condition.lock()
+        defer { condition.unlock() }
+        while result == nil { condition.wait() }
+        let taken = result!
+        result = .failure(SolitonError.runtime("a load taken twice"))
+        return (taken, nanos)
+    }
+}
+
+/// A load's time: the loader's, and the part the run waited for (all of it when the run loads the function itself).
+struct LoadTime {
+    let load: UInt64
+    let wait: UInt64
+}
+
+/// The functions a runtime holds loaded (11-runtime.md's ModelHost), with ADR-035's, ADR-038's and ADR-040's
+/// residency: a step program's run first releases every function but the eager ones it calls; an eager function stays
+/// loaded until another program runs; an on-demand one is released when the run next calls another. A run may start
+/// loads ahead on background threads (`load(ahead:)`); a function loading counts as resident from the start of its
+/// load, and a release waits for its load to end. Before a loaded function is released, every session reads out the
+/// states in the MLStates it made.
 final class ModelHost {
     let bundle: BundleManifest
     let loader: FunctionLoader
+    let policy: LoadPolicy
     private(set) var loaded: [String: LoadedFunction] = [:]
+    /// Loads started on background threads that no run has taken yet.
+    private(set) var pending: [String: PendingLoad] = [:]
     /// Increments with every load, so that a call site bound to a released function is never reused.
     private(set) var generation = 0
     private var generations: [String: Int] = [:]
     private var sessions: [WeakSession] = []
+    private let queue = DispatchQueue(label: "dev.soliton.runtime.load", qos: .userInitiated, attributes: .concurrent)
+    /// The step executor's tests observe residency here: called on the run's thread as each load starts, with the
+    /// functions then resident, the one starting included.
+    var onLoad: ((Set<String>) -> Void)?
 
     struct WeakSession {
         weak var session: Session?
     }
 
-    init(bundle: BundleManifest, loader: FunctionLoader) {
+    init(bundle: BundleManifest, loader: FunctionLoader, policy: LoadPolicy = .ahead) {
         self.bundle = bundle
         self.loader = loader
+        self.policy = policy
     }
 
     func register(_ session: Session) {
@@ -221,24 +294,68 @@ final class ModelHost {
         sessions.append(WeakSession(session: session))
     }
 
-    /// The function `key`, loaded if it is not: (the function, its load's generation, the load's time in ns or nil).
-    func function(_ key: String) throws -> (LoadedFunction, Int, UInt64?) {
-        if let f = loaded[key] { return (f, generations[key]!, nil) }
+    /// The functions loaded or loading.
+    var resident: Set<String> { Set(loaded.keys).union(pending.keys) }
+
+    /// Loads in flight: started, the loader not yet returned.
+    var inFlight: Int { pending.values.filter { !$0.finished }.count }
+
+    func spec(_ key: String) throws -> FunctionSpec {
         guard let spec = bundle.functions[key] else {
             throw SolitonError.format("component \(bundle.component): no function \(key)")
         }
-        let start = Clock.now()
-        let f = try loader.load(spec, bundle: bundle.url)
+        return spec
+    }
+
+    /// Starts loading `key` on a background thread, unless it is loaded or loading.
+    func load(ahead key: String) throws {
+        guard loaded[key] == nil, pending[key] == nil else { return }
+        let spec = try spec(key), loader = self.loader, url = bundle.url, load = PendingLoad()
+        pending[key] = load
+        onLoad?(resident)
+        queue.async {
+            let start = Clock.now()
+            load.finish(Result { try loader.load(spec, bundle: url) }, start: start)
+        }
+    }
+
+    /// The function `key`: loaded already, its load ahead waited for, or loaded now on this thread. Returns the
+    /// function, its load's generation, and the load's time if this call took the load (nil if it was loaded).
+    func function(_ key: String) throws -> (LoadedFunction, Int, LoadTime?) {
+        if let f = loaded[key] { return (f, generations[key]!, nil) }
+        let f: LoadedFunction, time: LoadTime
+        if let load = pending.removeValue(forKey: key) {
+            let start = Clock.now()
+            let (result, nanos) = load.take()
+            let waited = Clock.now() - start
+            f = try result.get()                            // a load ahead that failed fails here, as a load would
+            time = LoadTime(load: nanos, wait: waited)
+        } else {
+            let spec = try spec(key)
+            onLoad?(resident.union([key]))
+            let start = Clock.now()
+            f = try loader.load(spec, bundle: bundle.url)
+            let nanos = Clock.now() - start
+            time = LoadTime(load: nanos, wait: nanos)
+        }
         generation += 1
         loaded[key] = f
         generations[key] = generation
-        return (f, generation, Clock.now() - start)
+        return (f, generation, time)
     }
 
-    /// Release every loaded function but `keep`, giving back the memory its weights wired; each session first reads
-    /// out the states in the MLStates the released functions made.
+    /// Release every function but `keep`, loaded or loading.
     func hold(_ keep: Set<String>) throws {
-        let released = Set(loaded.keys).subtracting(keep)
+        try release(resident.subtracting(keep))
+    }
+
+    /// Release the functions `keys`, giving back the memory their weights wired: a load in flight is waited for and
+    /// dropped; before a loaded function is released, each session reads out the states in the MLStates it made.
+    func release(_ keys: Set<String>) throws {
+        for key in keys {
+            if let load = pending.removeValue(forKey: key) { _ = load.take() }
+        }
+        let released = Set(loaded.keys).intersection(keys)
         guard !released.isEmpty else { return }
         for weak in sessions {
             try weak.session?.readOut(released)
