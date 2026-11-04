@@ -11,11 +11,13 @@ ids, not strings, each run in fresh sessions of the runtime.
   reset, and in a session made after that one, gives the tokens it gives in a new session.
 - chunk_seam: a prompt prefilled in one call (64-row chunks, the last right-padded), in calls of 16 tokens (each a
   right-padded chunk from a non-zero state) and by decode steps (the Swift runtime's count of tokens prefilled by
-  decode steps checked on every route): the next-token distribution within gates.SEAM_KL (the fp16 budget) of the
-  decode route's; top-1 agreement reported. A bundle without a prefill program at its session's bucket has no seam
-  to test: the oracle says so and passes.
-- turn_seam: a second user turn prefilled after decoding the first, against the whole conversation prefilled at once:
-  within gates.SEAM_KL; top-1 agreement reported.
+  decode steps checked on every route; a library that keeps no count cannot prove a route, and the oracle fails):
+  the next-token distribution within gates.SEAM_KL (the fp16 budget) of the decode route's; top-1 agreement
+  reported. A bundle without a prefill program at its session's bucket has no seam to test: the oracle says so and
+  passes.
+- turn_seam: a second user turn prefilled after decoding the first, against the whole conversation prefilled at once
+  (by decode steps where the bundle has no prefill program at its bucket, as the runtime then prefills every route,
+  the count checked as for chunk_seam): within gates.SEAM_KL; top-1 agreement reported.
 - sentinel_echo: SENTINELS strings drawn afresh by each run, each asked to be repeated: at least gates.SENTINEL_ECHO
   of them repeated exactly.
 - known_answers: simple facts and arithmetic: at least gates.KNOWN_ANSWERS answered (the reference's own answers are
@@ -201,9 +203,17 @@ def fresh_context(run, bundle, entry, log):
     return result("fresh_context", clean and not firsts, min(firsts, default=None), detail), rows
 
 
-def seam_route(run, prompt, route):
+def prefill_program(bundle):
+    """Whether the bundle has a prefill program at its session's bucket; without one the runtime prefills every route
+    by decode steps."""
+    return f"prefill_t{bundle.capacity}" in bundle.component.get("step_programs", {})
+
+
+def seam_route(run, prompt, route, *, program):
     """The prompt's next-token logits and the greedy tokens after it, prefilled by `route`: "64" (one call), "16"
-    (calls of SEAM_CALL tokens) or "decode" (decode steps)."""
+    (calls of SEAM_CALL tokens) or "decode" (decode steps). The Swift runtime's count of the tokens it prefilled by
+    decode steps proves the route: all of them on the decode route or where the bundle has no prefill `program`, none
+    otherwise. A Swift library that keeps no count (one older than its prefill routes) cannot prove it."""
     session = run.session(prefill="decode" if route == "decode" else "program")
     try:
         body = prompt[:-1]
@@ -213,7 +223,10 @@ def seam_route(run, prompt, route):
         else:
             session.prefill(body)
         by_decode = session.prefilled_by_decode()
-        want = len(body) if route == "decode" else 0
+        want = len(body) if route == "decode" or not program else 0
+        if by_decode is None and run.runtime == "swift":
+            raise runner.RunError(f"the Swift runtime keeps no count of tokens prefilled by decode steps, so the "
+                                  f"{route} route cannot be proven: its library is older than its prefill routes")
         if by_decode is not None and by_decode != want:
             raise runner.RunError(f"the {route} route prefilled {by_decode} of {len(body)} tokens by decode steps, "
                                   f"not {want}")
@@ -252,7 +265,7 @@ def seam_verdict(name, rows, what):
 
 
 def chunk_seam(run, bundle, entry, log):
-    if f"prefill_t{bundle.capacity}" not in bundle.component.get("step_programs", {}):
+    if not prefill_program(bundle):
         return result("chunk_seam", True, None, f"not applicable: the bundle has no prefill program at its bucket "
                                                 f"{bundle.capacity}, so prompts prefill by decode steps"), []
     try:
@@ -264,7 +277,7 @@ def chunk_seam(run, bundle, entry, log):
     for doc, length in SEAMS:
         prompt = prompts.render(tokenizer, texts[doc])[:min(length, room)]
         lengths.append(len(prompt))
-        got = {route: seam_route(run, prompt, route) for route in ("decode", "64", "16")}
+        got = {route: seam_route(run, prompt, route, program=True) for route in ("decode", "64", "16")}
         for route in ("64", "16"):
             rows.append({"document": doc, "length": len(prompt), "route": route,
                          **compare_routes(got["decode"], got[route])})
@@ -274,7 +287,7 @@ def chunk_seam(run, bundle, entry, log):
 
 
 def turn_seam(run, bundle, entry, log):
-    tokenizer, stop, rows = bundle.tokenizer(), bundle.stop_ids(), []
+    tokenizer, stop, rows, program = bundle.tokenizer(), bundle.stop_ids(), [], prefill_program(bundle)
     for first, second in prompts.TURNS:
         opening = prompts.render(tokenizer, {"mode": "chat", "messages": [{"role": "user", "content": first}]})
         try:
@@ -297,11 +310,13 @@ def turn_seam(run, bundle, entry, log):
         finally:
             session.close()
         whole = opening + body + suffix
-        at_once = seam_route(run, whole, "64")
+        at_once = seam_route(run, whole, "64", program=program)
         rows.append({"first_turn": first, "answer_tokens": len(body), "conversation_tokens": len(whole),
                      **compare_routes(at_once, turns)})
-    return seam_verdict("turn_seam", rows, f"{len(rows)} conversations, the second turn prefilled after decoding the "
-                                           "first against the conversation prefilled at once"), rows
+    what = (f"{len(rows)} conversations, the second turn prefilled after decoding the first against the conversation "
+            "prefilled at once" + ("" if program else f" (by decode steps: the bundle has no prefill program at its "
+                                                      f"bucket {bundle.capacity})"))
+    return seam_verdict("turn_seam", rows, what), rows
 
 
 def sentinel_echo(run, bundle, entry, log, draw=None):
