@@ -1,0 +1,6 @@
+{
+ "name": "minimal",
+ "format": "soliton-prompt-set",
+ "format_version": 1,
+ "prompts": []
+}

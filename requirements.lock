@@ -1,6 +1,6 @@
 # Generated from the pyproject.toml files; do not edit by hand ('make lock' re-resolves every package).
-# This revision kept the earlier pins and took each package mlx-vlm 0.7.11 brought in at its newest
-# release on or before 2026-10-31 (fsspec 2026.7.0, which datasets caps).
+# This revision kept the earlier pins but fsspec, lowered to 2026.7.0, which datasets 5.1.0 caps, and took each
+# package mlx-vlm 0.7.11 brought in at its newest release on or before 2026-10-31.
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.5
 aiosignal==1.4.0

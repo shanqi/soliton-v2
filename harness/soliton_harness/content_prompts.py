@@ -14,22 +14,22 @@ Chat entries go through the checkpoint's chat template with the generation promp
 exactness oracle's tie margin (step 2.9), and the main part, for S-1, W8 and the oracle.
 
 A set never changes once records cite it; a new one gets a new name. Its revision is its name and a hash of its
-definition, and every record that uses a set cites it. The revision covers the texts, not the tokenizer that turns
-them into ids or the random-id rule (tests pin those for content-v1). The definitions live in `prompt_data/<name>.json`,
-outside `eval/`, the trust lock's tree, so that an implementer can add a set; an oracle that judges with one pins its
-revision.
+definition, and every record that uses a set cites it. The revision covers the texts only: a test pins content-v1's
+random ids, and a record cites the checkpoint whose tokenizer and chat template give the text and chat ids. The
+definitions live in `prompt_data/<name>.json`, follow the soliton-prompt-set schema and sit outside `eval/`, the trust
+lock's tree, so that an implementer can add a set; an oracle that judges with one must pin, inside `eval/`, the file's
+hash and the ids it scores, since this module is outside the lock.
 """
 import hashlib
 import json
 import pathlib
 import re
 
-from . import workloads
+from . import schemas, workloads
 
 TYPES = ("prose", "code_copy", "chat", "random")
 SPLITS = ("main", "held_out")
-MODES = {"text": {"text"}, "chat": {"messages", "thinking"}, "random": {"seed", "length"}}
-FORMAT = ("soliton-prompt-set", 1)
+SCHEMA = "soliton-prompt-set"
 NAME = re.compile(r"[a-z0-9][a-z0-9.-]*")
 DATA = pathlib.Path(__file__).with_name("prompt_data")
 
@@ -44,24 +44,25 @@ def names():
 
 
 def load(name):
-    """A set's definition (its name, format and prompts), checked against the format."""
-    if not NAME.fullmatch(name or ""):
+    """A set's definition (its name, format and prompts), checked against the soliton-prompt-set schema, its name
+    against the file's and its ids for repeats."""
+    if not isinstance(name, str) or not NAME.fullmatch(name):
         raise PromptSetError(f"{name!r} is not a prompt set name")
     path = DATA / f"{name}.json"
     if not path.is_file():
         raise PromptSetError(f"no content prompt set {name!r} (known: {', '.join(names()) or 'none'})")
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if (data.get("format"), data.get("format_version")) != FORMAT or data.get("name") != name:
-        raise PromptSetError(f"{path.name}: not a {FORMAT[0]} v{FORMAT[1]} definition named {name!r}")
-    seen = set()
-    for entry in data.get("prompts", []):
-        pid = entry.get("id")
-        if pid in seen or entry.get("type") not in TYPES or entry.get("split") not in SPLITS:
-            raise PromptSetError(f"{path.name}: prompt {pid!r} repeats an id or has an unknown type or split")
-        mode = entry.get("mode")
-        if mode not in MODES or not MODES[mode] <= set(entry):
-            raise PromptSetError(f"{path.name}: prompt {pid!r} lacks the fields of mode {mode!r}")
-        seen.add(pid)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PromptSetError(f"{path.name}: {exc}") from None
+    error = schemas.first_error(SCHEMA, data) if isinstance(data, dict) else "/: not an object"
+    if error is not None:
+        raise PromptSetError(f"{path.name}: {error}")
+    if data["name"] != name:
+        raise PromptSetError(f"{path.name}: names the set {data['name']!r}")
+    ids = [p["id"] for p in data["prompts"]]
+    if len(set(ids)) != len(ids):
+        raise PromptSetError(f"{path.name}: prompt ids repeat")
     return data
 
 

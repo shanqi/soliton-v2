@@ -1,0 +1,53 @@
+{
+ "name": "minimal",
+ "format": "soliton-prompt-set",
+ "format_version": 1,
+ "prompts": [
+  {
+   "id": "prose-01",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "The tide was out when"
+  },
+  {
+   "id": "code-copy-01",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "tools/example.py@0123456789abcdef0123456789abcdef01234567",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is a file. Return it."
+    }
+   ]
+  },
+  {
+   "id": "chat-01",
+   "type": "chat",
+   "split": "held_out",
+   "mode": "chat",
+   "thinking": true,
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Explain tides."
+    }
+   ]
+  },
+  {
+   "id": "random-01",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 0,
+   "length": 512
+  }
+ ]
+}

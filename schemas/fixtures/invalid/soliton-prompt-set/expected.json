@@ -1,0 +1,46 @@
+{
+  "code-copy-without-source.json": {
+    "path": "/prompts/1",
+    "keyword": "required"
+  },
+  "empty-text.json": {
+    "path": "/prompts/0/text",
+    "keyword": "minLength"
+  },
+  "misspelled-key.json": {
+    "path": "/prompts/0",
+    "keyword": "additionalProperties"
+  },
+  "no-messages.json": {
+    "path": "/prompts/2/messages",
+    "keyword": "minItems"
+  },
+  "no-prompts.json": {
+    "path": "/prompts",
+    "keyword": "minItems"
+  },
+  "other-format-version.json": {
+    "path": "/format_version",
+    "keyword": "const"
+  },
+  "random-as-text.json": {
+    "path": "/prompts/3/type",
+    "keyword": "const"
+  },
+  "seed-a-string.json": {
+    "path": "/prompts/3/seed",
+    "keyword": "type"
+  },
+  "short-commit.json": {
+    "path": "/prompts/1/source",
+    "keyword": "pattern"
+  },
+  "thinking-not-a-boolean.json": {
+    "path": "/prompts/1/thinking",
+    "keyword": "type"
+  },
+  "unknown-split.json": {
+    "path": "/prompts/0/split",
+    "keyword": "enum"
+  }
+}

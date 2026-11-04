@@ -52,30 +52,31 @@ def test_every_set_holds_out_every_fourth_prompt_of_each_type(name):
         assert [e["id"] for e in of_kind] == [f"{kind.replace('_', '-')}-{i:02d}" for i in range(1, len(of_kind) + 1)]
 
 
-def test_content_v1_has_sixteen_prompts_per_type():
+def test_content_v1_has_sixteen_prompts_per_type_with_thinking_off():
     entries = content_prompts.prompts("content-v1")
     assert len({e["id"] for e in entries}) == len(entries) == 64
     for kind in content_prompts.TYPES:
         assert len(content_prompts.prompts("content-v1", kind=kind)) == 16
     assert len(content_prompts.prompts("content-v1", split="main")) == 48
     assert len(content_prompts.prompts("content-v1", split="held_out")) == 16
+    assert all(e["thinking"] is False for e in entries if e["mode"] == "chat")
+    assert all(e["length"] == 512 for e in entries if e["mode"] == "random")
 
 
-def test_content_v1_entries_have_the_fields_of_their_mode():
-    for e in content_prompts.prompts("content-v1"):
+@pytest.mark.parametrize("name", content_prompts.names())
+def test_every_set_gives_each_type_its_mode(name):
+    for e in content_prompts.prompts(name):
         mode = {"prose": "text", "code_copy": "chat", "chat": "chat", "random": "random"}[e["type"]]
         assert e["mode"] == mode, e["id"]
         if mode == "text":
-            assert e["text"].strip() and set(e) == {"id", "type", "split", "mode", "text"}
+            assert e["text"].strip()
         elif mode == "chat":
-            assert e["thinking"] is False
-            assert [m["role"] for m in e["messages"]] == ["user"] and e["messages"][0]["content"].strip()
-        else:
-            assert e["length"] == 512 and e["seed"] >= 0
+            assert e["messages"][-1]["role"] == "user" and all(m["content"].strip() for m in e["messages"])
 
 
-def test_code_copy_prompts_quote_one_file_at_a_full_commit():
-    for e in content_prompts.prompts("content-v1", kind="code_copy"):
+@pytest.mark.parametrize("name", content_prompts.names())
+def test_every_code_copy_prompt_quotes_one_file_at_a_full_commit(name):
+    for e in content_prompts.prompts(name, kind="code_copy"):
         path, commit = e["source"].split("@")
         content = e["messages"][0]["content"]
         assert re.fullmatch(r"[0-9a-f]{40}", commit)
@@ -107,19 +108,38 @@ def write_set(directory, file_name, changes=None):
     (directory / f"{file_name}.json").write_text(json.dumps(data))
 
 
-@pytest.mark.parametrize("changes", [
-    {"format_version": 2},
-    {"name": "other"},
-    {"prompts": [{"id": "prose-01", "type": "prose", "split": "heldout", "mode": "text", "text": "a"}]},
-    {"prompts": [{"id": "prose-01", "type": "poetry", "split": "main", "mode": "text", "text": "a"}]},
-    {"prompts": [{"id": "chat-01", "type": "chat", "split": "main", "mode": "chat", "messages": []}]},
-    {"prompts": [{"id": "a", "type": "prose", "split": "main", "mode": "text", "text": "a"},
-                 {"id": "a", "type": "prose", "split": "main", "mode": "text", "text": "b"}]},
+@pytest.mark.parametrize("changes, reason", [
+    ({"format_version": 2}, "/format_version"),
+    ({"name": "other"}, "names the set 'other'"),
+    ({"prompts": [{"id": "prose-01", "type": "prose", "split": "heldout", "mode": "text", "text": "a"}]},
+     "/prompts/0/split"),
+    ({"prompts": [{"id": "prose-01", "type": "poetry", "split": "main", "mode": "text", "text": "a"}]},
+     "/prompts/0/type"),
+    ({"prompts": [{"id": "random-01", "type": "random", "split": "main", "mode": "text", "text": "a"}]},
+     "/prompts/0/type"),
+    ({"prompts": [{"id": "chat-01", "type": "chat", "split": "main", "mode": "chat", "thinking": False,
+                   "messages": []}]}, "/prompts/0/messages"),
+    ({"prompts": [{"id": "chat-01", "type": "chat", "split": "main", "mode": "chat", "thinking": "false",
+                   "messages": [{"role": "user", "content": "hi"}]}]}, "/prompts/0/thinking"),
+    ({"prompts": [{"id": "random-01", "type": "random", "split": "main", "mode": "random", "seed": "1",
+                   "length": 512}]}, "/prompts/0/seed"),
+    ({"prompts": []}, "/prompts"),
+    ({"prompts": [{"id": "a", "type": "prose", "split": "main", "mode": "text", "text": "a"},
+                  {"id": "a", "type": "prose", "split": "main", "mode": "text", "text": "b"}]}, "ids repeat"),
 ])
-def test_a_malformed_definition_is_refused(tmp_path, monkeypatch, changes):
+def test_a_malformed_definition_is_refused_for_its_reason(tmp_path, monkeypatch, changes, reason):
     monkeypatch.setattr(content_prompts, "DATA", tmp_path)
     write_set(tmp_path, "set-x", changes)
-    with pytest.raises(content_prompts.PromptSetError):
+    with pytest.raises(content_prompts.PromptSetError, match=re.escape(reason)):
+        content_prompts.load("set-x")
+
+
+@pytest.mark.parametrize("text, reason", [("[1, 2]", "not an object"), ("{not json", "set-x.json: "),
+                                          ('{"name": "set-x"}', "/: ")])
+def test_a_file_that_is_no_set_is_refused(tmp_path, monkeypatch, text, reason):
+    monkeypatch.setattr(content_prompts, "DATA", tmp_path)
+    (tmp_path / "set-x.json").write_text(text)
+    with pytest.raises(content_prompts.PromptSetError, match=re.escape(reason)):
         content_prompts.load("set-x")
 
 
