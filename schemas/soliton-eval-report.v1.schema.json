@@ -37,6 +37,16 @@
       }
     },
     "fingerprint": {"$ref": "#/$defs/fingerprint"},
+    "run": {
+      "description": "How the bundle ran: the runtime (the Swift runtime's C ABI or the Python prototype) and Core ML's compute units.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runtime", "units"],
+      "properties": {
+        "runtime": {"enum": ["swift", "prototype"]},
+        "units": {"enum": ["cpu_and_ne", "cpu_only"]}
+      }
+    },
     "gates": {
       "type": "array",
       "items": {
@@ -158,9 +168,9 @@
   },
   "allOf": [
     {"if": {"required": ["command"], "properties": {"command": {"const": "refs"}}}, "then": {"required": ["refs"]}},
-    {"if": {"required": ["command"], "properties": {"command": {"const": "parity"}}}, "then": {"required": ["parity"]}},
-    {"if": {"required": ["command"], "properties": {"command": {"const": "oracles"}}}, "then": {"required": ["oracles"]}},
-    {"if": {"required": ["command"], "properties": {"command": {"const": "long"}}}, "then": {"required": ["long"]}}
+    {"if": {"required": ["command"], "properties": {"command": {"const": "parity"}}}, "then": {"required": ["parity", "run"]}},
+    {"if": {"required": ["command"], "properties": {"command": {"const": "oracles"}}}, "then": {"required": ["oracles", "run"]}},
+    {"if": {"required": ["command"], "properties": {"command": {"const": "long"}}}, "then": {"required": ["long", "run"]}}
   ],
   "$defs": {
     "distribution": {

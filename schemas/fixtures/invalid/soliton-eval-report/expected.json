@@ -17,5 +17,13 @@
   "unknown-oracle.json": {
     "path": "/oracles/0/name",
     "keyword": "enum"
+  },
+  "unknown-units.json": {
+    "path": "/run/units",
+    "keyword": "enum"
+  },
+  "long-without-run.json": {
+    "path": "",
+    "keyword": "required"
   }
 }
