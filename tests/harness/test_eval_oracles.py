@@ -45,6 +45,8 @@ class Native:
         self.route, self.by_decode = route, 0
 
     def stats(self):
+        if "uncounted" in self.fake.faults:                       # a library older than its prefill routes
+            return {"position": len(self.history)}
         return {"prefill_decode_tokens": 0 if "ignored-route" in self.fake.faults else self.by_decode}
 
     def prefill(self, ids):
@@ -370,19 +372,47 @@ def test_the_memory_guard_stops_every_oracle(monkeypatch):
 
 
 
-def test_a_program_route_prefilled_by_decode_steps_is_caught():
-    """A runtime that prefills the 64- and 16-token routes by decode steps would compare decode with decode."""
+@pytest.mark.parametrize("name", ["chunk_seam", "turn_seam"])
+def test_a_program_route_prefilled_by_decode_steps_is_caught(name):
+    """A runtime that prefills the 64- and 16-token routes by decode steps although the bundle has a prefill program
+    would compare decode with decode."""
     lm = LM()
     with pytest.raises(runner.RunError, match="the 64 route prefilled"):
-        oracles.chunk_seam(Fake(lm, ["no-program"]), Bundle(), suite_entry(lm), lambda line: None)
+        oracles.ORACLES[name](Fake(lm, ["no-program"]), Bundle(), suite_entry(lm), lambda line: None)
 
 
-def test_a_bundle_without_a_prefill_program_has_no_seam_to_test():
+def test_a_bundle_without_a_prefill_program_seams_by_decode_steps():
+    """Without a prefill program at its bucket the Swift runtime prefills every route by decode steps and counts each
+    token, as the "no-program" fake does: chunk_seam has no seam to test, and turn_seam's conversation at once is
+    prefilled by decode steps, which the count must show."""
     lm = LM()
     decode_only = Bundle()
     decode_only.component = {"step_programs": {"decode_t8192": []}}
-    found, rows = oracles.chunk_seam(Fake(lm), decode_only, suite_entry(lm), lambda line: None)
+    found, rows = oracles.chunk_seam(Fake(lm, ["no-program"]), decode_only, suite_entry(lm), lambda line: None)
     assert found["passed"] and "not applicable" in found["detail"] and rows == []
+    found, rows = oracles.turn_seam(Fake(lm, ["no-program"]), decode_only, suite_entry(lm), lambda line: None)
+    assert found["passed"] and len(rows) == len(prompts.TURNS) and "by decode steps" in found["detail"], found
+    with pytest.raises(runner.RunError, match="the 64 route prefilled 0 of"):
+        oracles.turn_seam(Fake(lm), decode_only, suite_entry(lm), lambda line: None)
+
+
+@pytest.mark.parametrize("name", ["chunk_seam", "turn_seam"])
+def test_a_swift_library_that_keeps_no_count_cannot_prove_a_route(name):
+    """A Swift library older than its prefill routes (the same C ABI) ignores the route it is asked for and writes no
+    count, so every route would run the prefill program and a seam would be compared with itself."""
+    lm = LM()
+    with pytest.raises(runner.RunError, match="keeps no count"):
+        oracles.ORACLES[name](Fake(lm, ["uncounted"]), Bundle(), suite_entry(lm), lambda line: None)
+
+
+@pytest.mark.parametrize("name", ["chunk_seam", "turn_seam"])
+def test_the_prototype_runs_the_seams_without_a_count(name):
+    """The prototype counts nothing (its decode route has no prefill program at all), so no route is proven there."""
+    lm = LM()
+    prototype = Fake(lm, ["uncounted"])
+    prototype.runtime = "prototype"
+    found, _ = oracles.ORACLES[name](prototype, Bundle(), suite_entry(lm), lambda line: None)
+    assert found["passed"], found
 
 
 def test_every_mode_gates_the_bundles_tokenizer(monkeypatch):
