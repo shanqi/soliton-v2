@@ -5,8 +5,11 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 
 CHUNK = 1 << 24
+BLOB_NAME = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")   # a git blob id (small files) or a SHA-256 (LFS files)
+MAX_HOPS = 40
 
 
 def resolve(checkpoint, revision=None):
@@ -28,15 +31,29 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+def blob_name(file):
+    """The name of the Hugging Face blob a file links to: following its links one hop at a time, the first that lands
+    in a `blobs` folder, if that name is a git blob id or a SHA-256; None for a file that reaches no such blob. The
+    chain is not resolved past that hop, since the cache may link a blob on to storage of its own."""
+    path = pathlib.Path(file)
+    for _ in range(MAX_HOPS):
+        if not path.is_symlink():
+            return None
+        target = pathlib.Path(os.readlink(path))
+        target = target if target.is_absolute() else path.parent / target
+        if target.parent.name == "blobs" and BLOB_NAME.fullmatch(target.name):
+            return target.name
+        path = target
+    return None
+
+
 def content_hash(path):
     """Content hash of a checkpoint directory. A Hugging Face snapshot links each file to a blob named by its
-    content hash (an LFS file's SHA-256, a small file's git blob id), so the blob name stands in for the content:
-    only the snapshot's own link is read, since the cache may link a blob on to storage of its own. Other files are
-    read, in chunks."""
+    content hash (an LFS file's SHA-256, a small file's git blob id), so the blob name stands in for the content
+    (`blob_name`); other files are read, in chunks."""
     digest = hashlib.sha256()
     for file in sorted(p for p in pathlib.Path(path).rglob("*") if p.is_file()):
-        link = pathlib.PurePath(os.readlink(file)) if file.is_symlink() else None
-        content = link.name if link is not None and link.parent.name == "blobs" else file_digest(file)
+        content = blob_name(file) or file_digest(file)
         digest.update(f"{file.relative_to(path).as_posix()}\0{content}\n".encode())
     return "sha256:" + digest.hexdigest()
 

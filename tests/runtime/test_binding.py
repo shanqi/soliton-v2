@@ -228,8 +228,9 @@ def test_verifying_a_bundle_holds_a_chunk_at_a_time_not_the_bundle(lib, tiny, tm
     manifest = json.loads((copy / "manifest.json").read_text())
     manifest["content_hash"] = bundles.content_hash(copy)
     (copy / "manifest.json").write_text(json.dumps(manifest))
+    library = str(binding.library_path())
     code = ("import resource, sys; from soliton_runtime import binding; "
-            f"b = binding.open({str(copy)!r}, units='cpu_only', verify_hash=True, lib={str(binding.library_path())!r}); "
+            f"b = binding.open({str(copy)!r}, units='cpu_only', verify_hash=True, lib={library!r}); "
             "b.close(); print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})

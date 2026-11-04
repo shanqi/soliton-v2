@@ -49,7 +49,7 @@ class Native:
 
     def prefill(self, ids):
         ids = list(ids)
-        if self.route == "decode":
+        if self.route == "decode" or "no-program" in self.fake.faults:
             self.by_decode += len(ids)
         if "short-call" in self.fake.faults and self.history and len(ids) < 64:
             ids = ids[:-1]                                          # a right-padded chunk from a non-zero state
@@ -118,6 +118,7 @@ class Chars:
 
 class Bundle:
     mode, capacity = "exact", 8192
+    component = {"step_programs": {"decode_t8192": [], "prefill_t8192": []}}
 
     def tokenizer(self):
         return Chars()
@@ -276,7 +277,7 @@ def test_native_bundles_report_pins_and_top1_without_gating_them(monkeypatch):
     native.mode = "lut4-g32"
     results, gate_list, _ = oracles.measure(native, [suite_entry(lm), ParityEntry(lm)], Fake(lm), None, print)
     assert {g["name"] for g in gate_list} == {f"oracles.{n}" for n in oracles.NAMES} - {
-        "oracles.greedy_pins", "oracles.teacher_forced_top1"}
+        "oracles.greedy_pins", "oracles.teacher_forced_top1"} | {"oracles.tokenizer_mismatches"}
     assert "not gated" in results[0]["detail"] and all(g["passed"] for g in gate_list)
     _, exact_gates, _ = oracles.measure(Bundle(), [suite_entry(lm), ParityEntry(lm)], Fake(lm), None, print)
     assert {g["name"]: g["passed"] for g in exact_gates}["oracles.greedy_pins"] is False
@@ -355,7 +356,7 @@ def test_measure_fails_an_oracle_that_saw_non_finite_logits_and_goes_on(monkeypa
     passed = {r["name"]: r["passed"] for r in results}
     assert passed == {"determinism": True, "chunk_seam": False, "turn_seam": False}
     assert "non-finite logits" in results[1]["detail"] and "could not run" in results[2]["detail"]
-    assert [g["passed"] for g in gate_list] == [True, False, False]
+    assert [g["passed"] for g in gate_list] == [True, False, False, True]          # the last: the tokenizer
 
 
 def test_the_memory_guard_stops_every_oracle(monkeypatch):
@@ -366,3 +367,50 @@ def test_the_memory_guard_stops_every_oracle(monkeypatch):
     monkeypatch.setattr(oracles, "ORACLES", {"determinism": stop})
     with pytest.raises(runner.GuardStop):
         oracles.measure(Bundle(), [None, None], Fake(LM()), None, lambda line: None)
+
+
+
+def test_a_program_route_prefilled_by_decode_steps_is_caught():
+    """A runtime that prefills the 64- and 16-token routes by decode steps would compare decode with decode."""
+    lm = LM()
+    with pytest.raises(runner.RunError, match="the 64 route prefilled"):
+        oracles.chunk_seam(Fake(lm, ["no-program"]), Bundle(), suite_entry(lm), lambda line: None)
+
+
+def test_a_bundle_without_a_prefill_program_has_no_seam_to_test():
+    lm = LM()
+    decode_only = Bundle()
+    decode_only.component = {"step_programs": {"decode_t8192": []}}
+    found, rows = oracles.chunk_seam(Fake(lm), decode_only, suite_entry(lm), lambda line: None)
+    assert found["passed"] and "not applicable" in found["detail"] and rows == []
+
+
+def test_every_mode_gates_the_bundles_tokenizer(monkeypatch):
+    lm = LM()
+    entry = suite_entry(lm)
+    entry.meta["prompts"][3]["tokens"] = entry.meta["prompts"][3]["tokens"] + [9]
+    monkeypatch.setattr(oracles, "NAMES", ("determinism",))
+    native = Bundle()
+    native.mode = "int8-pc"
+    _, gate_list, _ = oracles.measure(native, [entry, ParityEntry(lm)], Fake(lm), None, lambda line: None)
+    assert {g["name"]: (g["value"], g["passed"]) for g in gate_list} == {
+        "oracles.determinism": (1, True), "oracles.tokenizer_mismatches": (1, False)}
+
+
+def test_a_guard_stop_at_the_open_lets_go_of_the_bundle(monkeypatch):
+    from soliton_runtime import binding
+
+    closed = []
+
+    class Handle:
+        def close(self):
+            closed.append(True)
+
+    class Stopping:
+        def check(self, where, force=False):
+            raise runner.GuardStop("memory pressure critical")
+
+    monkeypatch.setattr(binding, "open", lambda *a, **k: Handle())
+    with pytest.raises(runner.GuardStop):
+        runner.Runner(types.SimpleNamespace(path="b.soliton"), "swift", "cpu_only", Stopping())
+    assert closed == [True]

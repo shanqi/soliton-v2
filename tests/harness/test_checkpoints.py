@@ -83,3 +83,26 @@ def test_a_file_is_hashed_in_chunks_as_a_whole(tmp_path, monkeypatch):
     (tmp_path / "f").write_bytes(data)
     monkeypatch.setattr(checkpoints, "CHUNK", 4096)
     assert checkpoints.file_digest(tmp_path / "f") == hashlib.sha256(data).hexdigest()
+
+
+def test_links_to_snapshot_files_reach_the_same_blobs(tmp_path):
+    """A folder of links to a snapshot's files is hashed as the snapshot is: hop by hop, to the blob."""
+    snap = snapshot(tmp_path / "hub", FILES)
+    folder = tmp_path / "links"
+    folder.mkdir()
+    for name in FILES:
+        os.symlink(snap / name, folder / name)
+    assert checkpoints.content_hash(folder) == checkpoints.content_hash(snap)
+
+
+def test_a_blob_name_that_is_no_digest_is_not_trusted(tmp_path):
+    """Only a git blob id or a SHA-256 stands in for a file's content; a blob of any other name is read."""
+    hub = tmp_path / "hub"
+    blobs, snap = hub / "blobs", hub / "snapshots" / "0123abcd"
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    (blobs / "not-a-digest").write_bytes(b"weights")
+    os.symlink(os.path.relpath(blobs / "not-a-digest", snap), snap / "model.safetensors")
+    assert checkpoints.blob_name(snap / "model.safetensors") is None
+    read = plain(tmp_path / "p", {"model.safetensors": b"weights"})
+    assert checkpoints.content_hash(snap) == checkpoints.content_hash(read)
