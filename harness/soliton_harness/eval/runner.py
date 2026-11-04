@@ -238,7 +238,11 @@ class Runner:
             except bundles.BundleError as exc:
                 raise RunError(str(exc)) from None
             self.session_class = _prototype_session_class()
-        self.check("the bundle opened", force=True)
+        try:
+            self.check("the bundle opened", force=True)
+        except GuardStop:
+            self.close()                       # a stop at the open lets go of the bundle at once
+            raise
 
     def check(self, where, force=False):
         if self.guard is not None:

@@ -10,14 +10,19 @@ ids, not strings, each run in fresh sessions of the runtime.
 - fresh_context: a prompt after FRESH_CONTEXT tokens of unrelated text (fewer if the KV bucket is smaller) and a
   reset, and in a session made after that one, gives the tokens it gives in a new session.
 - chunk_seam: a prompt prefilled in one call (64-row chunks, the last right-padded), in calls of 16 tokens (each a
-  right-padded chunk from a non-zero state) and by decode steps (the Swift runtime's count of them checked): the
-  next-token distribution within gates.SEAM_KL (the fp16 budget) of the decode route's; top-1 agreement reported.
+  right-padded chunk from a non-zero state) and by decode steps (the Swift runtime's count of tokens prefilled by
+  decode steps checked on every route): the next-token distribution within gates.SEAM_KL (the fp16 budget) of the
+  decode route's; top-1 agreement reported. A bundle without a prefill program at its session's bucket has no seam
+  to test: the oracle says so and passes.
 - turn_seam: a second user turn prefilled after decoding the first, against the whole conversation prefilled at once:
   within gates.SEAM_KL; top-1 agreement reported.
 - sentinel_echo: SENTINELS strings drawn afresh by each run, each asked to be repeated: at least gates.SENTINEL_ECHO
   of them repeated exactly.
 - known_answers: simple facts and arithmetic: at least gates.KNOWN_ANSWERS answered (the reference's own answers are
   reported beside them).
+
+Beside the oracles, every fidelity mode gates the bundle's own tokenizer and chat template: each suite prompt must
+render as the reference rendered it (`oracles.tokenizer_mismatches` = 0).
 
 `first_divergence` is the earliest token index at which two token streams part (pins, determinism, fresh context;
 for the seams the greedy tokens after the seam, reported, not gated), or for teacher-forced top-1 the index of the
@@ -208,8 +213,10 @@ def seam_route(run, prompt, route):
         else:
             session.prefill(body)
         by_decode = session.prefilled_by_decode()
-        if route == "decode" and by_decode is not None and by_decode != len(body):
-            raise runner.RunError(f"the decode route prefilled {by_decode} of {len(body)} tokens by decode steps")
+        want = len(body) if route == "decode" else 0
+        if by_decode is not None and by_decode != want:
+            raise runner.RunError(f"the {route} route prefilled {by_decode} of {len(body)} tokens by decode steps, "
+                                  f"not {want}")
         logits, token = session.decode(prompt[-1])
         after = [token]
         for _ in range(AFTER_SEAM - 1):
@@ -245,6 +252,9 @@ def seam_verdict(name, rows, what):
 
 
 def chunk_seam(run, bundle, entry, log):
+    if f"prefill_t{bundle.capacity}" not in bundle.component.get("step_programs", {}):
+        return result("chunk_seam", True, None, f"not applicable: the bundle has no prefill program at its bucket "
+                                                f"{bundle.capacity}, so prompts prefill by decode steps"), []
     try:
         texts = documents.texts(parity.DATASET)
     except documents.DatasetError as exc:
@@ -368,4 +378,10 @@ def measure(bundle, entries, run, options, log=print):
         log(f"  {name}: {'pass' if found['passed'] else 'FAIL'}: {found['detail']}")
     gate_list = [gates.gate(f"oracles.{r['name']}", "==", 1, int(r["passed"])) for r in results
                  if gates.oracle_gated(bundle.mode, r["name"])]
+    try:                                 # in every mode: the bundle's tokenizer renders the suite as the reference's
+        mismatched = len(tokenizer_mismatches(bundle, suite))
+    except Exception as exc:  # a tokenizer that cannot load or render: the gate has no value, so it fails
+        log(f"  the bundle's tokenizer could not render the suite: {exc!r}")
+        mismatched = None
+    gate_list.append(gates.gate("oracles.tokenizer_mismatches", "==", 0, mismatched))
     return results, gate_list, samples
