@@ -169,14 +169,24 @@ public enum BundleSchema {
         }
     }
 
+    /// A file's SHA-256, read 16 MB at a time. Each chunk is read and hashed inside an autorelease pool of its own:
+    /// a caller through the C ABI (Python's ctypes) has no pool that drains during the call, so without one every
+    /// chunk stayed alive until the call returned, and verifying a 15 GB bundle held 15 GB of memory.
     static func fileDigest(_ url: URL) throws -> String {
         guard let handle = FileHandle(forReadingAtPath: url.path) else {
             throw SolitonError.io("\(url.path): cannot be read")
         }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 24), !chunk.isEmpty {
-            hasher.update(data: chunk)
+        var done = false
+        while !done {
+            try autoreleasepool {
+                if let chunk = try handle.read(upToCount: 1 << 24), !chunk.isEmpty {
+                    hasher.update(data: chunk)
+                } else {
+                    done = true
+                }
+            }
         }
         return hex(hasher.finalize())
     }

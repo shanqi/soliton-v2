@@ -208,3 +208,29 @@ def test_the_stats_hold_only_the_fields_the_library_wrote():
     fields = binding.written(out)
     assert fields["loads"] == 3 and fields["kv_handovers"] == 4
     assert "load_wait_ns" not in fields and "prefill_decode_tokens" not in fields
+
+
+def test_verifying_a_bundle_holds_a_chunk_at_a_time_not_the_bundle(lib, tiny, tmp_path):  # noqa: F811
+    """Opened with its content hash checked, through ctypes as the harness opens it, a bundle holding a 256 MB file
+    peaks at far less than that: each chunk the hash reads is released as it goes, though a C ABI caller drains no
+    autorelease pool during the call. Before, a 15 GB bundle's check held 15 GB and swapped (2026-11-04)."""
+    import json
+    import shutil
+    import subprocess
+    import sys
+
+    from soliton_runtime import bundle as bundles
+
+    path, _, _ = tiny
+    copy = tmp_path / "big.soliton"
+    shutil.copytree(path, copy, symlinks=True)
+    (copy / "host" / "padding.bin").write_bytes(os.urandom(1 << 20) * 256)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    manifest["content_hash"] = bundles.content_hash(copy)
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    code = ("import resource, sys; from soliton_runtime import binding; "
+            f"b = binding.open({str(copy)!r}, units='cpu_only', verify_hash=True, lib={str(binding.library_path())!r}); "
+            "b.close(); print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert int(out.stdout.split()[-1]) < 160 * 2**20, out.stdout     # bytes on macOS; the file alone is 256 MB
