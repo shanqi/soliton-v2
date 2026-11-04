@@ -1,10 +1,14 @@
 {
+  "blank-content.json": {
+    "path": "/prompts/2/messages/1/content",
+    "keyword": "pattern"
+  },
   "blank-text.json": {
     "path": "/prompts/0/text",
     "keyword": "pattern"
   },
   "chat-with-source.json": {
-    "path": "/prompts/2",
+    "path": "/prompts/2/source",
     "keyword": "not"
   },
   "code-copy-without-source.json": {

@@ -14,12 +14,12 @@ Chat entries go through the checkpoint's chat template with the generation promp
 exactness oracle's tie margin (step 2.9), and the main part, for S-1, W8 and the oracle.
 
 A set never changes once records cite it; a new one gets a new name. Its revision is its name and a hash of its
-definition, and every record that uses a set cites it. The revision hashes the whole definition (ids, splits, modes,
-texts, messages, thinking modes, sources, seeds and lengths), not the code that turns an entry into ids: a test pins
-content-v1's random ids, and a record cites the checkpoint whose tokenizer and chat template give the others. The
-definitions live in `prompt_data/<name>.json`, follow the soliton-prompt-set schema and sit outside `eval/`, the trust
-lock's tree, so that an implementer can add a set; an oracle that judges with one must pin, inside `eval/`, the file's
-hash and the ids it scores, since this module is outside the lock.
+definition, and every record that uses a set cites it. The revision hashes the whole definition (ids, types,
+splits, modes, texts, messages, thinking modes, sources, seeds and lengths), not the code that turns an entry into
+ids: a test pins content-v1's random ids, and a record cites the checkpoint whose tokenizer and chat template give
+the others. The definitions live in `prompt_data/<name>.json`, follow the soliton-prompt-set schema and sit outside
+`eval/`, the trust lock's tree, so that an implementer can add a set; an oracle that judges with one must pin, inside
+`eval/`, the file's hash and the ids it scores, since this module is outside the lock.
 """
 import hashlib
 import json

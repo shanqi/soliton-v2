@@ -129,7 +129,7 @@ def write_set(directory, file_name, changes=None):
      "/prompts/0: 'id' is a required property"),
     ({"prompts": [{"id": "chat-01", "type": "chat", "split": "main", "mode": "chat", "thinking": False,
                    "source": "tools/x.py@" + "0" * 40, "messages": [{"role": "user", "content": "hi"}]}]},
-     "/prompts/0: "),
+     "/prompts/0/source"),
     ({"prompts": [{"id": "a", "type": "prose", "split": "main", "mode": "text", "text": "a"},
                   {"id": "a", "type": "prose", "split": "main", "mode": "text", "text": "b"}]}, "ids repeat"),
 ])

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:soliton:schema:soliton-prompt-set:v1",
   "title": "Soliton content-type prompt set",
-  "description": "harness/soliton_harness/prompt_data/<name>.json: prompts of four content types for speculative decoding's experiments, workload and oracle (ADR-042). Each entry's mode fixes its fields and the types it may have: raw text (prose), chat messages through the checkpoint's chat template (code copy and chat), or random ids by the bench's rule (random). Unique ids and the held-out rule are checked by the loader and the tests.",
+  "description": "harness/soliton_harness/prompt_data/<name>.json: prompts of four content types for speculative decoding's experiments, workload and oracle (ADR-042). Each entry's mode fixes its fields and the types it may have: raw text (prose), chat messages through the checkpoint's chat template (code copy and chat), or random ids by the bench's rule (random). Unique ids and the held-out rule are checked by the loader and the tests; the loader also refuses any number with a fraction or an exponent, which JSON Schema's integer admits.",
   "type": "object",
   "additionalProperties": false,
   "required": ["name", "format", "format_version", "prompts"],
@@ -26,8 +26,9 @@
         {"if": {"properties": {"mode": {"const": "text"}}, "required": ["mode"]}, "then": {"$ref": "#/$defs/text_prompt"}},
         {"if": {"properties": {"mode": {"const": "chat"}}, "required": ["mode"]}, "then": {"$ref": "#/$defs/chat_prompt"}},
         {"if": {"properties": {"mode": {"const": "random"}}, "required": ["mode"]}, "then": {"$ref": "#/$defs/random_prompt"}},
-        {"if": {"properties": {"type": {"const": "code_copy"}}, "required": ["type"]}, "then": {"required": ["source"]},
-         "else": {"not": {"required": ["source"]}}}
+        {"if": {"properties": {"type": {"const": "code_copy"}}, "required": ["type"]}, "then": {"required": ["source"]}},
+        {"if": {"properties": {"type": {"enum": ["prose", "chat", "random"]}}, "required": ["type"]},
+         "then": {"properties": {"source": {"not": {}}}}}
       ]
     },
     "text_prompt": {
