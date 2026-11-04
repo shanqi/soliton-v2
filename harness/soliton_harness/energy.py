@@ -103,15 +103,20 @@ class Capture:
             self.proc = None
 
 
+ERE_SPECIALS = set(".^$|?*+()[]{}\\")
+
+
 def capture_running(path):
-    """Whether a process writing this capture (its argv holds `-o <path>`) still runs (`pgrep -f`, spawned without
-    forking); another powermetrics on the machine does not count."""
+    """Whether a process writing this capture (its argv holds `-o <path>`) still runs (`pgrep -f`, the path escaped
+    for its extended regex, spawned without forking); another powermetrics on the machine does not count. When pgrep
+    cannot tell (an error, a timeout), it is taken to be running."""
+    pattern = "-o " + "".join("\\" + c if c in ERE_SPECIALS else c for c in str(path))
     try:
-        found = subprocess.run(["/usr/bin/pgrep", "-f", "--", f"-o {path}"], capture_output=True, close_fds=False,
+        found = subprocess.run(["/usr/bin/pgrep", "-f", "--", pattern], capture_output=True, close_fds=False,
                                timeout=10)
     except (OSError, subprocess.TimeoutExpired):
-        return True  # unknown: assume the worst
-    return found.returncode == 0
+        return True
+    return found.returncode != 1  # 0: found; 1: none; anything else: pgrep failed
 
 
 @dataclasses.dataclass(frozen=True)

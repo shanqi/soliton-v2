@@ -27,6 +27,7 @@ import hashlib
 import importlib.metadata
 import json
 import math
+import os
 import pathlib
 import platform
 import signal
@@ -48,6 +49,7 @@ CRITICAL, CRITICAL_STREAK = 4, 3
 SETTLE_S = 5.0  # at least this long between runs, so that a run's wired memory is released before the next baseline
 SWAP_GROWTH_LIMIT = 6e9
 WIRED_LIMIT = 22.5e9
+TOOL_TIMEOUT_S = 120  # every tool the bench spawns (the driver's env, vm_stat, sysctl) is stopped after this
 # Each engine's own memory measures; across a bundle engine and mlx/gpu only `memory_gb` compares like with like.
 OWN_MEASURES = ("peak_footprint_gb", "wired_growth_gb")
 
@@ -58,6 +60,10 @@ class EngineError(RuntimeError):
 
 class GuardStop(RuntimeError):
     """The memory guard stopped an engine process."""
+
+
+class EngineStuck(RuntimeError):
+    """An engine process that outlived SIGTERM and SIGKILL: it would run beside every later run."""
 
 
 class BenchError(ValueError):
@@ -254,7 +260,7 @@ class MemoryGuard:
 
     def __init__(self, readings=hardware):
         self.readings = readings
-        self.swap0 = readings.swap_used_bytes()
+        self.swap0 = readings.swap_used_bytes(timeout_s=TOOL_TIMEOUT_S)
         self.streak, self.run_peak, self.failures = 0, 0, 0
 
     def baseline(self):
@@ -262,7 +268,7 @@ class MemoryGuard:
         streaks start again, since readings in another run are not in a row with this one's."""
         self.streak = self.failures = 0
         try:
-            wired = self.readings.wired_bytes()
+            wired = self.readings.wired_bytes(timeout_s=TOOL_TIMEOUT_S)
         except hardware.HardwareError:
             self.run_peak = 0
             return None
@@ -272,8 +278,9 @@ class MemoryGuard:
     def check(self):
         """None, or why the bench must stop."""
         try:
-            level, swap, wired = (self.readings.memory_pressure(), self.readings.swap_used_bytes(),
-                                  self.readings.wired_bytes())
+            level, swap, wired = (self.readings.memory_pressure(timeout_s=TOOL_TIMEOUT_S),
+                                  self.readings.swap_used_bytes(timeout_s=TOOL_TIMEOUT_S),
+                                  self.readings.wired_bytes(timeout_s=TOOL_TIMEOUT_S))
         except hardware.HardwareError as exc:
             self.failures += 1
             return f"the memory guard cannot read the machine's memory: {exc}" if self.failures >= 3 else None
@@ -289,16 +296,18 @@ class MemoryGuard:
         return None
 
 
-def stop_process(proc):
-    """SIGTERM, then SIGKILL; it gives up waiting after SIGKILL's 30 s rather than block the bench's stop forever."""
+def stop_process(proc, term_wait_s=15, kill_wait_s=30):
+    """SIGTERM, then SIGKILL; whether the process is gone. It gives up waiting `kill_wait_s` after SIGKILL rather than
+    block the bench's stop forever."""
     if proc.poll() is None:
         proc.terminate()
         try:
-            proc.wait(timeout=15)
+            proc.wait(timeout=term_wait_s)
         except subprocess.TimeoutExpired:
             proc.kill()
             with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=30)
+                proc.wait(timeout=kill_wait_s)
+    return proc.poll() is not None
 
 
 def run_engine(argv, log_path, timeout_s=TIMEOUT_S, guard=None):
@@ -319,13 +328,12 @@ def run_engine(argv, log_path, timeout_s=TIMEOUT_S, guard=None):
                 check_termination()
                 reason = guard.check() if guard is not None else None
                 if reason is not None:
-                    stop_process(proc)
                     raise GuardStop(reason)
                 if time.monotonic() > deadline:
-                    stop_process(proc)
                     raise subprocess.TimeoutExpired(argv, timeout_s)
-        except BaseException:
-            stop_process(proc)
+        except BaseException as exc:
+            if not stop_process(proc):
+                raise EngineStuck(f"the engine process {proc.pid} outlived SIGTERM and SIGKILL") from exc
             raise
     # a signal sent to the process group (a terminal's Ctrl-C or hang-up) ends the engine too: the stop it asked for
     # comes first, so the run counts as stopped, not as an engine failure
@@ -557,7 +565,7 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
     driver = pathlib.Path(driver) if driver is not None else hardware.driver_path()
     if environment is None:
         def environment():
-            return hardware.driver_environment(driver)
+            return hardware.driver_environment(driver, timeout_s=TOOL_TIMEOUT_S)
     driver_build = environment().get("driver_build")
     if run_kind == "scored" and driver_build != "release" and any(a.engine in BUNDLE_ENGINES for a in arms):
         raise BenchError("a scored run of a bundle needs the release driver (`swift build -c release --package-path "
@@ -620,10 +628,10 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
                                               "every later run")
                 if last_of_cell[(entry["workload"], point)] == entry["index"]:
                     finish([(entry["workload"], point)])
-        except (GuardStop, energy.CaptureStuck) as exc:
+        except (GuardStop, EngineStuck, energy.CaptureStuck) as exc:
             # the results of what ran, then the partial record, which ends the stream
-            guard_stop = isinstance(exc, GuardStop)
-            what = "memory guard" if guard_stop else "energy capture"
+            guard_stop = not isinstance(exc, energy.CaptureStuck)
+            what = {GuardStop: "memory guard", EngineStuck: "engine process"}.get(type(exc), "energy capture")
             error(entry, "runtime_error", f"{what}: {exc}")
             if guard_stop:
                 stuck_capture(entry)
@@ -811,10 +819,14 @@ def check_termination():
 
 
 def quiet_failures(log):
-    """`log` whose failures to print (a closed terminal raises EIO) never stop a bench."""
+    """`log` whose failures to print (a closed terminal raises EIO) never stop a bench. After one, standard output goes
+    to /dev/null, so that the interpreter's flush at exit cannot fail and change the exit status."""
     def say(line):
-        with contextlib.suppress(OSError):
+        try:
             log(line)
+        except OSError:
+            with contextlib.suppress(OSError):
+                sys.stdout = open(os.devnull, "w", encoding="utf-8")  # it lives until the process exits
     return say
 
 
@@ -829,13 +841,12 @@ def interruptible_sleep(seconds):
 @contextlib.contextmanager
 def terminations_interrupt():
     """While a bench runs, SIGINT, SIGTERM and SIGHUP ask it to stop at its next safe point (check_termination), so
-    that it stops its engine process and any capture and writes its partial record instead of leaving them running;
-    a second signal stops it at once, wherever it is blocked. A signal this process ignores (SIGHUP under nohup) stays
-    ignored."""
+    that it stops its engine process and any capture and writes its partial record instead of leaving them running.
+    A handler never raises, so no signal (a hang-up comes twice) can land inside a record's write; what the bench
+    waits on is bounded instead (its tools time out, a stopped engine is given up after SIGKILL). A signal this
+    process ignores (SIGHUP under nohup) stays ignored."""
     def request(signum, frame):
-        if Termination.requested is not None:  # asked twice: stop now, wherever the bench is blocked
-            raise KeyboardInterrupt(f"signal {signum}, a second time")
-        Termination.requested = signum
+        Termination.requested = Termination.requested or signum
 
     Termination.requested = None
     previous = {s: signal.signal(s, request) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)

@@ -23,9 +23,9 @@ class HardwareError(RuntimeError):
     """A fingerprint field that could not be read."""
 
 
-def command(*argv, timeout_s=120):
+def command(*argv, timeout_s=None):
     """A tool's standard output; a tool named without a path is one of TOOLS, by its absolute path. A tool that runs
-    longer than `timeout_s` is stopped and fails."""
+    longer than `timeout_s` (by default, no limit) is stopped and fails."""
     argv = [TOOLS.get(argv[0], argv[0]), *argv[1:]]
     if not os.path.isabs(argv[0]):
         raise HardwareError(f"`{argv[0]}` must be given by an absolute path")
@@ -36,8 +36,8 @@ def command(*argv, timeout_s=120):
         raise HardwareError(f"`{' '.join(argv)}` failed: {exc}") from None
 
 
-def sysctl(name):
-    return command("sysctl", "-n", name)
+def sysctl(name, timeout_s=None):
+    return command("sysctl", "-n", name, timeout_s=timeout_s)
 
 
 def driver_path(builds=None):
@@ -64,15 +64,15 @@ def peak_footprint(pid):
             raise HardwareError(f"`footprint` gave no peak footprint for process {pid}: {exc}") from None
 
 
-def driver_environment(driver=None):
+def driver_environment(driver=None, timeout_s=None):
     """Thermal state, Low Power Mode, the Neural Engine core count and the driver's build configuration, as the bench
     driver (`driver`, else driver_path()) reports them."""
-    return json.loads(command(str(driver or driver_path()), "env"))
+    return json.loads(command(str(driver or driver_path()), "env", timeout_s=timeout_s))
 
 
-def wired_bytes():
+def wired_bytes(timeout_s=None):
     """Host-wide wired memory (`vm_stat`), which holds the Neural Engine's copies of the weights."""
-    out = command("vm_stat")
+    out = command("vm_stat", timeout_s=timeout_s)
     try:
         page = int(re.search(r"page size of (\d+) bytes", out).group(1))
         return int(re.search(r"Pages wired down:\s+(\d+)", out).group(1)) * page
@@ -80,13 +80,13 @@ def wired_bytes():
         raise HardwareError("`vm_stat` gave no wired page count") from None
 
 
-def memory_pressure():
+def memory_pressure(timeout_s=None):
     """The kernel's memory pressure level: 1 normal, 2 warning, 4 critical."""
-    return int(sysctl("kern.memorystatus_vm_pressure_level"))
+    return int(sysctl("kern.memorystatus_vm_pressure_level", timeout_s))
 
 
-def swap_used_bytes():
-    match = re.search(r"used = ([\d.]+)M", sysctl("vm.swapusage"))
+def swap_used_bytes(timeout_s=None):
+    match = re.search(r"used = ([\d.]+)M", sysctl("vm.swapusage", timeout_s))
     if match is None:
         raise HardwareError("`sysctl vm.swapusage` gave no used size")
     return int(float(match.group(1)) * 2**20)

@@ -82,13 +82,13 @@ class Readings:
     def __init__(self, pressure=(1,), wired=5 << 30, swap=0):
         self.pressure, self.wired, self.swap = list(pressure), wired, swap
 
-    def memory_pressure(self):
+    def memory_pressure(self, timeout_s=None):
         return self.pressure.pop(0) if len(self.pressure) > 1 else self.pressure[0]
 
-    def wired_bytes(self):
+    def wired_bytes(self, timeout_s=None):
         return self.wired
 
-    def swap_used_bytes(self):
+    def swap_used_bytes(self, timeout_s=None):
         return self.swap
 
 
@@ -340,7 +340,7 @@ def test_tools_are_spawned_by_absolute_paths():
 
 def test_the_memory_guard_skips_a_failed_reading_but_not_three(tmp_path):
     class Failing(Readings):
-        def wired_bytes(self):
+        def wired_bytes(self, timeout_s=None):
             raise hardware.HardwareError("`vm_stat` failed")
 
     guard = bench.MemoryGuard(Failing())
@@ -362,7 +362,7 @@ def test_the_guards_streaks_start_again_with_each_run():
 
 def test_a_failed_wired_reading_before_a_run_costs_only_that_runs_wired_growth(tmp_path):
     class NoWired(Readings):
-        def wired_bytes(self):
+        def wired_bytes(self, timeout_s=None):
             raise hardware.HardwareError("`vm_stat` failed")
 
     run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=1,
@@ -430,7 +430,7 @@ def test_results_are_written_as_each_operating_point_finishes(tmp_path, monkeypa
     engines = FakeEngines(lambda argv: 10.0)
 
     class CriticalLater(Readings):
-        def memory_pressure(self):  # critical from the guard's first reading on (only run 4 lasts long enough)
+        def memory_pressure(self, timeout_s=None):  # critical from the guard's first reading (only run 5 lasts)
             return 4
 
     def runner(argv, log_path, timeout_s, guard):
@@ -500,23 +500,31 @@ def test_terminations_stop_a_bench_at_its_next_safe_point():
     assert signal.getsignal(signal.SIGTERM) == before and bench.Termination.requested is None
 
 
-def test_a_second_signal_stops_at_once():
+def test_a_second_signal_is_only_noted_too():
+    """A hang-up comes twice within a millisecond: neither may raise where it lands (inside a record's write)."""
     import signal
 
     with bench.terminations_interrupt():
-        os.kill(os.getpid(), signal.SIGINT)
-        for _ in range(1000):
+        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signal.SIGHUP)
+        for _ in range(100000):  # not a safe point: a raising handler would end this loop
             pass
-        with pytest.raises(KeyboardInterrupt, match="a second time"):
-            os.kill(os.getpid(), signal.SIGINT)
-            for _ in range(100000):  # not a safe point: only an immediate raise ends this
-                pass
+        noted = bench.Termination.requested
+        with pytest.raises(KeyboardInterrupt, match="signal 15"):
+            bench.check_termination()
+    assert noted == signal.SIGTERM
 
 
 CHILD = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
 
 
 def gone(pid_file):
+    import time
+
+    for _ in range(100):  # the child writes its pid as it starts
+        if pid_file.exists() and pid_file.read_text():
+            break
+        time.sleep(0.05)
     pid = int(pid_file.read_text())
     try:
         os.kill(pid, 0)
@@ -533,7 +541,10 @@ def test_a_termination_stops_the_engine_process_within_a_guard_interval(tmp_path
     pid_file = tmp_path / "pid"
     with bench.terminations_interrupt():
         def stop_soon():
-            time.sleep(0.5)
+            for _ in range(100):  # once the child runs
+                if pid_file.exists() and pid_file.read_text():
+                    break
+                time.sleep(0.05)
             bench.Termination.requested = signal.SIGTERM
 
         import threading
@@ -808,3 +819,67 @@ def test_the_hello_names_the_commit_the_harness_ran_from(tmp_path):
     assert re.fullmatch(r"\d+(\.\d+)*\+g[0-9a-f]{12}(\.dirty)?", record["toolchain"]["soliton"])
     records.validate({**record, "run_id": "0" * 16, "seq": 0})
     assert bench.source_revision(tmp_path) == ""  # not a git checkout
+
+
+
+def test_an_engine_that_outlives_sigkill_stops_the_bench(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "GUARD_INTERVAL_S", 0.05)
+    real_stop = bench.stop_process
+    monkeypatch.setattr(bench, "stop_process", lambda proc: real_stop(proc) and False)  # as if it never died
+
+    def runner(argv, log_path, timeout_s, guard):
+        return bench.run_engine([sys.executable, "-c", "import time; time.sleep(60)"], log_path, timeout_s, guard)
+
+    calls = []
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], lambda *a: calls.append(1) or runner(*a), runs=2,
+                       guard=bench.MemoryGuard(Readings(pressure=[4, 4, 4])))
+    recs, _ = results_of(run)
+    assert len(calls) == 1 and recs[-1]["kind"] == "partial" and recs[-1]["completed"] == 0
+    assert [r["message"][:30] for r in recs if r["kind"] == "error"] == ["engine process: the engine pro"]
+    assert run.stopped.startswith("engine process")
+
+
+def test_a_stopped_process_is_reported_gone():
+    import subprocess
+
+    proc = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, "
+                             "signal.SIG_IGN); time.sleep(60)"])
+    import time
+    time.sleep(0.3)
+    assert bench.stop_process(proc, term_wait_s=0.2, kill_wait_s=5) is True  # SIGTERM ignored, SIGKILL is not
+
+
+def test_a_stuck_capture_during_a_guard_stop_is_recorded(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "GUARD_INTERVAL_S", 0.05)
+    fake = tmp_path / "powermetrics"
+    fake.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(600)\n")
+    fake.chmod(0o755)
+    real_stop = energy.Capture.stop
+
+    def stop(self, settle_s=None):
+        real_stop(self, settle_s=0)
+        self.stuck = True
+
+    monkeypatch.setattr(energy.Capture, "stop", stop)
+    engines = FakeEngines(lambda argv: 10.0)
+
+    def runner(argv, log_path, timeout_s, guard):
+        if engines.calls:  # the energy run: stopped by the guard
+            return bench.run_engine([sys.executable, "-c", "import time; time.sleep(60)"], log_path, timeout_s, guard)
+        return engines(argv, log_path, timeout_s, guard)
+
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], runner, runs=1, energy_runs=True, energy_prefix=[str(fake)],
+                       idle_s=0, guard=bench.MemoryGuard(Readings(pressure=[4, 4, 4])))
+    recs, _ = results_of(run)
+    messages = [r["message"][:30] for r in recs if r["kind"] == "error"]
+    assert messages == ["memory guard: memory pressure ", "energy capture: powermetrics o"]
+    assert recs[-1]["kind"] == "partial"
+
+
+def test_a_tool_that_hangs_is_stopped():
+    import time
+
+    start = time.monotonic()
+    with pytest.raises(hardware.HardwareError):
+        hardware.command(sys.executable, "-c", "import time; time.sleep(30)", timeout_s=0.5)
+    assert time.monotonic() - start < 10

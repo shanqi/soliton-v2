@@ -188,3 +188,25 @@ def test_a_capture_counts_as_running_only_while_its_own_process_runs(tmp_path):
         proc.kill()
         proc.wait()
     assert not energy.capture_running(other)
+
+
+
+@pytest.mark.parametrize("name", ["results (old)", "c++ results", "a.b[1]"])
+def test_a_capture_path_with_regex_characters_is_matched_as_it_is(tmp_path, name):
+    import subprocess
+
+    folder = tmp_path / name
+    folder.mkdir()
+    script = tmp_path / "pm"
+    script.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+    script.chmod(0o755)
+    path = folder / "000.plist"
+    proc = subprocess.Popen([str(script), "-o", str(path)])
+    try:
+        time.sleep(0.5)
+        assert energy.capture_running(path)
+        assert not energy.capture_running(folder / "001.plist")
+    finally:
+        proc.kill()
+        proc.wait()
+    assert not energy.capture_running(path)
