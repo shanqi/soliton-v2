@@ -1,9 +1,10 @@
-"""Benchmark workloads and the per-trial metrics computed from token timestamps.
+"""Benchmark workloads, the metrics computed from token timestamps, and each run's random prompt.
 
 A run is one process with one model loaded. Each run executes `warmup` trials, kept as samples but
 excluded from results, then `trials` measured ones; the run's statistic is the mean over its measured
 trials, and verdicts compare runs (stats.compare).
 """
+import random
 import statistics
 from dataclasses import dataclass
 
@@ -27,10 +28,21 @@ WORKLOADS = {w.name: w for w in [
     Workload("W6", ((8000, 128),), runs=3, trials=1, warmup=1, purpose="context near the largest bucket"),
 ]}
 
-# name, unit, direction
+# name, unit, direction: the metrics of each trial, from its token timestamps
 METRICS = [("decode_tok_s", "tok/s", "maximize"), ("ttft_ms", "ms", "minimize"),
            ("prefill_tok_s", "tok/s", "maximize"), ("itl_p50_ms", "ms", "minimize"),
            ("itl_p90_ms", "ms", "minimize")]
+# name, unit, direction: the metrics of each run as a whole (its load, its memory) and of each energy run
+RUN_METRICS = [("load_ms", "ms", "minimize"), ("peak_footprint_gb", "GB", "minimize"),
+               ("wired_growth_gb", "GB", "minimize")]
+ENERGY_METRICS = [("energy_per_token_mj", "mJ/tok", "minimize")]
+DIRECTIONS = {name: direction for name, _, direction in METRICS + RUN_METRICS + ENERGY_METRICS}
+UNITS = {name: unit for name, unit, _ in METRICS + RUN_METRICS + ENERGY_METRICS}
+
+# Relative run-to-run noise floor per metric, for verdicts (stats.compare): the M1 task contract's `relative_noise`
+# where it names the metric (decode, TTFT, energy, footprint), the timing value for the other timings.
+NOISE_FLOORS = {"decode_tok_s": 0.03, "ttft_ms": 0.03, "prefill_tok_s": 0.03, "itl_p50_ms": 0.03, "itl_p90_ms": 0.03,
+                "load_ms": 0.03, "peak_footprint_gb": 0.01, "wired_growth_gb": 0.01, "energy_per_token_mj": 0.05}
 
 
 def trial_metrics(token_times_ns, prompt_tokens):
@@ -41,6 +53,8 @@ def trial_metrics(token_times_ns, prompt_tokens):
     """
     if not token_times_ns or any(b < a for a, b in zip(token_times_ns, token_times_ns[1:], strict=False)):
         raise ValueError("token times must be non-empty and non-decreasing")
+    if token_times_ns[0] <= 0:
+        raise ValueError("the first token comes after the request starts")
     first, last = token_times_ns[0], token_times_ns[-1]
     gaps = [(b - a) / 1e6 for a, b in zip(token_times_ns, token_times_ns[1:], strict=False)]
     metrics = {"ttft_ms": first / 1e6, "prefill_tok_s": prompt_tokens / (first / 1e9)}
@@ -49,3 +63,13 @@ def trial_metrics(token_times_ns, prompt_tokens):
         metrics.update({"decode_tok_s": (len(token_times_ns) - 1) / ((last - first) / 1e9),
                         "itl_p50_ms": statistics.median(gaps), "itl_p90_ms": deciles[8]})
     return metrics
+
+
+def prompt_tokens(seed, count, vocab):
+    """A run's random prompt: `count` token ids drawn uniformly from [0, vocab), as mlx_lm.benchmark draws its
+    prompts, by Python's generator seeded with `seed`. The harness draws it once and gives every engine of a
+    comparison the same ids."""
+    if count < 1 or vocab < 1:
+        raise ValueError("a prompt has at least one token from a non-empty vocabulary")
+    rng = random.Random(seed)
+    return [rng.randrange(vocab) for _ in range(count)]

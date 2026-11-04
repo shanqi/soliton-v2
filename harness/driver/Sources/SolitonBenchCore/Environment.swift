@@ -1,16 +1,28 @@
 import CoreML
 import Foundation
 
-/// Machine state the harness records with every run.
+/// Machine state the harness records with every run, and the configuration this driver was built in.
 public struct EnvironmentSnapshot: Codable, Equatable, Sendable {
     public let thermalState: String
     public let lowPowerMode: Bool
     public let neCores: Int?
+    /// `release` or `debug`: scored runs need a release driver, since a debug build's host work is slower.
+    public let driverBuild: String
 
     enum CodingKeys: String, CodingKey {
         case thermalState = "thermal_state"
         case lowPowerMode = "low_power_mode"
         case neCores = "ne_cores"
+        case driverBuild = "driver_build"
+    }
+
+    /// The build configuration of this binary.
+    public static var build: String {
+        #if DEBUG
+            "debug"
+        #else
+            "release"
+        #endif
     }
 
     /// The current thermal state and Low Power Mode, and the Neural Engine's core count.
@@ -23,7 +35,7 @@ public struct EnvironmentSnapshot: Codable, Equatable, Sendable {
             }
         }
         return EnvironmentSnapshot(thermalState: name(of: info.thermalState), lowPowerMode: info.isLowPowerModeEnabled,
-                                   neCores: neCores)
+                                   neCores: neCores, driverBuild: build)
     }
 
     static func name(of state: ProcessInfo.ThermalState) -> String {

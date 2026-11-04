@@ -37,6 +37,16 @@ public enum Residency {
 
     /// This process's physical footprint (`task_info`, `TASK_VM_INFO`).
     public static func footprintBytes() -> UInt64 {
+        vmInfo().map { $0.phys_footprint } ?? 0
+    }
+
+    /// This process's peak physical footprint (`ledger_phys_footprint_peak` of `TASK_VM_INFO`), which `footprint`
+    /// reports as `phys_footprint_peak`; 0 if the kernel does not report it.
+    public static func peakFootprintBytes() -> UInt64 {
+        vmInfo().map { UInt64(max($0.ledger_phys_footprint_peak, 0)) } ?? 0
+    }
+
+    static func vmInfo() -> task_vm_info_data_t? {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
         let result = withUnsafeMutablePointer(to: &info) {
@@ -44,7 +54,7 @@ public enum Residency {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
             }
         }
-        return result == KERN_SUCCESS ? info.phys_footprint : 0
+        return result == KERN_SUCCESS ? info : nil
     }
 
     static func reading(_ event: String, _ function: String?, seconds: Double) -> ResidencyStep {

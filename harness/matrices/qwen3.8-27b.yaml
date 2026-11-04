@@ -1,0 +1,16 @@
+# The M1 benchmark matrix (tasks/m1-qwen38-27b-4bit-exact/task.toml runs `soliton bench --matrix` on it).
+# `soliton bench` runs the bundle on the Neural Engine and the checkpoint it was converted from on mlx/gpu, interleaved
+# run by run; placement evidence comes from `soliton placement` in separate diagnostic runs. Success bars are the M1
+# contract's (the maintainer's) and are added here when it is frozen.
+format: soliton-matrix
+format_version: 1
+models: [out/qwen3.8-27b-4bit-exact.soliton]
+engines: [soliton/coreml/ne, mlx/gpu]
+baseline: mlx/gpu
+workloads: [W1, W2, W3, W6]
+runs: 5
+energy: true                 # needs root for powermetrics; recorded as unavailable otherwise
+placement: [plan, trace]     # evidence levels, collected by soliton placement in separate diagnostic runs
+interleave: true
+cooldown_s: 60
+thermal_gate: fair

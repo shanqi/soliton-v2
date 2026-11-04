@@ -1,0 +1,66 @@
+{
+  "kind": "plan",
+  "matrix_sha256": "sha256:6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e",
+  "arms": [
+    {
+      "label": "mlx/gpu",
+      "engine": "mlx/gpu",
+      "model": "mlx-community/Qwen3.8-27B-4bit",
+      "model_hash": "sha256:1414141414141414141414141414141414141414141414141414141414141414",
+      "role": "control"
+    }
+  ],
+  "entries": [
+    {
+      "index": 0,
+      "engine": "mlx/gpu",
+      "model": "mlx-community/Qwen3.8-27B-4bit",
+      "workload": "W1",
+      "operating_point": {
+        "prompt_tokens": 512,
+        "generate_tokens": 1024
+      },
+      "run_kind": "scored",
+      "arm": "mlx/gpu",
+      "seed": 0
+    },
+    {
+      "index": 1,
+      "engine": "soliton/coreml/ne",
+      "model": "qwen3.8-27b-4bit-lut4-g32.soliton",
+      "workload": "W1",
+      "operating_point": {
+        "prompt_tokens": 512,
+        "generate_tokens": 1024
+      },
+      "run_kind": "scored",
+      "arm": "soliton/coreml/ne",
+      "seed": 0
+    },
+    {
+      "index": 2,
+      "engine": "soliton/coreml/ne",
+      "model": "qwen3.8-27b-4bit-lut4-g32.soliton",
+      "workload": "W1",
+      "operating_point": {
+        "prompt_tokens": 512,
+        "generate_tokens": 1024
+      },
+      "run_kind": "scored",
+      "arm": "soliton/coreml/ne",
+      "seed": 0,
+      "energy": true
+    }
+  ],
+  "success_bars": [
+    {
+      "workload": "W1",
+      "metric": "decode_tok_s",
+      "minimum_ratio": 0.55
+    }
+  ],
+  "interleave": true,
+  "cooldown_s": 60,
+  "run_id": "5b1e0c9d2a7f4e31",
+  "seq": 1
+}

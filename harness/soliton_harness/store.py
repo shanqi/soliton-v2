@@ -23,7 +23,8 @@ CREATE TABLE runs (run_id TEXT PRIMARY KEY, started_at TEXT, engine TEXT, run_ki
                    chip TEXT, os_build TEXT, harness TEXT, records INTEGER, samples INTEGER, errors INTEGER);
 CREATE TABLE results (run_id TEXT, engine TEXT, workload TEXT, prompt_tokens INTEGER, generate_tokens INTEGER,
                       metric TEXT, unit TEXT, n_runs INTEGER, mean REAL, p50 REAL, p90 REAL, p99 REAL,
-                      ci_low REAL, ci_high REAL, ci_level REAL, baseline TEXT, ratio REAL, verdict TEXT);
+                      ci_low REAL, ci_high REAL, ci_level REAL, baseline TEXT, ratio REAL, verdict TEXT, arm TEXT,
+                      baseline_arm TEXT);
 CREATE TABLE evidence (run_id TEXT, level TEXT, source TEXT, engine TEXT, function TEXT, control TEXT,
                        ne_share REAL, gpu_share REAL, cpu_share REAL);
 CREATE TABLE errors (run_id TEXT, error TEXT, message TEXT);
@@ -140,11 +141,12 @@ class Store:
         for r in recs:
             if r["kind"] == "result":
                 cmp = r.get("comparison", {})
-                con.execute("INSERT INTO results VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                con.execute("INSERT INTO results VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (run_id, r["engine"], r["workload"], r["operating_point"]["prompt_tokens"],
                              r["operating_point"]["generate_tokens"], r["metric"], r["unit"], r["n_runs"],
                              r["mean"], r["p50"], r["p90"], r["p99"], r["ci"]["low"], r["ci"]["high"],
-                             r["ci"]["level"], cmp.get("baseline"), cmp.get("ratio"), cmp.get("verdict")))
+                             r["ci"]["level"], cmp.get("baseline"), cmp.get("ratio"), cmp.get("verdict"),
+                             r.get("arm"), cmp.get("baseline_arm")))
             elif r["kind"] == "evidence":
                 shares = r.get("shares", {})
                 con.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?,?)",

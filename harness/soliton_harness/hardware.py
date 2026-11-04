@@ -1,13 +1,22 @@
-"""The machine fingerprint carried by hello records and device profiles, and processes' peak memory.
+"""The machine fingerprint carried by hello records and device profiles, processes' peak memory, and the machine's
+memory readings for `soliton bench`'s guard.
 
 Most fields come from standard macOS commands. Thermal state, Low Power Mode and the Neural Engine core
 count come from the bench driver (`soliton-bench-driver env`), which reads them from Foundation and Core ML.
+Every tool is spawned by its absolute path with `close_fds=False`, so that Python spawns it with posix_spawn
+rather than forking this process: a fork leaves every writable page copy-on-write, and a timed process must
+never fork (kb/measurement/benchmark-protocol.md, item 8).
 """
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
+
+TOOLS = {"sysctl": "/usr/sbin/sysctl", "footprint": "/usr/bin/footprint",
+         "system_profiler": "/usr/sbin/system_profiler", "xcodebuild": "/usr/bin/xcodebuild", "pmset": "/usr/bin/pmset",
+         "sw_vers": "/usr/bin/sw_vers", "vm_stat": "/usr/bin/vm_stat"}
 
 
 class HardwareError(RuntimeError):
@@ -15,8 +24,12 @@ class HardwareError(RuntimeError):
 
 
 def command(*argv):
+    """A tool's standard output; a tool named without a path is one of TOOLS, by its absolute path."""
+    argv = [TOOLS.get(argv[0], argv[0]), *argv[1:]]
+    if not os.path.isabs(argv[0]):
+        raise HardwareError(f"`{argv[0]}` must be given by an absolute path")
     try:
-        return subprocess.run(argv, capture_output=True, text=True, check=True).stdout.strip()
+        return subprocess.run(argv, capture_output=True, text=True, check=True, close_fds=False).stdout.strip()
     except (OSError, subprocess.CalledProcessError) as exc:
         raise HardwareError(f"`{' '.join(argv)}` failed: {exc}") from None
 
@@ -30,7 +43,7 @@ def driver_path(builds=None):
     tie), so that a stale build never shadows the current sources."""
     configured = os.environ.get("SOLITON_DRIVER")
     if configured:
-        return pathlib.Path(configured)
+        return pathlib.Path(configured).absolute()
     builds = builds or pathlib.Path(__file__).resolve().parents[1] / "driver" / ".build"
     found = [b for b in (builds / c / "soliton-bench-driver" for c in ("release", "debug")) if b.exists()]
     if not found:
@@ -50,8 +63,31 @@ def peak_footprint(pid):
 
 
 def driver_environment():
-    """Thermal state, Low Power Mode and Neural Engine core count, as the bench driver reports them."""
+    """Thermal state, Low Power Mode, the Neural Engine core count and the driver's build configuration, as the bench
+    driver reports them."""
     return json.loads(command(str(driver_path()), "env"))
+
+
+def wired_bytes():
+    """Host-wide wired memory (`vm_stat`), which holds the Neural Engine's copies of the weights."""
+    out = command("vm_stat")
+    try:
+        page = int(re.search(r"page size of (\d+) bytes", out).group(1))
+        return int(re.search(r"Pages wired down:\s+(\d+)", out).group(1)) * page
+    except AttributeError:
+        raise HardwareError("`vm_stat` gave no wired page count") from None
+
+
+def memory_pressure():
+    """The kernel's memory pressure level: 1 normal, 2 warning, 4 critical."""
+    return int(sysctl("kern.memorystatus_vm_pressure_level"))
+
+
+def swap_used_bytes():
+    match = re.search(r"used = ([\d.]+)M", sysctl("vm.swapusage"))
+    if match is None:
+        raise HardwareError("`sysctl vm.swapusage` gave no used size")
+    return int(float(match.group(1)) * 2**20)
 
 
 def cpu_cores():

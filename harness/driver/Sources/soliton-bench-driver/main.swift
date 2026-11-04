@@ -28,6 +28,41 @@ case "env":
         fail("cannot encode the environment: \(error)")
     }
 
+case "run":
+    // One run of a bundle for `soliton bench`: the timed trials of one operating point on the prompt's token ids
+    // (a JSON array), each generated token's time on the harness's clock, reported as one JSON line after
+    // "soliton-engine-result ". Progress goes to standard error.
+    let opts = options(arguments.dropFirst())
+    let usage = "usage: run --bundle <dir.soliton> --prompt-file <tokens.json> --generate N [--trials 1] [--warmup 1] "
+        + "[--units cpuAndNeuralEngine|cpuOnly] [--kv surface|host] [--capacity T]"
+    guard let bundle = opts["bundle"], let promptFile = opts["prompt-file"], let generate = Int(opts["generate"] ?? ""),
+          let trials = Int(opts["trials"] ?? "1"), let warmup = Int(opts["warmup"] ?? "1"),
+          let units = RuntimeEngine.Units(rawValue: opts["units"] ?? "cpuAndNeuralEngine"),
+          let kv = RuntimeEngine.KVBuffers(rawValue: opts["kv"] ?? "surface")
+    else { fail(usage) }
+    var capacity: Int?
+    if let given = opts["capacity"] {
+        guard let value = Int(given), value > 0 else { fail(usage) }
+        capacity = value
+    }
+    let known: Set = ["bundle", "prompt-file", "generate", "trials", "warmup", "units", "kv", "capacity"]
+    if let unknown = opts.keys.sorted().first(where: { !known.contains($0) }) { fail("unknown option --\(unknown); \(usage)") }
+    do {
+        let prompt = try JSONDecoder().decode([Int32].self, from: Data(contentsOf: URL(fileURLWithPath: promptFile)))
+        let total = warmup + trials
+        let report = try BundleRun.execute(bundle: bundle, prompt: prompt, generate: generate, trials: trials,
+                                           warmup: warmup, units: units, kvBuffers: kv, capacity: capacity) { i, t in
+            let first = Double(t.tokenTimesNs[0]), last = Double(t.tokenTimesNs[t.tokenTimesNs.count - 1])
+            let decode = t.tokenTimesNs.count > 1 ? Double(t.tokenTimesNs.count - 1) / ((last - first) / 1e9) : 0
+            let line = "soliton-bench-driver: trial \(i + 1)/\(total)\(t.warmup ? " (warm-up)" : ""): "
+                + "TTFT \(String(format: "%.1f", first / 1e6)) ms, decode \(String(format: "%.3f", decode)) tok/s\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+        print(BundleRun.resultPrefix + (try report.json()))
+    } catch {
+        fail("\(error)")
+    }
+
 case "predict":
     // A diagnostic run for placement evidence: signposted predictions, with every call's start and end written
     // to --calls-out on the mach_continuous_time clock.
@@ -96,7 +131,7 @@ case "residency":
     }
 
 default:
-    // Workloads arrive with the bench driver step; until then the driver reports the runtime it links.
+    // With no subcommand, the driver reports the runtime it links.
     let linked = BenchCore.runtimeABIVersion
     guard linked == BenchCore.expectedABIVersion else {
         fail("runtime ABI \(linked), expected \(BenchCore.expectedABIVersion)")

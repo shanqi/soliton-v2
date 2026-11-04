@@ -16,6 +16,7 @@ dependencies = [
     "numpy>=2.5,<2.6",
     "jsonschema>=4.26,<5",
     "huggingface_hub>=2.4,<3",
+    "pyyaml>=6.0,<7",
 ]
 
 [project.optional-dependencies]

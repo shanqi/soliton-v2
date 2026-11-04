@@ -1,6 +1,18 @@
 {
+  "arm-bad-role.json": {
+    "path": "/arms/0/role",
+    "keyword": "enum"
+  },
+  "bar-without-met.json": {
+    "path": "/comparison/success_bar",
+    "keyword": "required"
+  },
   "boolean-as-number.json": {
     "path": "/trial",
+    "keyword": "type"
+  },
+  "energy-string.json": {
+    "path": "/energy/ane_mj",
     "keyword": "type"
   },
   "evidence-without-level.json": {
@@ -9,6 +21,10 @@
   },
   "non-finite-mean.json": {
     "load": "non-finite"
+  },
+  "runtime-unknown-key.json": {
+    "path": "/runtime",
+    "keyword": "additionalProperties"
   },
   "share-above-one.json": {
     "path": "/shares/neural_engine",

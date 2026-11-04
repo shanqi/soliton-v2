@@ -25,7 +25,8 @@ TREES = {
                  {"mlx", "mlx_lm", "coremltools", "numpy", "safetensors", "jsonschema"}),
     "runtime/python": ("soliton_runtime", {"soliton_runtime"}, {"numpy", "coremltools"}),
     "harness": ("soliton_harness", {"soliton_harness", "soliton_runtime"},
-                {"mlx", "mlx_lm", "huggingface_hub", "coremltools", "numpy", "jsonschema", "pandas", "lm_eval"}),
+                {"mlx", "mlx_lm", "huggingface_hub", "coremltools", "numpy", "jsonschema", "pandas", "lm_eval",
+                 "yaml"}),
     "tools": (None, set(), set()),
 }
 
@@ -55,7 +56,7 @@ MODULES = {
         "soliton_harness.checkpoints": ({"*"}, {"huggingface_hub"}),
         "soliton_harness.engines": ({"*", "soliton_runtime"}, {"mlx", "mlx_lm", "numpy"}),
         "soliton_harness.workloads": ({"*"}, set()),
-        "soliton_harness.matrix": ({"*"}, set()),
+        "soliton_harness.matrix": ({"*"}, {"yaml"}),
         "soliton_harness.probes": ({"*", "soliton_runtime"}, {"coremltools", "numpy"}),
         "soliton_harness.placement": ({"*", "soliton_runtime"}, {"coremltools"}),
         "soliton_harness.energy": ({"*"}, set()),

@@ -1,4 +1,8 @@
 {
+  "baseline-unknown.yaml": {
+    "path": "/baseline",
+    "keyword": "enum"
+  },
   "misspelled-key.yaml": {
     "path": "",
     "keyword": "additionalProperties"

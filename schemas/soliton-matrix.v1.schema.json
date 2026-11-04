@@ -11,6 +11,7 @@
     "format_version": {"const": 1},
     "models": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "pattern": "^\\S+\\.soliton/?$"}},
     "engines": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/engine"}},
+    "baseline": {"$ref": "#/$defs/engine"},
     "workloads": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/workload"}},
     "runs": {"type": "integer", "minimum": 3},
     "energy": {"type": "boolean"},

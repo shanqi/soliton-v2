@@ -1,0 +1,51 @@
+{
+  "kind": "sample",
+  "plan_index": 2,
+  "engine": "soliton/coreml/ne",
+  "workload": "W1",
+  "operating_point": {
+    "prompt_tokens": 512,
+    "generate_tokens": 1024
+  },
+  "trial": 0,
+  "warmup": true,
+  "run_kind": "scored",
+  "token_times_ns": [
+    15200000000,
+    15421000000,
+    15642000000
+  ],
+  "function_timings": [],
+  "thermal": {
+    "start": "nominal",
+    "end": "nominal"
+  },
+  "arm": "soliton/coreml/ne",
+  "prefill_end_ns": 12950000000,
+  "wall_start_ns": 1793750400000000000,
+  "load_ns": 5100000000,
+  "peak_footprint_bytes": 2800000000,
+  "wired_growth_bytes": 13600000000,
+  "runtime": {
+    "predictions": 152,
+    "decode_predictions": 40,
+    "loads": 52,
+    "load_ns": 7300000000,
+    "decode_predict_ns": 440000000,
+    "kv_handovers": 320
+  },
+  "energy": {
+    "window_ns": 442000000,
+    "tokens": 2,
+    "cpu_mj": 310.5,
+    "gpu_mj": -1.25,
+    "ane_mj": "1520",
+    "idle_cpu_mw": 420.0,
+    "idle_gpu_mw": 15.0,
+    "idle_ane_mw": 0.0,
+    "per_token_mj": 914.6,
+    "power_samples": 3
+  },
+  "run_id": "5b1e0c9d2a7f4e31",
+  "seq": 2
+}

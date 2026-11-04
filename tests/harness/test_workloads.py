@@ -36,3 +36,17 @@ def test_workloads_name_their_operating_points():
     assert workloads.WORKLOADS["W1"].points == ((512, 1024),)
     assert workloads.WORKLOADS["W1-short"].points == ((512, 128),)
     assert {m for m, _, _ in workloads.METRICS} == set(workloads.trial_metrics([MS, 2 * MS, 3 * MS], 8))
+
+
+def test_a_rounds_prompt_is_drawn_from_its_seed_over_the_whole_vocabulary():
+    a = workloads.prompt_tokens(3, 4096, 1024)
+    assert a == workloads.prompt_tokens(3, 4096, 1024) != workloads.prompt_tokens(4, 4096, 1024)
+    assert len(a) == 4096 and min(a) >= 0 and max(a) < 1024 and len(set(a)) > 1000
+    assert workloads.prompt_tokens(3, 64, 1024) == a[:64]
+    with pytest.raises(ValueError):
+        workloads.prompt_tokens(0, 0, 1024)
+
+
+def test_every_metric_has_a_unit_a_direction_and_a_noise_floor():
+    names = {m for m, _, _ in workloads.METRICS + workloads.RUN_METRICS + workloads.ENERGY_METRICS}
+    assert names == set(workloads.DIRECTIONS) == set(workloads.UNITS) == set(workloads.NOISE_FLOORS)

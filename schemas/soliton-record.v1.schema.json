@@ -18,6 +18,7 @@
   "$defs": {
     "run_id": {"type": "string", "pattern": "^[0-9a-f]{16,64}$"},
     "run_kind": {"enum": ["scored", "diagnostic"]},
+    "arm": {"type": "string", "pattern": "^[a-z][a-z0-9_./-]*(#[0-9]+)?$"},
     "level": {"enum": ["L0", "L1", "L2", "L3", "L4"]},
     "operating_point": {
       "type": "object",
@@ -88,6 +89,30 @@
         "run_id": {"$ref": "#/$defs/run_id"},
         "seq": {"$ref": "#/$defs/count"},
         "matrix_sha256": {"$ref": "#/$defs/sha256"},
+        "arms": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label", "engine", "model", "model_hash", "role"],
+            "properties": {
+              "label": {"$ref": "#/$defs/arm"},
+              "engine": {"$ref": "#/$defs/engine"},
+              "model": {"type": "string", "minLength": 1},
+              "model_hash": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+              "role": {"enum": ["baseline", "candidate"]},
+              "options": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kv_buffers": {"enum": ["surface", "host"]},
+                  "capacity": {"type": "integer", "minimum": 1}
+                }
+              }
+            }
+          }
+        },
         "entries": {
           "type": "array",
           "minItems": 1,
@@ -101,7 +126,10 @@
               "model": {"type": "string", "minLength": 1},
               "workload": {"$ref": "#/$defs/workload"},
               "operating_point": {"$ref": "#/$defs/operating_point"},
-              "run_kind": {"$ref": "#/$defs/run_kind"}
+              "run_kind": {"$ref": "#/$defs/run_kind"},
+              "arm": {"$ref": "#/$defs/arm"},
+              "seed": {"$ref": "#/$defs/count"},
+              "energy": {"type": "boolean"}
             }
           }
         },
@@ -162,7 +190,42 @@
             "end": {"$ref": "#/$defs/thermal_state"}
           }
         },
-        "peak_footprint_bytes": {"$ref": "#/$defs/count"}
+        "peak_footprint_bytes": {"$ref": "#/$defs/count"},
+        "arm": {"$ref": "#/$defs/arm"},
+        "prefill_end_ns": {"$ref": "#/$defs/count"},
+        "wall_start_ns": {"$ref": "#/$defs/count"},
+        "wired_growth_bytes": {"$ref": "#/$defs/count"},
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["predictions", "decode_predictions", "loads", "load_ns", "decode_predict_ns", "kv_handovers"],
+          "properties": {
+            "predictions": {"$ref": "#/$defs/count"},
+            "decode_predictions": {"$ref": "#/$defs/count"},
+            "loads": {"$ref": "#/$defs/count"},
+            "load_ns": {"$ref": "#/$defs/count"},
+            "decode_predict_ns": {"$ref": "#/$defs/count"},
+            "kv_handovers": {"$ref": "#/$defs/count"}
+          }
+        },
+        "energy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["window_ns", "tokens", "cpu_mj", "gpu_mj", "ane_mj", "idle_cpu_mw", "idle_gpu_mw", "idle_ane_mw",
+                       "per_token_mj", "power_samples"],
+          "properties": {
+            "window_ns": {"$ref": "#/$defs/count"},
+            "tokens": {"type": "integer", "minimum": 1},
+            "cpu_mj": {"type": "number"},
+            "gpu_mj": {"type": "number"},
+            "ane_mj": {"type": "number"},
+            "idle_cpu_mw": {"type": "number", "minimum": 0},
+            "idle_gpu_mw": {"type": "number", "minimum": 0},
+            "idle_ane_mw": {"type": "number", "minimum": 0},
+            "per_token_mj": {"type": "number"},
+            "power_samples": {"$ref": "#/$defs/count"}
+          }
+        }
       }
     },
     "result": {
@@ -194,6 +257,7 @@
             "level": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
           }
         },
+        "arm": {"$ref": "#/$defs/arm"},
         "comparison": {
           "type": "object",
           "additionalProperties": false,
@@ -201,7 +265,19 @@
           "properties": {
             "baseline": {"$ref": "#/$defs/engine"},
             "ratio": {"type": "number", "exclusiveMinimum": 0},
-            "verdict": {"enum": ["better", "within_noise", "worse", "inconclusive"]}
+            "verdict": {"enum": ["better", "within_noise", "worse", "inconclusive"]},
+            "baseline_arm": {"$ref": "#/$defs/arm"},
+            "noise": {"type": "number", "minimum": 0},
+            "p_value": {"type": "number", "minimum": 0, "maximum": 1},
+            "success_bar": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["minimum_ratio", "met"],
+              "properties": {
+                "minimum_ratio": {"type": "number", "exclusiveMinimum": 0},
+                "met": {"type": "boolean"}
+              }
+            }
           }
         }
       }

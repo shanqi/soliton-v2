@@ -1,0 +1,7 @@
+format: soliton-matrix
+format_version: 1
+models: [qwen3.8-27b-4bit-exact.soliton]
+engines: [soliton/coreml/ne, mlx/gpu]
+baseline: mlx/cpu
+workloads: [W1]
+runs: 3
