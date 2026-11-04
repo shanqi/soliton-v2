@@ -60,7 +60,7 @@ typedef struct soliton_open_opts {
     const char* component;        /* the component to run; NULL: "text" */
     uint32_t loading;             /* a soliton_loading */
     uint32_t load_ahead;          /* SOLITON_LOAD_AHEAD: on-demand functions loaded ahead of the one a run calls; 0: 1 */
-    uint32_t load_threads;        /* SOLITON_LOAD_AHEAD: loads in flight at once; 0: 1 */
+    uint32_t load_threads;        /* SOLITON_LOAD_AHEAD: loads in flight at once; 0: 4 */
 } soliton_open_opts;
 
 typedef struct soliton_sampling {
@@ -71,10 +71,19 @@ typedef struct soliton_sampling {
     uint64_t seed;                /* the random stream's seed */
 } soliton_sampling;
 
+typedef enum {
+    SOLITON_PREFILL_AUTO = 0,    /* by decode steps when the decode program's functions are loaded and the runtime's
+                                    measured costs reach the first token sooner that way, else by the prefill program
+                                    (the default) */
+    SOLITON_PREFILL_PROGRAM = 1, /* by the bundle's prefill program (by decode steps where it has none) */
+    SOLITON_PREFILL_DECODE = 2   /* by decode steps */
+} soliton_prefill_route;
+
 typedef struct soliton_session_opts {
     uint32_t size;
     uint32_t capacity;                /* the KV capacity, one of the bundle's buckets; 0: the largest */
     const soliton_sampling* sampling; /* the sampler of the step programs' host.sample; NULL: greedy */
+    uint32_t prefill;                 /* a soliton_prefill_route */
 } soliton_session_opts;
 
 /* Diagnostics only: the harness takes its timings with its own driver. Counts run from the session's creation or
@@ -93,6 +102,7 @@ typedef struct soliton_step_stats {
     uint64_t last_prefill_ns;        /* the last prefill, start to end, its loads included */
     uint64_t kv_handovers;           /* KV caches handed to Core ML without a copy (IOSurface-backed), over calls */
     uint64_t load_wait_ns;           /* the time the session's runs waited for loads; load_ns less this overlapped */
+    uint64_t prefill_decode_tokens;  /* prefilled tokens that went through decode steps */
 } soliton_step_stats;
 
 /* The ABI version this library implements; bindings check it before any other call. */
@@ -115,9 +125,11 @@ void soliton_session_destroy(soliton_session* s);
  * like the rest. */
 soliton_status soliton_prepare(soliton_session* s);
 
-/* Every token of `tokens` into the states: the prefill program over the bundle's chunks, or decode steps where the
- * bundle has no prefill program. It gives no logits; a prompt's last token goes through soliton_decode. A prefill
- * that fails leaves the session part-way through: reset it. */
+/* Every token of `tokens` into the states, by the session's prefill route: the prefill program over the bundle's
+ * chunks, or decode steps (always where the bundle has no prefill program). It gives no logits and draws nothing from
+ * the session's sampler; a prompt's last token goes through soliton_decode. The two routes compute the states by
+ * different functions, so the logits that follow differ by their rounding. A prefill that fails leaves the session
+ * part-way through: reset it. */
 soliton_status soliton_prefill(soliton_session* s, const int32_t* tokens, size_t n);
 
 /* One decode step of `token` at the session's position: its logits, and the token the program samples. */

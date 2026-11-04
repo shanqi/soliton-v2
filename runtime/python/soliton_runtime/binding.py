@@ -18,6 +18,7 @@ STATUS = {1: "SOLITON_E_INVALID", 2: "SOLITON_E_IO", 3: "SOLITON_E_FORMAT", 4: "
 UNITS = {"cpu_and_ne": 0, "cpu_only": 1}
 KV_BUFFERS = {"surface": 0, "host": 1}
 LOADING = {"ahead": 0, "on_call": 1}
+PREFILL = {"auto": 0, "program": 1, "decode": 2}
 RUNTIME = pathlib.Path(__file__).resolve().parents[2]
 
 
@@ -42,14 +43,16 @@ class Sampling(ctypes.Structure):
 
 
 class SessionOpts(ctypes.Structure):
-    _fields_ = [("size", ctypes.c_uint32), ("capacity", ctypes.c_uint32), ("sampling", ctypes.POINTER(Sampling))]
+    _fields_ = [("size", ctypes.c_uint32), ("capacity", ctypes.c_uint32), ("sampling", ctypes.POINTER(Sampling)),
+                ("prefill", ctypes.c_uint32)]
 
 
 class StepStats(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("reserved", ctypes.c_uint32)] + [
         (name, ctypes.c_uint64) for name in ("position", "decode_steps", "prefill_tokens", "predictions", "loads",
                                              "load_ns", "last_decode_ns", "last_decode_predict_ns",
-                                             "last_prefill_ns", "kv_handovers", "load_wait_ns")]
+                                             "last_prefill_ns", "kv_handovers", "load_wait_ns",
+                                             "prefill_decode_tokens")]
 
 
 def library_path():
@@ -114,12 +117,14 @@ class Bundle:
     def __init__(self, lib, handle, path):
         self.lib, self.handle, self.path = lib, handle, path
 
-    def session(self, capacity=None, sampling_params=None):
+    def session(self, capacity=None, sampling_params=None, prefill="auto"):
         """A session at KV capacity `capacity` (the largest bucket by default), its programs sampling with
-        `sampling_params` (a `sampling(...)`; greedy by default)."""
+        `sampling_params` (a `sampling(...)`; greedy by default), prefilling by the prefill program ("program"), by
+        decode steps ("decode") or by whichever the runtime's measured costs make faster for the prompt ("auto",
+        the default)."""
         params = sampling_params
         opts = SessionOpts(ctypes.sizeof(SessionOpts), capacity or 0,
-                           ctypes.pointer(params) if params is not None else None)
+                           ctypes.pointer(params) if params is not None else None, PREFILL[prefill])
         handle = ctypes.c_void_p()
         _check(self.lib, self.lib.soliton_session_create(self.handle, ctypes.byref(opts), ctypes.byref(handle)))
         return Session(self.lib, handle)
@@ -210,7 +215,7 @@ def open(path, units="cpu_and_ne", verify_hash=False, component="text", kv_buffe
     """The bundle at `path` on `units` ("cpu_and_ne" or "cpu_only"), its sessions' KV caches on IOSurface-backed
     buffers ("surface", the default) or page-aligned host memory ("host"), its functions loaded ahead of a run's calls
     on background threads ("ahead", the default: `load_ahead` on-demand functions past the one a run calls and
-    `load_threads` loads at once, 0 for the library's default of 1 each) or as a run calls them ("on_call")."""
+    `load_threads` loads at once, 0 for the library's defaults of 1 and 4) or as a run calls them ("on_call")."""
     lib = library(lib)
     opts = OpenOpts(ctypes.sizeof(OpenOpts), UNITS[units], int(verify_hash), KV_BUFFERS[kv_buffers], component.encode(),
                     LOADING[loading], load_ahead, load_threads)

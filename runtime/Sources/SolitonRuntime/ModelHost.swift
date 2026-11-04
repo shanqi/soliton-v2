@@ -50,8 +50,9 @@ public struct LoadPolicy: Sendable, Hashable {
         self.threads = max(0, threads)
     }
 
-    /// The next on-demand function loaded while the run calls the one before, one load at a time.
-    public static let ahead = LoadPolicy(ahead: 1, threads: 1)
+    /// The default: the next on-demand function loaded while the run calls the one before, and the eager functions
+    /// four at a time (EXP-0046's fastest to the first token, with the fewest functions ahead).
+    public static let ahead = LoadPolicy(ahead: 1, threads: 4)
     /// ADR-038's residency: each function loads when first called, one on-demand function at a time.
     public static let onCall = LoadPolicy(ahead: 0, threads: 0)
 }

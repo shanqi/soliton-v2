@@ -167,9 +167,9 @@ final class FakeLoader: FunctionLoader, @unchecked Sendable {
 
 func currentThread() -> UInt { UInt(bitPattern: pthread_self()) }
 
-/// The load policies the executor's tests run under: ADR-038's, and loads ahead of a run's calls with one or more
-/// on-demand functions ahead and one or more loads at once.
-let policies: [LoadPolicy] = [.onCall, .ahead, LoadPolicy(ahead: 2, threads: 2), LoadPolicy(ahead: 1, threads: 4)]
+/// The load policies the executor's tests run under: ADR-038's, the default (one function ahead, four loads at once),
+/// and others with one or two on-demand functions ahead and one or two loads at once.
+let policies: [LoadPolicy] = [.onCall, .ahead, LoadPolicy(ahead: 2, threads: 2), LoadPolicy(ahead: 1, threads: 1)]
 
 /// The on-demand functions a policy may hold loaded or loading at once.
 func onDemandLimit(_ policy: LoadPolicy) -> Int { 1 + (policy.threads > 0 ? policy.ahead : 0) }
@@ -444,7 +444,7 @@ func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
 }
 
 @Test func aLoadAheadThatFailsFailsTheRunAtItsFunctionsCall() throws {
-    let (runtime, loader) = chainRuntime(3, loading: .ahead)
+    let (runtime, loader) = chainRuntime(3, loading: LoadPolicy(ahead: 1, threads: 1))     // loads in a known order
     let session = try runtime.session()
     loader.unloadable = ["pkg.f3"]
     do {
@@ -545,7 +545,7 @@ func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels(_ policy:
     loader.onCall = { [unowned runtime] key in calls.append((key, runtime.resident)) }
     #expect(runtime.loaded.isEmpty)                          // nothing loads before a program runs
     try session.prefill(Array(1...9))                        // three chunks
-    #expect(loader.loads == ["sb00.prefill_t16", "sb01.prefill_t16"])     // each once, however many chunks
+    #expect(loader.loads.sorted() == ["sb00.prefill_t16", "sb01.prefill_t16"])     // each once, however many chunks
     #expect(runtime.resident.isEmpty)
     let first = calls.filter { $0.0 == "sb00.prefill_t16" }, second = calls.filter { $0.0 == "sb01.prefill_t16" }
     #expect(first.count == 3 && second.count == 3)
@@ -693,4 +693,61 @@ final class Held: @unchecked Sendable {
     #expect(session.stats.kvHandOvers == 2 && session.stats.predictions == 1)
     _ = try session.run("p", [["tokens": try int(1)]], keep: true)
     #expect(session.stats.kvHandOvers == 4)
+}
+
+// ------------------------------------------------------------------ prefill routes (ADR-040)
+
+@Test func aSessionPrefillsByDecodeStepsWhenItsRouteSaysSo() throws {
+    // By decode steps: no prefill function loads, the decode program's stay loaded, the tokens count as prefilled
+    // through decode steps, the prefill gives no logits and draws nothing from the session's sampler.
+    let scratch = try Scratch()
+    let loader = FakeLoader()
+    let runtime = try Runtime(url: try twoSegments(scratch), loader: loader)
+    let session = try runtime.session(sampling: SamplingParams(temperature: 1, seed: 7), prefill: .decodeSteps)
+    try session.decode(3)
+    let decode: Set = ["sb00.decode_t16", "sb01.decode_t16", "head_00.head"]
+    #expect(runtime.loaded == decode)
+    let stream = session.sampler.stream.state
+    try session.prefill([4, 5, 6])
+    #expect(Set(loader.loads) == decode && loader.loads.count == 3 && runtime.loaded == decode)
+    #expect(session.logits == nil && session.nextToken == nil && session.sampler.stream.state == stream)
+    #expect(session.position == 4 && session.stats.prefillTokens == 3 && session.stats.prefillDecodeTokens == 3)
+    #expect(session.stats.decodeSteps == 1)
+    let program = try runtime.session(prefill: .program)
+    try program.prefill([1, 2])
+    #expect(program.stats.prefillDecodeTokens == 0 && loader.loads.contains("sb00.prefill_t16"))
+}
+
+@Test func theAutoRouteTakesDecodeStepsForPromptsItsMeasuredCostsFavour() throws {
+    let scratch = try Scratch()
+    let loader = FakeLoader()
+    let runtime = try Runtime(url: try twoSegments(scratch), loader: loader)
+    let decode: Set = ["sb00.decode_t16", "sb01.decode_t16", "head_00.head"]
+    // Nothing measured: the prefill program. The decode step after its one chunk loads the decode set again, which
+    // completes the staged cost; the next one, which loads nothing, is the step's.
+    let first = try runtime.session()
+    try first.prefill([1, 2])
+    #expect(first.stats.prefillDecodeTokens == 0 && runtime.costs.isEmpty)
+    try first.decode(3)
+    #expect(runtime.costs["decode_t16"]?.staged != nil && runtime.costs["decode_t16"]?.step == nil)
+    try first.decode(4)
+    #expect(runtime.costs["decode_t16"]?.step != nil)
+    // A step of 100 and a staged prefill of 1000: decode steps reach the first token sooner up to 8 tokens.
+    let costs = PrefillCosts(step: 100, staged: 1000)
+    #expect(costs.threshold == 8 && PrefillCosts(step: 100, staged: 1001).threshold == 9)
+    #expect(PrefillCosts(step: 100, staged: nil).threshold == nil && PrefillCosts(step: 600, staged: 1000).threshold == 0)
+    runtime.costs["decode_t16"] = costs
+    let second = try runtime.session()
+    try second.prefill(Array(1...8))                          // the decode set loaded: decode steps
+    #expect(second.stats.prefillDecodeTokens == 8 && runtime.loaded == decode)
+    runtime.costs["decode_t16"] = costs
+    let third = try runtime.session()
+    try third.prefill(Array(1...9))                           // one token more: the prefill program
+    #expect(third.stats.prefillDecodeTokens == 0 && runtime.loaded.isEmpty)
+    runtime.costs["decode_t16"] = costs
+    let fourth = try runtime.session()
+    try fourth.prefill([1, 2])                                // the decode set not loaded: the prefill program
+    #expect(fourth.stats.prefillDecodeTokens == 0)
+    try fourth.reset()
+    #expect(fourth.stats == SessionStats())
 }

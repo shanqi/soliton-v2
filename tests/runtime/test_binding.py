@@ -101,6 +101,23 @@ def test_functions_loaded_ahead_give_the_prototypes_logits(lib, two_segments, lo
         binding.open(two_segments, units="cpu_only", loading="eager")
 
 
+@pytest.mark.parametrize("route", ["program", "decode", "auto"])
+def test_each_prefill_route_gives_the_prototypes_logits_by_that_route(lib, tiny, route):  # noqa: F811
+    """A prompt prefilled by the prefill program, or by decode steps (ADR-040): the prototype's tokens and logits by
+    the same route, bit for bit, the decode route's tokens counted in the stats. A session's first prompt on a new
+    runtime has no measured costs, so "auto" takes the prefill program."""
+    path, _, _ = tiny
+    want_tokens, want_logits = prototype_run(path, PROMPT, 6, prefill=route != "decode")
+    with binding.open(path, units="cpu_only") as bundle, bundle.session(prefill=route) as session:
+        tokens, logits = session.generate(PROMPT, 6)
+        stats = session.stats()
+    assert tokens == want_tokens and same(logits, want_logits)
+    assert stats["prefill_tokens"] == len(PROMPT) - 1
+    assert stats["prefill_decode_tokens"] == (len(PROMPT) - 1 if route == "decode" else 0)
+    with pytest.raises(KeyError), binding.open(path, units="cpu_only") as bundle:
+        bundle.session(prefill="chunks")
+
+
 def test_a_reset_or_a_second_session_repeats_a_run(lib, tiny):  # noqa: F811
     """Two prompts on one session, the second after decoding the first (at position 82, in the cache's second half),
     then a reset and both again, then a session on the bundle opened again: bitwise the same logits each time, the
