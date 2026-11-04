@@ -35,3 +35,6 @@ store = "soliton_harness.store:add_command"
 
 [tool.setuptools.packages.find]
 include = ["soliton_harness", "soliton_harness.*"]
+
+[tool.setuptools.package-data]
+soliton_harness = ["prompt_data/*.json"]

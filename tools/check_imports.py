@@ -56,6 +56,7 @@ MODULES = {
         "soliton_harness.checkpoints": ({"*"}, {"huggingface_hub"}),
         "soliton_harness.engines": ({"*", "soliton_runtime"}, {"mlx", "mlx_lm", "numpy"}),
         "soliton_harness.workloads": ({"*"}, set()),
+        "soliton_harness.content_prompts": ({"*"}, set()),
         "soliton_harness.matrix": ({"*"}, {"yaml"}),
         "soliton_harness.probes": ({"*", "soliton_runtime"}, {"coremltools", "numpy"}),
         "soliton_harness.placement": ({"*", "soliton_runtime"}, {"coremltools"}),

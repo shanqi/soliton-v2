@@ -1,0 +1,679 @@
+{
+ "name": "content-v1",
+ "format": "soliton-prompt-set",
+ "format_version": 1,
+ "prompts": [
+  {
+   "id": "prose-01",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "The night train to Carrow left the city at a quarter past ten, and by eleven the last of the suburbs had thinned into dark fields. Elin had a compartment to herself. She had meant to sleep, but the rhythm of the wheels kept pulling her back to the letter in her coat pocket, the one her brother had written in pencil on the back of a seed catalogue. He had not written to her in six years. The letter said only that the orchard had failed again, that their mother's house was empty now, and that someone should decide what to do with it before the winter. At the first stop a conductor with a lantern walked the length of the platform, calling out the name of a town she did not recognise, and"
+  },
+  {
+   "id": "prose-02",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "When the canal opened in the spring of 1824, the merchants of the valley understood at once that their world had changed. A barge pulled by a single horse could carry as much grain as forty wagons, and it could do so without breaking a wheel on the rutted turnpike or losing a week to the autumn mud. Within a decade, warehouses rose along the towpath, and villages that had been half a day from the nearest market found themselves at the centre of a new trade. The change was not welcomed by everyone. The carters who had made their living on the old roads saw their business vanish, and the innkeepers who had fed and housed them followed soon after. In the parish records of those years one can trace"
+  },
+  {
+   "id": "prose-03",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "Twice a day, on most coastlines, the sea rises and falls by a few metres, and for most of human history the reason was a mystery. The explanation is that the Moon's gravity does not pull equally on every part of the Earth. The side of the planet facing the Moon is pulled slightly more strongly than the centre, and the centre slightly more strongly than the far side. The result is that the oceans are stretched into two bulges, one on the near side and one on the far side, and as the Earth turns beneath them each coastline passes through both bulges in a little more than a day. The Sun has the same effect, though it is weaker, and when the Sun and the Moon line up"
+  },
+  {
+   "id": "prose-04",
+   "type": "prose",
+   "split": "held_out",
+   "mode": "text",
+   "text": "By the middle of October the beech wood above the village has turned the colour of old copper, and the light that comes through it in the late afternoon is unlike any other light of the year. The path climbs gently from the stone bridge, past a fallen oak that has been slowly sinking into the ground for as long as anyone can remember, and then levels out along the ridge where the trees grow tallest. On a still day you can hear the beechnuts dropping, one at a time, onto the thick bed of leaves. Jays work through the branches overhead, hiding acorns they will mostly forget, and once, near the old charcoal hearth, I saw a fox standing perfectly still in the bracken, watching me with"
+  },
+  {
+   "id": "prose-05",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "We have become very good at never being bored. A queue, a train delay, the minute before a meeting begins: each of these small gaps in the day is now filled almost before we notice it, by a screen that offers news, messages, games or the lives of strangers. It is worth asking what we have lost in the exchange. Boredom is unpleasant, but it is also a kind of signal. It tells us that our surroundings are not giving us enough to think about, and it pushes us, gently at first and then more insistently, to supply something ourselves. Many people can remember long summer afternoons in childhood when there was nothing to do, and can also remember what came out of them: an invented game, a den in the hedge, a story"
+  },
+  {
+   "id": "prose-06",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "Tomas Varga was born in 1931 in a small town on the edge of the Great Plain, the third son of a carpenter who also repaired church organs when the work could be found. From his father he learned to sharpen a chisel until it would shave the hair from his arm, and to listen to the sound a piece of seasoned spruce made when it was tapped with a knuckle. He made his first violin at the age of fourteen, from a cupboard door and the back of a broken chair, and it was, by his own later account, a terrible instrument. But the local schoolteacher played it at the harvest festival anyway, and the applause that followed convinced the boy that he had found his trade. In 1949 he travelled to"
+  },
+  {
+   "id": "prose-07",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "The market in Saint-Aubin opens before dawn on Saturdays, and if you arrive early enough you can watch it assemble itself out of the dark. Vans back into the square with their lights still on; trestle tables are unfolded and covered with oilcloth; a man in a blue apron stacks crates of apples into a pyramid with the care of a stonemason. By seven the cheese seller has set out her wheels and wedges, each labelled in chalk, and the smell of roasting chickens has begun to drift from the far corner, where a rotisserie the size of a wardrobe turns slowly over a bed of coals. The townspeople arrive in a steady stream, with wicker baskets and folding trolleys, and they move from stall to stall in an order that seems"
+  },
+  {
+   "id": "prose-08",
+   "type": "prose",
+   "split": "held_out",
+   "mode": "text",
+   "text": "The town council of Halden voted on Tuesday evening to approve a protected cycle lane along the length of Mill Road, ending a debate that has divided residents for more than two years. The plan, which passed by seven votes to four, will replace one lane of parking on the eastern side of the road with a two-way cycle track separated from traffic by a raised kerb. Supporters of the scheme, including the local primary school and a group of parents who had campaigned for safer routes to school, packed the public gallery and applauded when the result was announced. Opponents, many of them owners of shops along the road, argued that the loss of parking would drive customers away. Speaking after the meeting, the council's head of transport said that"
+  },
+  {
+   "id": "prose-09",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "My dear Anna,\n\nYour letter arrived on Thursday, and I have read it so many times that the paper has gone soft at the folds. I am so proud of you for finishing your first term, and for sticking with the chemistry even when it seemed impossible. Your grandfather would have laughed to hear that you set fire to a sleeve in the laboratory; he did exactly the same thing in 1962, though he always claimed it was the fault of the man at the next bench. Here at home the garden is going to sleep for the winter. I have cut back the roses and lifted the dahlias, and the hens have stopped laying, as they do every year about this time, which means I am buying eggs from the farm again like"
+  },
+  {
+   "id": "prose-10",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "My first job was in a bakery on the corner of Station Street, and I started there the week after my sixteenth birthday. The shift began at four in the morning, which meant leaving the house in a darkness so complete that I learned the route by counting lamp posts. Mr. Okonkwo, who owned the bakery, did not believe in explaining things twice. On my first morning he showed me how to shape a loaf, folding the dough over itself and turning it against the bench until the surface was tight and smooth, and then he handed me a tray of forty and went back to the ovens. By the end of the week my forearms ached, my hair smelled permanently of yeast, and I had begun to understand that"
+  },
+  {
+   "id": "prose-11",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "A bicycle's gears do not make the rider stronger; they change the bargain between force and distance. When the chain runs on a small ring at the front and a large sprocket at the back, each turn of the pedals moves the bicycle only a short way, but it takes little force, which is why low gears are used for climbing. On a large front ring and a small rear sprocket, the same turn of the pedals carries the bicycle much further, but it demands far more force from the legs. The derailleur, the small spring-loaded mechanism that hangs below the rear sprockets, moves the chain sideways from one sprocket to the next when the rider shifts. It works only while the chain is moving, which is why"
+  },
+  {
+   "id": "prose-12",
+   "type": "prose",
+   "split": "held_out",
+   "mode": "text",
+   "text": "Inspector Rao reached the station at ten minutes past six, just as the rain turned from a drizzle into something more determined. The body had been found in the left-luggage office, behind a row of steel lockers, by a cleaner who had come in early to mop the floor before the morning rush. Nobody had touched anything, the sergeant assured her, except the cleaner, who had touched the man's shoulder to see if he was asleep. Rao stood in the doorway for a long time before she went in. The man was perhaps fifty, well dressed, with a raincoat folded neatly beside him and a train ticket still in his hand. The ticket was for the 9:40 to Edinburgh, and it had been punched, which meant"
+  },
+  {
+   "id": "prose-13",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "On the four hundred and twelfth day of the voyage, the ship's gardens produced their first ripe tomato, and the crew gathered in the long gallery to watch Captain Ibarra cut it into thirty-one pieces. It was a small, lopsided fruit, more orange than red, and it tasted, most of them agreed, slightly of the recycled water that had grown it. Nobody cared. For more than a year they had eaten food that came out of sealed packets and printers, and the tomato was proof that the hydroponic bays could do what the engineers on Earth had promised. That night, for the first time since the departure, the mood aboard the Meridian was something close to celebration. Only Dr. Hallam, the botanist, seemed uneasy, and when the others had gone to bed she"
+  },
+  {
+   "id": "prose-14",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "Good bread asks for very little: flour, water, salt, a little yeast or a living starter, and time. It is the time that most people find hardest to give. A loaf made in an hour can be perfectly pleasant, but a loaf whose dough has been left to rise slowly overnight, in a cool kitchen, develops a depth of flavour that no amount of skill can hurry. During those long hours the yeast and bacteria in the dough are breaking down the starches in the flour, producing gases that lift the loaf and acids that give it its faint, pleasant sourness. The baker's job is mostly to stay out of the way, and to know when to intervene. The first sign that the dough is ready is"
+  },
+  {
+   "id": "prose-15",
+   "type": "prose",
+   "split": "main",
+   "mode": "text",
+   "text": "Why should we keep a promise when breaking it would make everyone better off? The question sounds like a puzzle for philosophers, but most people meet it in ordinary life. You promised a friend you would help him move house on Saturday, and on Friday evening another friend offers you a ticket to a concert you have wanted to see for years. Your first friend has other helpers; he would probably manage without you. Still, most of us feel that something would be wrong with simply going to the concert. One answer is that promising is a practice whose value depends on its reliability. If promises were kept only when keeping them seemed best, nobody could rely on them, and the practice would collapse. But this answer has a curious feature:"
+  },
+  {
+   "id": "prose-16",
+   "type": "prose",
+   "split": "held_out",
+   "mode": "text",
+   "text": "Before the middle of the fifteenth century, every book in Europe was copied by hand. A skilled scribe might produce a few pages a day, and a large book could take a year or more to complete, which made books expensive objects owned mainly by monasteries, universities and the very rich. The introduction of printing with movable type changed this with remarkable speed. Within fifty years of the first printed books, presses were operating in more than two hundred towns across the continent, and millions of volumes had been produced. The consequences reached far beyond the book trade. Printed books allowed scholars in different cities to work from identical texts, so that a correction or a new idea could spread without being garbled in copying. They also"
+  },
+  {
+   "id": "code-copy-01",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "harness/soliton_harness/workloads.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `harness/soliton_harness/workloads.py` from my project:\n\n```python\n\"\"\"Benchmark workloads, the metrics computed from token timestamps, and each run's random prompt.\n\nA run is one process with one model loaded. Each run executes `warmup` trials, kept as samples but\nexcluded from results, then `trials` measured ones; the run's statistic is the mean over its measured\ntrials, and verdicts compare runs (stats.compare).\n\"\"\"\nimport random\nimport statistics\nfrom dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Workload:\n    name: str\n    points: tuple  # (prompt tokens, generated tokens) per operating point\n    runs: int\n    trials: int\n    warmup: int\n    purpose: str\n\n\nWORKLOADS = {w.name: w for w in [\n    Workload(\"W1\", ((512, 1024),), runs=3, trials=5, warmup=1, purpose=\"parity with mlx_lm.benchmark\"),\n    Workload(\"W1-short\", ((512, 128),), runs=3, trials=3, warmup=1, purpose=\"W1 for iteration\"),\n    Workload(\"W2\", ((4096, 128),), runs=3, trials=3, warmup=1, purpose=\"prefill-dominated\"),\n    Workload(\"W3\", tuple((p, g) for p in (64, 512, 2048) for g in (128, 512)), runs=3, trials=1, warmup=1,\n             purpose=\"chunked prefill and partial chunks\"),\n    Workload(\"W6\", ((8000, 128),), runs=3, trials=1, warmup=1, purpose=\"context near the largest bucket\"),\n]}\n\n# name, unit, direction: the metrics of each trial, from its token timestamps\nMETRICS = [(\"decode_tok_s\", \"tok/s\", \"maximize\"), (\"ttft_ms\", \"ms\", \"minimize\"),\n           (\"prefill_tok_s\", \"tok/s\", \"maximize\"), (\"itl_p50_ms\", \"ms\", \"minimize\"),\n           (\"itl_p90_ms\", \"ms\", \"minimize\")]\n# name, unit, direction: the metrics of each run as a whole (its load, its memory) and of each energy run\nRUN_METRICS = [(\"load_ms\", \"ms\", \"minimize\"), (\"memory_gb\", \"GB\", \"minimize\"), (\"peak_footprint_gb\", \"GB\", \"minimize\"),\n               (\"wired_growth_gb\", \"GB\", \"minimize\")]\nENERGY_METRICS = [(\"energy_per_token_mj\", \"mJ/tok\", \"minimize\")]\nDIRECTIONS = {name: direction for name, _, direction in METRICS + RUN_METRICS + ENERGY_METRICS}\nUNITS = {name: unit for name, unit, _ in METRICS + RUN_METRICS + ENERGY_METRICS}\n\n# Relative run-to-run noise floor per metric, for verdicts (stats.compare): the M1 task contract's `relative_noise`\n# where it names the metric (decode, TTFT, energy, footprint), the timing value for the other timings.\nNOISE_FLOORS = {\"decode_tok_s\": 0.03, \"ttft_ms\": 0.03, \"prefill_tok_s\": 0.03, \"itl_p50_ms\": 0.03, \"itl_p90_ms\": 0.03,\n                \"load_ms\": 0.03, \"memory_gb\": 0.01, \"peak_footprint_gb\": 0.01, \"wired_growth_gb\": 0.01,\n                \"energy_per_token_mj\": 0.05}\n\n\ndef trial_metrics(token_times_ns, prompt_tokens):\n    \"\"\"Metrics of one trial from each generated token's time since the request started (ns).\n\n    TTFT is the first token's time; prefill throughput is prompt tokens over TTFT; decode throughput is\n    (generated - 1) over the time from the first to the last token; inter-token latencies are the gaps.\n    \"\"\"\n    if not token_times_ns or any(b < a for a, b in zip(token_times_ns, token_times_ns[1:], strict=False)):\n        raise ValueError(\"token times must be non-empty and non-decreasing\")\n    if token_times_ns[0] <= 0:\n        raise ValueError(\"the first token comes after the request starts\")\n    first, last = token_times_ns[0], token_times_ns[-1]\n    gaps = [(b - a) / 1e6 for a, b in zip(token_times_ns, token_times_ns[1:], strict=False)]\n    metrics = {\"ttft_ms\": first / 1e6, \"prefill_tok_s\": prompt_tokens / (first / 1e9)}\n    if len(gaps) >= 1 and last > first:\n        deciles = statistics.quantiles(gaps, n=10) if len(gaps) > 1 else [gaps[0]] * 9\n        metrics.update({\"decode_tok_s\": (len(token_times_ns) - 1) / ((last - first) / 1e9),\n                        \"itl_p50_ms\": statistics.median(gaps), \"itl_p90_ms\": deciles[8]})\n    return metrics\n\n\ndef prompt_tokens(seed, count, vocab):\n    \"\"\"A run's random prompt: `count` token ids drawn uniformly from [0, vocab), as mlx_lm.benchmark draws its\n    prompts, by Python's generator seeded with `seed`. The harness draws it once and gives every engine of a\n    comparison the same ids.\"\"\"\n    if count < 1 or vocab < 1:\n        raise ValueError(\"a prompt has at least one token from a non-empty vocabulary\")\n    rng = random.Random(seed)\n    return [rng.randrange(vocab) for _ in range(count)]\n```\n\nAdd type hints to every function parameter and return value that lacks one, and leave everything else unchanged. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-02",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "tools/check_names.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `tools/check_names.py` from my project:\n\n```python\n#!/usr/bin/env python3\n\"\"\"Refuse denylisted terms anywhere in the working copy (standard library only).\n\nThe denylist is one term per line (case-insensitive substring match; lines starting with # are\ncomments). It is held by the maintainers OUTSIDE the working copy, so the terms never enter it; the\ntool refuses a denylist stored inside. Matches are reported by path and line, never by term.\n\nusage:\n  python3 tools/check_names.py --denylist FILE            # every text file, including knowledge/ if present\n  git diff --cached --name-only | python3 tools/check_names.py --denylist FILE --stdin\n\"\"\"\nimport argparse\nimport os\nimport pathlib\nimport sys\n\n# Environments, build products and caches hold third-party or generated files, not the project's own text.\nSKIP_DIRS = {\".git\", \".venv\", \".venv-lock\", \".build\", \".swiftpm\", \"DerivedData\", \"__pycache__\", \".pytest_cache\",\n             \".ruff_cache\"}\n# Recordings and compiled models: machine-generated bundles (a trace captures the whole system).\nBUNDLES = (\".trace\", \".mlpackage\", \".mlmodelc\")\nTEXT_SUFFIXES = {\".md\", \".py\", \".swift\", \".c\", \".h\", \".m\", \".mm\", \".toml\", \".json\", \".yaml\", \".yml\",\n                 \".txt\", \".plist\", \".out\", \".sh\", \".cfg\", \".ini\", \"\"}\n\n\ndef candidates(root, from_stdin):\n    if from_stdin:\n        for line in sys.stdin:\n            rel = line.strip()\n            if rel:\n                yield root / rel\n    else:\n        for dirpath, dirnames, filenames in os.walk(root):\n            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.endswith(BUNDLES))\n            for name in sorted(filenames):\n                yield pathlib.Path(dirpath) / name\n\n\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument(\"--denylist\", required=True, type=pathlib.Path)\n    ap.add_argument(\"--root\", default=pathlib.Path(__file__).resolve().parents[1], type=pathlib.Path)\n    ap.add_argument(\"--stdin\", action=\"store_true\", help=\"read paths (relative to --root) from stdin\")\n    args = ap.parse_args()\n    root, deny = args.root.resolve(), args.denylist.resolve()\n    if root == deny or root in deny.parents:\n        print(\"error: the denylist must live outside the working copy\")\n        return 1\n    terms = [t.strip().lower() for t in deny.read_text(encoding=\"utf-8\").splitlines()\n             if t.strip() and not t.lstrip().startswith(\"#\")]\n    hits, scanned = [], 0\n    for path in candidates(root, args.stdin):\n        if not path.is_file() or path.is_symlink() or path.suffix not in TEXT_SUFFIXES:\n            continue\n        scanned += 1\n        for n, line in enumerate(path.read_text(encoding=\"utf-8\", errors=\"replace\").splitlines(), 1):\n            low = line.lower()\n            if any(term in low for term in terms):\n                hits.append(f\"{path.relative_to(root)}:{n}: denylisted term\")\n    for h in hits:\n        print(\"error:\", h)\n    print(f\"scanned {scanned} files: {len(hits)} denylisted terms\")\n    return 1 if hits else 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n```\n\nRename the function `main` to `run` and update every place that calls it. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-03",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "compiler/soliton/trace/capture.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `compiler/soliton/trace/capture.py` from my project:\n\n```python\n\"\"\"Capture (04-tracing.md): one callable traced with MLX's export callback, as its stream of events. Parameters enter\nas keyword inputs named by their dotted paths, so constants hold only true literals and nothing needs its weights\nloaded; compile is off, so helpers that ran compiled earlier stay plain primitives (EXP-0010); and the default device\nis the GPU, where MLX keeps RMSNorm, RoPE and attention fused (on the CPU they decompose, EXP-0011).\"\"\"\nimport contextlib\nfrom dataclasses import dataclass\nfrom importlib.metadata import version\n\nimport mlx.core as mx\nfrom mlx.utils import tree_flatten, tree_unflatten\n\nfrom . import markers\n\nDEVICES = {\"gpu\": mx.gpu, \"cpu\": mx.cpu}\n\n\n@dataclass\nclass Capture:\n    \"\"\"A trace's events, the device it was captured on and the MLX version that captured it.\"\"\"\n    events: list\n    device: str\n    mlx: str\n\n\n@contextlib.contextmanager\ndef default_device(name):\n    previous = mx.default_device()\n    mx.set_default_device(DEVICES[name])\n    try:\n        yield\n    finally:\n        mx.set_default_device(previous)\n\n\ndef capture(fn, args, params, device=\"gpu\", record=True):\n    \"\"\"The events of fn(*args, **params). With `record`, composite markers record their nodes; without, marked calls\n    run the stock function (a composite's reference, or the unmarked trace).\"\"\"\n    events = []\n    with default_device(device), markers.capture(record):\n        mx.export_function(events.append, fn, *args, **params)\n    return Capture(events, device, version(\"mlx\"))\n\n\ndef run(fn, args, params, device=\"gpu\"):\n    \"\"\"fn(*args, **params) evaluated as it is traced (compile off, markers running the stock function, on `device`): the\n    MLX run a trace's replay must equal bit for bit. Returns its outputs as a list.\"\"\"\n    with default_device(device), markers.capture(record=False):\n        out = fn(*args, **params)\n        out = list(out) if isinstance(out, tuple | list) else [out]\n        mx.eval(out)\n    return out\n\n\ndef with_parameters(module, prefix, fn):\n    \"\"\"fn, taking `module`'s parameters as keyword arguments named by their paths (`prefix` + the module's own dotted\n    path): they are installed for the call and the module's own arrays restored after it.\"\"\"\n    def call(*args, **params):\n        saved = tree_flatten(module.parameters())\n        module.update(tree_unflatten([(path.removeprefix(prefix), a) for path, a in params.items()]))\n        try:\n            return fn(*args)\n        finally:\n            module.update(tree_unflatten(saved))\n    return call\n\n\ndef parameters(module, prefix):\n    \"\"\"The module's parameters by their paths (`prefix` + its own dotted path), as with_parameters takes them.\"\"\"\n    return {prefix + path: a for path, a in tree_flatten(module.parameters())}\n```\n\nAdd a one-line `#` comment above every `def` line that says in a few words what the function does. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-04",
+   "type": "code_copy",
+   "split": "held_out",
+   "mode": "chat",
+   "thinking": false,
+   "source": "harness/soliton_harness/placement/trace.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `harness/soliton_harness/placement/trace.py` from my project:\n\n```python\n\"\"\"Instruments recordings for placement evidence: record with `xctrace`, export tables, read them.\n\n`xctrace export` writes one table per schema as XML. A row's cells follow the schema's columns; a cell either\nholds a value (its text is the raw value and its `fmt` attribute the formatted one) or refers with `ref` to an\nearlier element carrying that `id`. Times are trace-relative nanoseconds; the `time-info` table gives the\n`mach_continuous_time` epoch and timebase that put them on the driver's clock.\n\"\"\"\nimport pathlib\nimport subprocess\nimport tempfile\nimport xml.etree.ElementTree as ET\n\nTABLES = (\"time-info\", \"ane-hw-intervals\", \"metal-gpu-intervals\", \"coreml-os-signpost\")\n\n\nclass TraceError(RuntimeError):\n    \"\"\"A recording or export that `xctrace` could not produce.\"\"\"\n\n\ndef run(argv):\n    proc = subprocess.run([\"xcrun\", \"xctrace\", *map(str, argv)], capture_output=True, text=True)\n    if proc.returncode != 0:\n        raise TraceError(f\"xctrace {argv[0]} failed: {(proc.stderr or proc.stdout).strip()[-400:]}\")\n    return proc.stdout\n\n\ndef record(output, launch, time_limit_s=180):\n    \"\"\"Record `launch` (a command that xctrace starts) with the Core ML template and Points of Interest.\"\"\"\n    out = run([\"record\", \"--template\", \"Core ML\", \"--instrument\", \"Points of Interest\", \"--no-prompt\",\n               \"--time-limit\", f\"{time_limit_s}s\", \"--output\", output, \"--target-stdout\", \"-\", \"--launch\", \"--\",\n               *launch])\n    if not pathlib.Path(output).exists():\n        raise TraceError(f\"xctrace recorded nothing to {output}\")\n    return out\n\n\ndef export(trace, schema):\n    \"\"\"The XML text of one table of the first run in `trace`.\"\"\"\n    with tempfile.TemporaryDirectory() as tmp:\n        path = pathlib.Path(tmp) / f\"{schema}.xml\"\n        run([\"export\", \"--input\", trace, \"--output\", path,\n             \"--xpath\", f'/trace-toc/run[@number=\"1\"]/data/table[@schema=\"{schema}\"]'])\n        return path.read_text(encoding=\"utf-8\")\n\n\ndef parse_table(xml_text):\n    \"\"\"Rows of one exported table, each {column mnemonic: (text, fmt)}, with references resolved.\"\"\"\n    root = ET.fromstring(xml_text)\n    ids = {el.attrib[\"id\"]: el for el in root.iter() if \"id\" in el.attrib}\n    columns = [col.findtext(\"mnemonic\") for col in root.findall(\".//schema/col\")]\n    rows = []\n    for row in root.iter(\"row\"):\n        cells = {}\n        for column, el in zip(columns, row, strict=False):\n            el = ids.get(el.attrib.get(\"ref\"), el)\n            cells[column] = (el.text, el.attrib.get(\"fmt\"))\n        rows.append(cells)\n    return rows\n\n\ndef clock(time_info_rows):\n    \"\"\"A function from trace-relative nanoseconds to nanoseconds on the `mach_continuous_time` clock.\"\"\"\n    row = time_info_rows[0]\n    epoch_ticks = int(row[\"mct-epoch\"][0])\n    numer, denom = (int(x) for x in row[\"timebase-info\"][1].split(\"/\"))\n    return lambda relative_ns: epoch_ticks * numer // denom + int(relative_ns)\n```\n\nAdd type hints to every function signature. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-05",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "compiler/soliton/backends/coreml/package.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `compiler/soliton/backends/coreml/package.py` from my project:\n\n```python\n\"\"\"P11's packaging for Core ML (10-backends.md): one multifunction package per template instance, holding that\ninstance's function from every entry point (`decode`, `prefill`, …), each emitted from the same weights, so the\npackage stores each weight once (coremltools deduplicates identical constants); the package compiles to `.mlmodelc` at\na stable path, where Core ML's specialization cache, keyed by path, survives launches. Each is built beside its path\nand replaces what is there only once it is whole.\"\"\"\nimport contextlib\nimport pathlib\nimport shutil\nimport tempfile\n\nimport coremltools as ct\n\nfrom .emit import EmitError, convert, emit\n\n\ndef _aside(path, suffix):\n    \"\"\"`path`, which must end in `suffix`, and the path it is built at first.\"\"\"\n    path = pathlib.Path(path)\n    if path.suffix != suffix:\n        raise EmitError(f\"{path}: the path must end in {suffix}\")\n    partial = path.with_name(f\"{path.stem}.partial{suffix}\")\n    shutil.rmtree(partial, ignore_errors=True)\n    return path, partial\n\n\ndef _replace(path, partial):\n    \"\"\"`partial` in `path`'s place: the old one moves aside first, so only two renames apart is nothing there.\"\"\"\n    old = path.with_name(f\"{path.stem}.old{path.suffix}\")\n    shutil.rmtree(old, ignore_errors=True)\n    if path.exists():\n        path.rename(old)\n    partial.rename(path)\n    shutil.rmtree(old, ignore_errors=True)\n    return path\n\n\n@contextlib.contextmanager\ndef _temporary_files_in(directory):\n    \"\"\"coremltools' own temporary packages made in `directory`, which goes with them: it removes them only when the\n    process exits (about 40 GB over the 27B's packages).\"\"\"\n    saved, tempfile.tempdir = tempfile.tempdir, str(directory)\n    try:\n        yield\n    finally:\n        tempfile.tempdir = saved\n\n\ndef package(entries, name, weights, path, instance=None, precision=\"fp16\", states=\"mlstate\"):\n    \"\"\"The multifunction package at `path` (….mlpackage) for function `name` (for `instance`): `entries` maps each\n    entry point's name (the function's name in the package) to its lowered module. Returns the path.\"\"\"\n    path, partial = _aside(path, \".mlpackage\")\n    try:\n        with tempfile.TemporaryDirectory() as scratch, _temporary_files_in(scratch):\n            desc = ct.utils.MultiFunctionDescriptor()\n            for entry, module in entries.items():\n                single = pathlib.Path(scratch) / f\"{entry}.mlpackage\"\n                convert(emit(module, name, weights, instance, precision, states), precision, load=False, path=single)\n                desc.add_function(str(single), src_function_name=\"main\", target_function_name=entry)\n            desc.default_function_name = next(iter(entries))\n            ct.utils.save_multifunction(desc, str(partial))\n    except BaseException:\n        shutil.rmtree(partial, ignore_errors=True)\n        raise\n    return _replace(path, partial)\n\n\ndef compile_package(path, destination=None):\n    \"\"\"The package compiled to `.mlmodelc`, at `destination` (….mlmodelc; beside the package by default). Returns its\n    path.\"\"\"\n    path = pathlib.Path(path)\n    destination, partial = _aside(destination or path.with_suffix(\".mlmodelc\"), \".mlmodelc\")\n    try:\n        ct.models.utils.compile_model(str(path), str(partial))\n    except BaseException:\n        shutil.rmtree(partial, ignore_errors=True)\n        raise\n    return _replace(destination, partial)\n```\n\nRename the helper functions `_aside`, `_replace` and `_temporary_files_in` to `_sidecar`, `_swap_in` and `_temp_files`, and update every call. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-06",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "compiler/soliton/authoring/guards.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `compiler/soliton/authoring/guards.py` from my project:\n\n```python\n\"\"\"Config guards (03-model-packages.md): the conditions under which a package refuses a checkpoint. A package\naccounts for every config key that can change the math: keys the MLX definition consumes, keys it ignores safely\n(each with its reason, or the guard that checks it), and nothing else; an MLX definition can ignore a key silently,\nand a checkpoint that changed it would then convert into a different model. A guard sees the config and what the\ncheckpoint holds besides it: its file names and its tensors' headers.\"\"\"\nfrom collections.abc import Callable\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Checkpoint:\n    \"\"\"A checkpoint's file names and its tensors' headers ({name: (safetensors dtype, shape)}; empty without weight\n    files).\"\"\"\n    files: frozenset = frozenset()\n    tensors: dict = field(default_factory=dict)\n\n\n@dataclass\nclass Guard:\n    \"\"\"check(config, checkpoint) returns the problem as a sentence, or None when the checkpoint passes.\"\"\"\n    name: str\n    check: Callable\n\n\nclass GuardError(ValueError):\n    \"\"\"A checkpoint the package refuses; `problems` pairs each failed guard with its reason.\"\"\"\n\n    def __init__(self, family, problems):\n        super().__init__(f\"{family}: the checkpoint fails \"\n                         + \"; \".join(f\"guard {name}: {problem}\" for name, problem in problems))\n        self.family, self.problems = family, problems\n\n\n@dataclass\nclass ConfigKeys:\n    \"\"\"The keys of one level of a config: `consumed` by the MLX definition, `ignored` with why that is safe.\"\"\"\n    consumed: frozenset\n    ignored: dict = field(default_factory=dict)\n\n    def unaccounted(self, section):\n        return sorted(set(section) - self.consumed - set(self.ignored))\n\n\ndef keys_guard(levels_of):\n    \"\"\"config-keys-accounted, over levels_of(config): (prefix, section, ConfigKeys) for each level of the config the\n    MLX definition reads, such as the top level and \"text_config.\".\"\"\"\n    def check(config, checkpoint):\n        unknown = [prefix + k for prefix, section, keys in levels_of(config) for k in keys.unaccounted(section)]\n        return f\"config keys {', '.join(unknown)} are neither consumed nor known to be safe\" if unknown else None\n    return Guard(\"config-keys-accounted\", check)\n\n\ndef record_keys(levels_of, config):\n    \"\"\"The consumed and ignored keys the config has, level prefixes included, for the spec.\"\"\"\n    consumed, ignored = [], []\n    for prefix, section, keys in levels_of(config):\n        consumed += [prefix + k for k in sorted(set(section) & keys.consumed)]\n        ignored += [prefix + k for k in sorted(set(section) & set(keys.ignored))]\n    return {\"consumed\": consumed, \"ignored\": ignored}\n\n\ndef _problem(guard, config, checkpoint):\n    try:\n        return guard.check(config, checkpoint)\n    except KeyError as e:\n        return f\"the config has no {e.args[0]!r}\"\n    except Exception as e:          # a config a guard cannot even read fails it, never crashes the author stage\n        return f\"the guard cannot read the config ({type(e).__name__}: {e})\"\n\n\ndef check_guards(family, guards, config, checkpoint=None):\n    \"\"\"The names of the guards, in order, once all pass; GuardError lists every failure (a key a guard needs and\n    the config lacks is a failure too).\"\"\"\n    checkpoint = checkpoint or Checkpoint()\n    problems = [(g.name, problem) for g in guards if (problem := _problem(g, config, checkpoint))]\n    if problems:\n        raise GuardError(family, problems)\n    return [g.name for g in guards]\n```\n\nAdd a module-level `__all__` that lists the public names, placed right after the imports. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-07",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "compiler/soliton/lower/precision.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `compiler/soliton/lower/precision.py` from my project:\n\n```python\n\"\"\"P4 `numerics`, the device's precision (05-ir-and-passes.md; ADR-032): after P10 the functions a step program calls\nrun on the Neural Engine, so they compute in fp16: every float value, state, port and constant they hold becomes fp16,\ntheir casts between float dtypes go, and each is one `ne` region. In the programs, the host ops whose results a call\nreads emit fp16, and every float state is fp16; each program is one `host` region. A device function that holds\nanything but `ne.*` ops is refused, naming the ops.\n\nCalibration's part of P4 (residual-range checks, scales that keep fast-decaying heads out of fp16's subnormal band,\nADR-026) is to come. The check is a budget: the interpreter rounding every value to its declared dtype, fp16 with\nsubnormals flushed as the Neural Engine flushes them, against the float32 module.\"\"\"\nimport dataclasses\n\nfrom soliton import ir\n\nfrom .rewrite import stamp, substitute\n\nPASS = \"P4\"\nFLOATS = frozenset({\"fp32\", \"bf16\", \"fp16\"})\nCASTS = frozenset({\"soliton.cast\", \"mlx.AsType\"})\n\n\ndef _fp16(v):\n    return v if v.dtype not in FLOATS or v.dtype == \"fp16\" else ir.Value(v.id, v.shape, \"fp16\", v.layout, v.role,\n                                                                          v.const)\n\n\ndef device(f):\n    \"\"\"f in fp16, its float casts gone, as one `ne` region; ValueError for ops the Neural Engine cannot run.\"\"\"\n    values = {v.id: v for v in f.values}\n    replaced, ops = {}, []\n    for op in f.ops:\n        if op.kind in CASTS and values[op.operands[0]].dtype in FLOATS and op.attrs.get(\"dtype\") in FLOATS:\n            replaced[op.results[0]] = op.operands[0]\n        else:\n            ops.append(op)\n    left = sorted({op.kind for op in ops if not op.kind.startswith(\"ne.\")})\n    if left:\n        raise ValueError(f\"{f.name}: the Neural Engine runs only ne.* ops; {', '.join(left)} remain\")\n    g = substitute(ir.Function(f.name, f.entry, f.args, f.results, f.states, [_fp16(v) for v in f.values], ops), ops,\n                   replaced)\n    return ir.Function(g.name, g.entry, g.args, g.results, g.states, g.values, [stamp(op, PASS) for op in g.ops],\n                       [ir.Region(\"ne\", [op.id for op in g.ops])])\n\n\ndef program(f, callees):\n    \"\"\"A step program with fp16 host inputs and states, its call ports as its callees', as one `host` region.\"\"\"\n    values = f.value_map()\n    feeds = {o for op in f.ops if op.kind == \"host.predict\" for o in op.operands}\n    states = {p.value for p in (*f.args, *f.results) if p.state is not None}\n    hidden = {p.value for p in (*f.args, *f.results) if p.role in (\"hidden\", \"hidden_out\")}\n    to16 = set()\n    ops = []\n    for op in f.ops:\n        if op.kind == \"host.predict\":\n            callee = callees[op.attrs[\"function\"]]\n            cv = callee.value_map()\n            to16.update(r for r, q in zip(op.results, callee.results, strict=True) if cv[q.value].dtype == \"fp16\")\n            ops.append(op)\n            continue\n        if op.kind.startswith(\"host.\") and set(op.results) & (feeds | states):    # it feeds a call, or is a state\n            to16.update(r for r in op.results if values[r].dtype in FLOATS)\n            if op.attrs.get(\"dtype\") in FLOATS:\n                op = ir.Op(op.id, op.kind, op.operands, op.results, {**op.attrs, \"dtype\": \"fp16\"}, op.provenance)\n        ops.append(stamp(op, PASS))\n    to16 |= {v for v in feeds | states | hidden if values[v].dtype in FLOATS}\n    out = [_fp16(v) if v.id in to16 else v for v in f.values]\n    return ir.Function(f.name, f.entry, f.args, f.results, f.states, out, ops,\n                       [ir.Region(\"host\", [op.id for op in ops], \"the step program: host work and calls\")])\n\n\ndef run(module):\n    \"\"\"P4's device precision over a partitioned module (P10): its called functions in fp16 on the Neural Engine, its\n    programs on the host, every float state in fp16.\"\"\"\n    called = {op.attrs[\"function\"] for f in module.functions for op in f.ops if op.kind == \"host.predict\"}\n    if not called:\n        raise ValueError(\"the device's precision follows the partition: run P10 first\")\n    callees = {f.name: device(f) for f in module.functions if f.name in called}\n    functions = [callees.get(f.name) or (program(f, callees) if any(op.kind == \"host.predict\" for op in f.ops) else f)\n                 for f in module.functions]\n    states = [dataclasses.replace(s, dtype=\"fp16\" if s.dtype in FLOATS else s.dtype) for s in module.states]\n    return ir.Module(module.stage, module.metadata, functions, module.weights, states, module.templates)\n```\n\nRename every variable called `op` to `node`. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-08",
+   "type": "code_copy",
+   "split": "held_out",
+   "mode": "chat",
+   "thinking": false,
+   "source": "tools/check_trust_policy.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `tools/check_trust_policy.py` from my project:\n\n```python\n#!/usr/bin/env python3\n\"\"\"Fail when a protected file changed without maintainer approval (standard library only).\n\nProtected: the task contracts (`tasks/**`), the evaluation oracles (`harness/soliton_harness/eval/**`)\nand this check. `tools/trust-policy.lock` records the SHA-256 of every protected file; an added,\nremoved or modified file fails the check. A maintainer approves a change by re-recording the hashes\nwith --approve, which shows in review as a change to the lock.\n\nusage:\n  python3 tools/check_trust_policy.py [--root DIR]\n  python3 tools/check_trust_policy.py --approve --maintainer NAME [--root DIR]\n\"\"\"\nimport argparse\nimport datetime\nimport hashlib\nimport json\nimport pathlib\nimport sys\n\nPROTECTED_DIRS = (\"tasks\", \"harness/soliton_harness/eval\")\nPROTECTED_FILES = (\"tools/check_trust_policy.py\",)\nLOCK = \"tools/trust-policy.lock\"\nIGNORED_PARTS = {\"__pycache__\", \".DS_Store\"}\nRULE = \"implementers never edit task contracts, oracle code or gate thresholds\"\n\n\ndef protected(root):\n    files = [root / f for f in PROTECTED_FILES if (root / f).is_file()]\n    for d in PROTECTED_DIRS:\n        if (root / d).is_dir():\n            files += [p for p in (root / d).rglob(\"*\") if p.is_file() and p.suffix != \".pyc\"\n                      and not IGNORED_PARTS & set(p.relative_to(root).parts)]\n    return {p.relative_to(root).as_posix(): \"sha256:\" + hashlib.sha256(p.read_bytes()).hexdigest()\n            for p in sorted(files)}\n\n\ndef changes(old, new):\n    out = []\n    for path in sorted(set(old) | set(new)):\n        if path not in new:\n            out.append(f\"{path}: protected file removed\")\n        elif path not in old:\n            out.append(f\"{path}: protected file added\")\n        elif old[path] != new[path]:\n            out.append(f\"{path}: protected file modified\")\n    return out\n\n\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument(\"--root\", default=pathlib.Path(__file__).resolve().parents[1], type=pathlib.Path)\n    ap.add_argument(\"--approve\", action=\"store_true\", help=\"record the current protected files (maintainers only)\")\n    ap.add_argument(\"--maintainer\", help=\"who approves; required with --approve\")\n    args = ap.parse_args()\n    root = args.root.resolve()\n    lock_path, current = root / LOCK, protected(root)\n    previous = json.loads(lock_path.read_text(encoding=\"utf-8\")) if lock_path.exists() else None\n\n    if args.approve:\n        if not args.maintainer:\n            ap.error(\"--approve needs --maintainer NAME\")\n        approved = changes(previous[\"files\"] if previous else {}, current)\n        lock = {\"format\": \"soliton-trust-lock\", \"format_version\": 1, \"approved_by\": args.maintainer,\n                \"approved_on\": datetime.date.today().isoformat(), \"files\": current}\n        lock_path.write_text(json.dumps(lock, indent=2) + \"\\n\", encoding=\"utf-8\")\n        print(f\"recorded {len(current)} protected files in {LOCK}; approved {len(approved)} changes as \"\n              f\"{args.maintainer}\")\n        for c in approved:\n            print(\"  \", c)\n        return 0\n\n    if previous is None:\n        print(f\"error: {LOCK} is missing. Fix: a maintainer records the protected files with --approve\")\n        return 1\n    found = changes(previous[\"files\"], current)\n    for c in found:\n        print(f\"error: {c} ({RULE}). Fix: restore it, or ask a maintainer to approve the change with \"\n              \"`python3 tools/check_trust_policy.py --approve --maintainer NAME`\")\n    print(f\"checked {len(current)} protected files against {LOCK} (approved by {previous['approved_by']} on \"\n          f\"{previous['approved_on']}): {len(found)} unapproved changes\")\n    return 1 if found else 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n```\n\nReplace each `print(...)` call with a call to a module-level `logging` logger (`info` for normal output, `error` for errors), and configure logging at the start of `main`. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-09",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "compiler/soliton/backends/coreml/build.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `compiler/soliton/backends/coreml/build.py` from my project:\n\n```python\n\"\"\"P11's output for a workspace (02-workflow.md, 12-bundle.md): from the lowered modules, `lowered/coreml/` holds one\nmultifunction package per segment instance, `sb<NN>.mlpackage`, with that instance's function from every stack module\n(`decode_t8192`, `prefill_t8192`: the entry point and its KV capacity), and one per head shard, `head_<NN>.mlpackage`\n(`head`); each compiled to `compiled/<package>.mlmodelc`, a path that stays put across launches, as Core ML's\nspecialization cache, keyed by path, needs; and `functions.json`: each module's calls in its step program's order, and\neach package's functions with the IR function and instance that run them and the model's port names: its inputs,\noutputs and Core ML states apart, and every argument's and result's name in the function's order; and the\ncalibration statistics that palettized weights were weighted by.\"\"\"\nimport json\nimport pathlib\n\nfrom .emit import EmitError, names, output_names, ports\nfrom .package import compile_package, package\n\nFORMAT = \"soliton-coreml-functions\"\n\n\ndef function_name(module):\n    \"\"\"A module's function name in its packages: its entry point, and its KV capacity when it has one.\"\"\"\n    trace = module.metadata.get(\"trace\", {})\n    return trace[\"entry\"] + (f\"_t{trace['capacity']}\" if trace.get(\"capacity\") is not None else \"\")\n\n\ndef package_name(function, instance):\n    \"\"\"The package of a step program's call: `sb<NN>` for segment instance NN, `head_<NN>` for head shard NN.\"\"\"\n    if instance is not None and instance.removeprefix(\"segment\").isdigit():\n        return f\"sb{int(instance.removeprefix('segment')):02d}\"\n    if instance is None and function.rpartition(\"_shard_\")[2].isdigit():\n        return f\"head_{int(function.rpartition('_shard_')[2]):02d}\"\n    raise EmitError(f\"a call of {function} ({instance}) is neither a segment instance nor a head shard\")\n\n\ndef needed(module, name, instance):\n    \"\"\"The ids of the weights function `name` reads when it runs as `instance`.\"\"\"\n    rebind = module.rebinding(name, instance) if instance is not None else {}\n    return {rebind.get(v.weight, v.weight) for v in module.function(name).values if v.weight is not None}\n\n\ndef plan(modules):\n    \"\"\"({package: {function name: (module file, IR function, instance)}}, {module file: [(package, function name)]})\n    for the lowered modules (by file name), each module's calls in its step program's order.\"\"\"\n    packages, calls = {}, {}\n    for file, module in modules.items():\n        fname, calls[file] = function_name(module), []\n        for op in module.functions[0].ops:\n            if op.kind != \"host.predict\":\n                continue\n            fn, instance = op.attrs[\"function\"], op.attrs.get(\"instance\")\n            pkg = package_name(fn, instance)\n            here = packages.setdefault(pkg, {})\n            if here.setdefault(fname, (file, fn, instance)) != (file, fn, instance):\n                raise EmitError(f\"package {pkg} would hold two functions named {fname} ({here[fname][0]}, {file})\")\n            if here[fname][1:] != next(iter(here.values()))[1:]:\n                raise EmitError(f\"package {pkg} would hold {fn} ({instance}) beside {next(iter(here.values()))[1]}; \"\n                                \"a package holds one segment instance or one head shard\")\n            calls[file].append((pkg, fname))\n    return packages, calls\n\n\ndef build(modules, out, bind, precision=\"fp16\", states=\"mlstate\", log=print, calibration=None):\n    \"\"\"Writes the back end's output at `out` (a new directory) for the lowered modules (by file name); `bind(module,\n    weight ids)` gives those weights' data in the module's encodings (P5.bind), one package's at a time. `calibration`\n    records the statistics palettized weights were weighted by (None: none). Returns the index written as\n    functions.json.\"\"\"\n    out = pathlib.Path(out)\n    packages, calls = plan(modules)\n    index = {\"format\": FORMAT, \"format_version\": 1, \"precision\": precision, \"states\": states,\n             \"calibration\": calibration, \"packages\": {},\n             \"calls\": {file: [{\"package\": p, \"function\": f} for p, f in c] for file, c in calls.items()}}\n    (out / \"compiled\").mkdir(parents=True)\n    for pkg, functions in sorted(packages.items()):\n        entries, weights, described = {}, {}, {}\n        for fname, (file, fn, instance) in functions.items():\n            module = modules[file]\n            weights.update(bind(module, needed(module, fn, instance)))\n            entries[fname] = module\n            f = module.function(fn)\n            described[fname] = {\"module\": file, \"function\": fn, \"instance\": instance, **ports(module, fn, states),\n                                \"args\": names(f.args), \"results\": output_names(f)}\n        path = package(entries, fn, weights, out / f\"{pkg}.mlpackage\", instance, precision, states)\n        compile_package(path, out / \"compiled\" / f\"{pkg}.mlmodelc\")\n        index[\"packages\"][pkg] = {\"package\": f\"{pkg}.mlpackage\", \"compiled\": f\"compiled/{pkg}.mlmodelc\",\n                                  \"functions\": described}\n        log(f\"{pkg}: {', '.join(functions)}\")\n    (out / \"functions.json\").write_text(json.dumps(index, indent=2) + \"\\n\")\n    return index\n```\n\nAdd type hints to every function signature. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-10",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "compiler/soliton/lower/numerics.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `compiler/soliton/lower/numerics.py` from my project:\n\n```python\n\"\"\"P4 `numerics` (05-ir-and-passes.md; ADR-026): rewrites that keep a function's values in fp16's normal range before it\nis lowered, without changing what it computes.\n\nA Gated DeltaNet recurrence whose output feeds nothing but a gated RMSNorm (through moves) takes its v times a power\nof two c, 2^8 unless asked otherwise, and the norm's ε times c². The recurrence is linear in (v, state), so its output\nand its next state scale by c, and the norm returns the same values; the recurrent state then holds c·S, which its\nStateDecl records as its `scale`, for every block of the template. A recurrence whose state another op reads, before or\nafter, keeps its scale of 1. The Neural Engine flushes fp16 subnormals (below 2^-14) to zero, where fast-decaying heads'\nstates and outputs otherwise sit (EXP-0017, EXP-0021). Powers of two scale exactly, so the check is exact, the states\ncompared through c.\"\"\"\nimport dataclasses\n\nfrom soliton import ir\n\nfrom .rewrite import Graph, consistent, stamp, substitute\n\nPASS = \"P4\"\nV_SCALE = 2.0 ** 8\nMOVES = frozenset({\"mlx.Reshape\", \"mlx.Transpose\", \"mlx.Flatten\", \"mlx.Unflatten\", \"mlx.ExpandDims\", \"mlx.Squeeze\"})\n\n\ndef _norm_of(g, v):\n    \"\"\"The gated RMSNorm that takes v as its input through moves alone, each value read once; None otherwise.\"\"\"\n    while True:\n        readers = g.readers.get(v, [])\n        if len(readers) != 1 or v in {p.value for p in g.f.results}:\n            return None\n        op = readers[0]\n        if op.kind == \"soliton.gated_rms_norm\" and op.operands[0] == v:\n            return op\n        if op.kind not in MOVES:\n            return None\n        v = op.results[0]\n\n\ndef _state_alone(g, op):\n    \"\"\"Whether op's state argument is read by op alone, and its next state by nothing but the result that writes it.\"\"\"\n    state, nxt = op.operands[7], op.results[1]\n    name = next((p.state for p in g.f.args if p.value == state and p.state is not None), None)\n    return name is not None and g.readers.get(state) == [op] and not g.readers.get(nxt) and \\\n        [p.state for p in g.f.results if p.value == nxt] == [name]\n\n\ndef run_function(f, scale):\n    \"\"\"f rewritten, and the state names (its ports') that now hold scale times their state.\"\"\"\n    g = Graph(f)\n    values, ops, norms, states = list(f.values), [], {}, []\n    for op in f.ops:\n        if op.kind == \"soliton.gated_delta\" and scale != 1.0 and _state_alone(g, op):\n            norm = _norm_of(g, op.results[0])\n            if norm is not None:\n                states.append(next(p.state for p in f.args if p.value == op.operands[7]))\n                v = g.values[op.operands[2]]\n                c = ir.Value(f\"{op.id}:v_scale\", (), v.dtype, const={\"inline\": scale})\n                scaled = ir.Value(f\"{op.id}:v_scaled\", tuple(v.shape), v.dtype, v.layout)\n                values += [c, scaled]\n                ops.append(stamp(ir.Op(f\"{op.id}:v_scale.op\", \"mlx.Multiply\", [v.id, c.id], [scaled.id], {},\n                                       {\"params\": [], \"passes\": []}), PASS))\n                operands = list(op.operands)\n                operands[2] = scaled.id\n                op = stamp(ir.Op(op.id, op.kind, operands, op.results, op.attrs, op.provenance, op.composite), PASS)\n                norms[norm.id] = scale * scale\n        elif op.id in norms:\n            attrs = {**op.attrs, \"eps\": op.attrs[\"eps\"] * norms[op.id]}\n            op = stamp(ir.Op(op.id, op.kind, op.operands, op.results, attrs, op.provenance, op.composite), PASS)\n        ops.append(op)\n    return substitute(ir.Function(f.name, f.entry, f.args, f.results, f.states, values, ops, f.regions), ops,\n                      {}), states\n\n\ndef run(module, v_scale=V_SCALE):\n    \"\"\"P4 over every function of the module but the composites' reference functions; the scaled states, for each\n    instance of a template, record the scale.\"\"\"\n    references = {op.composite[\"reference\"] for f in module.functions for op in f.ops if op.composite}\n    functions, scales = [], {}\n    for f in module.functions:\n        if f.name in references:\n            functions.append(f)\n            continue\n        g, scaled = run_function(f, v_scale)\n        functions.append(g)\n        template = next((t for t in module.templates if t.function == f.name), None)\n        blocks = [i.name.removeprefix(\"layer\") for i in template.instances] if template else [None]\n        for state in scaled:\n            base = state.split(\"[\")[0]\n            scales.update({state if j is None else f\"{base}[{j}]\": v_scale for j in blocks})\n    out = consistent(module, functions)\n    out.states = [dataclasses.replace(s, scale=s.scale * scales.get(s.name, 1.0)) for s in out.states]\n    return out\n```\n\nAdd a short `#` comment before each block of code that explains what the block does. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-11",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "harness/soliton_harness/eval/refs.py@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `harness/soliton_harness/eval/refs.py` from my project:\n\n```python\n\"\"\"The reference cache behind `soliton eval refs`.\n\nAn entry holds what reference mode (reference.py) measured on a pinned prompt set (prompts.py). It is keyed by\n(checkpoint hash, MLX version, mode, dataset revision, protocol hash) as ADR-019 requires. It lives in\n<store>/refs/<id>/ as meta.json (key, settings, versions and, per prompt, the tokens, the evaluated positions,\nthe greedy continuation and its margins) and logprobs.npy (fp16, prompts x positions x vocabulary). An entry\nis built in a folder of its own and renamed into place once complete, so a failed build leaves nothing.\nSuperblock boundary hidden states join when model packages define superblocks (M1).\n\"\"\"\nimport hashlib\nimport importlib.metadata\nimport json\nimport os\nimport pathlib\nimport shutil\nimport subprocess\nimport sys\n\nfrom .. import checkpoints\nfrom . import prompts, reference\n\nFORMAT = \"soliton-refs\"\nTIMEOUT_S = 4 * 3600\n\n\nclass RefsError(RuntimeError):\n    \"\"\"A reference entry that could not be built or read.\"\"\"\n\n\ndef sha256(value):\n    return \"sha256:\" + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()\n\n\ndef protocol(positions):\n    return {\"teacher_forced\": {\"positions\": positions, \"from\": \"the end of each prompt\"},\n            \"continuation\": {\"tokens\": reference.CONTINUATION, \"sampling\": \"greedy\"},\n            \"logprobs\": \"float16\", \"tokenization\": \"tokenizer.encode, no chat template\"}\n\n\ndef key(digest, prompt_set, positions):\n    \"\"\"An entry's cache key and the id derived from it.\"\"\"\n    entry_key = {\"checkpoint_hash\": digest, \"mlx\": importlib.metadata.version(\"mlx\"), \"mode\": reference.MODE,\n                 \"dataset\": prompts.revision(prompt_set), \"protocol\": sha256(protocol(positions))}\n    return entry_key, sha256(entry_key)[len(\"sha256:\"):][:16]\n\n\ndef run_reference(argv, timeout_s=TIMEOUT_S):\n    \"\"\"Run reference mode in its own process with TF32 off; its progress goes to stderr.\"\"\"\n    proc = subprocess.run(argv, env={**os.environ, \"MLX_ENABLE_TF32\": \"0\"}, timeout=timeout_s)\n    if proc.returncode:\n        raise RefsError(f\"the reference process exited with status {proc.returncode}\")\n\n\ndef refs(checkpoint, *, revision=None, prompt_set=\"v1\", positions=32, root=\"harness/results\",\n         runner=run_reference):\n    \"\"\"The reference entry of a checkpoint, built unless cached; returns (folder, meta, built).\"\"\"\n    path = checkpoints.resolve(checkpoint, revision)\n    entry_key, entry_id = key(checkpoints.content_hash(path), prompt_set, positions)\n    folder = pathlib.Path(root) / \"refs\" / entry_id\n    if (folder / \"meta.json\").exists():\n        meta = json.loads((folder / \"meta.json\").read_text(encoding=\"utf-8\"))\n        if meta.get(\"key\") != entry_key:\n            raise RefsError(f\"{folder} holds an entry with another key\")\n        return folder, meta, False\n    building = folder.with_name(f\".building-{entry_id}-{os.getpid()}\")\n    building.mkdir(parents=True)\n    try:\n        runner([sys.executable, \"-m\", \"soliton_harness.eval.reference\", \"--checkpoint\", str(path),\n                \"--prompts\", prompt_set, \"--positions\", str(positions), \"--out\", str(building)])\n        build = json.loads((building / \"build.json\").read_text(encoding=\"utf-8\"))\n        if build[\"versions\"][\"mlx\"] != entry_key[\"mlx\"]:\n            raise RefsError(f\"the reference process ran MLX {build['versions']['mlx']}, not {entry_key['mlx']}\")\n        meta = {\"format\": FORMAT, \"format_version\": 1, \"id\": entry_id, \"key\": entry_key,\n                \"checkpoint\": {\"name\": str(checkpoint), \"revision\": revision}, **build}\n        (building / \"meta.json\").write_text(json.dumps(meta) + \"\\n\", encoding=\"utf-8\")\n        (building / \"build.json\").unlink()\n        building.rename(folder)\n    except BaseException:\n        shutil.rmtree(building, ignore_errors=True)\n        raise\n    return folder, meta, True\n\n\ndef run_command(args):\n    if args.positions < 1:\n        print(\"error: --positions must be at least 1\")\n        return 2\n    print(f\"eval refs {args.checkpoint}: prompt set {args.prompts}, {args.positions} positions per prompt\")\n    try:\n        folder, meta, built = refs(args.checkpoint, revision=args.revision, prompt_set=args.prompts,\n                                   positions=args.positions, root=args.store)\n    except (RefsError, subprocess.TimeoutExpired, OSError) as exc:\n        print(f\"error: {exc}\")\n        return 1\n    settings = meta[\"settings\"]\n    print(f\"{'built' if built else 'cached'}: {folder} ({len(meta['prompts'])} prompts, {settings['device']}, \"\n          f\"{settings['activations']} activations, matmul check {settings['tf32']['matmul_error']:.1e})\")\n    return 0\n```\n\nAdd a docstring to every function that does not have one. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-12",
+   "type": "code_copy",
+   "split": "held_out",
+   "mode": "chat",
+   "thinking": false,
+   "source": "harness/driver/Sources/SolitonBenchCore/PredictionRun.swift@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `harness/driver/Sources/SolitonBenchCore/PredictionRun.swift` from my project:\n\n```swift\nimport CoreML\nimport Darwin\nimport Foundation\nimport os\n\n/// One diagnostic prediction run: the start and end of every call on the `mach_continuous_time` clock,\n/// so that Instruments' hardware intervals can be attributed to calls.\npublic struct CallLog: Codable, Sendable {\n    public let displayName: String\n    public let computeUnits: String\n    public let processID: Int32\n    public let timebaseNumer: UInt32\n    public let timebaseDenom: UInt32\n    /// [start, end] of the model load, in clock ticks.\n    public let load: [UInt64]\n    /// [start, end] of each prediction, in clock ticks.\n    public let calls: [[UInt64]]\n\n    enum CodingKeys: String, CodingKey {\n        case displayName = \"display_name\"\n        case computeUnits = \"compute_units\"\n        case processID = \"pid\"\n        case timebaseNumer = \"timebase_numer\"\n        case timebaseDenom = \"timebase_denom\"\n        case load, calls\n    }\n}\n\npublic enum PredictionRunError: Error, CustomStringConvertible {\n    case unknownComputeUnits(String)\n    case unsupportedInput(String)\n\n    public var description: String {\n        switch self {\n        case .unknownComputeUnits(let name): \"unknown compute units \\(name)\"\n        case .unsupportedInput(let name): \"input \\(name) is not a multi-array\"\n        }\n    }\n}\n\npublic enum PredictionRun {\n    public static let computeUnits: [String: MLComputeUnits] = [\n        \"cpuAndNeuralEngine\": .cpuAndNeuralEngine, \"cpuAndGPU\": .cpuAndGPU, \"cpuOnly\": .cpuOnly,\n    ]\n\n    /// Loads a compiled model (or one function of a multifunction model) under `displayName` and runs `iterations`\n    /// signposted predictions on zero inputs, with a fresh state when the model has states.\n    public static func run(compiledModel url: URL, units: String, displayName: String, iterations: Int,\n                           functionName: String? = nil) throws -> CallLog {\n        guard let computeUnits = computeUnits[units] else { throw PredictionRunError.unknownComputeUnits(units) }\n        var timebase = mach_timebase_info_data_t()\n        mach_timebase_info(&timebase)\n        let signposter = OSSignposter(subsystem: \"dev.soliton.harness\", category: .pointsOfInterest)\n        let configuration = MLModelConfiguration()\n        configuration.computeUnits = computeUnits\n        configuration.modelDisplayName = displayName\n        configuration.functionName = functionName\n\n        let loadStart = mach_continuous_time()\n        let model = try MLModel(contentsOf: url, configuration: configuration)\n        let loadEnd = mach_continuous_time()\n        let inputs = try zeroInputs(for: model.modelDescription)\n        let state = model.modelDescription.stateDescriptionsByName.isEmpty ? nil : model.makeState()\n\n        var calls: [[UInt64]] = []\n        calls.reserveCapacity(iterations)\n        for _ in 0..<iterations {\n            let start = mach_continuous_time()\n            let interval = signposter.beginInterval(\"predict\", id: signposter.makeSignpostID())\n            if let state {\n                _ = try model.prediction(from: inputs, using: state)\n            } else {\n                _ = try model.prediction(from: inputs)\n            }\n            signposter.endInterval(\"predict\", interval)\n            calls.append([start, mach_continuous_time()])\n        }\n        return CallLog(displayName: displayName, computeUnits: units, processID: ProcessInfo.processInfo.processIdentifier,\n                       timebaseNumer: timebase.numer, timebaseDenom: timebase.denom, load: [loadStart, loadEnd],\n                       calls: calls)\n    }\n\n    static func zeroInputs(for description: MLModelDescription) throws -> MLFeatureProvider {\n        var features: [String: MLFeatureValue] = [:]\n        for (name, input) in description.inputDescriptionsByName {\n            guard let constraint = input.multiArrayConstraint else { throw PredictionRunError.unsupportedInput(name) }\n            let array = try MLMultiArray(shape: constraint.shape, dataType: constraint.dataType)\n            array.withUnsafeMutableBytes { bytes, _ in\n                _ = bytes.initializeMemory(as: UInt8.self, repeating: 0)\n            }\n            features[name] = MLFeatureValue(multiArray: array)\n        }\n        return try MLDictionaryFeatureProvider(dictionary: features)\n    }\n}\n```\n\nRename the enum `PredictionRun` to `PredictionSession` and `PredictionRunError` to `PredictionSessionError` everywhere. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-13",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "harness/driver/Sources/SolitonBenchCore/Residency.swift@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `harness/driver/Sources/SolitonBenchCore/Residency.swift` from my project:\n\n```swift\nimport CoreML\nimport Darwin\nimport Foundation\n\n/// One reading of a residency run: the host's wired memory and this process's physical footprint.\npublic struct ResidencyStep: Codable, Sendable {\n    /// `baseline`, `load` (after loading `function`) or `predict` (after its first prediction).\n    public let event: String\n    public let function: String?\n    public let wiredBytes: UInt64\n    public let footprintBytes: UInt64\n    /// Duration of the load or the prediction.\n    public let seconds: Double\n\n    enum CodingKeys: String, CodingKey {\n        case event, function, seconds\n        case wiredBytes = \"wired_bytes\"\n        case footprintBytes = \"footprint_bytes\"\n    }\n}\n\n/// Weight residency across the functions of one compiled model: load them one after another, keep every one\n/// loaded, and read wired memory before any load, after each load and after each first prediction.\npublic enum Residency {\n    /// Wired memory on the host (`host_statistics64` wire count), which includes Neural Engine allocations that a\n    /// process's own footprint does not show.\n    public static func wiredBytes() -> UInt64 {\n        var stats = vm_statistics64_data_t()\n        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)\n        let result = withUnsafeMutablePointer(to: &stats) {\n            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {\n                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)\n            }\n        }\n        return result == KERN_SUCCESS ? UInt64(stats.wire_count) * UInt64(getpagesize()) : 0\n    }\n\n    /// This process's physical footprint (`task_info`, `TASK_VM_INFO`).\n    public static func footprintBytes() -> UInt64 {\n        vmInfo().map { $0.phys_footprint } ?? 0\n    }\n\n    /// This process's peak physical footprint (`ledger_phys_footprint_peak` of `TASK_VM_INFO`), which `footprint`\n    /// reports as `phys_footprint_peak`; 0 if the kernel does not report it.\n    public static func peakFootprintBytes() -> UInt64 {\n        vmInfo().map { UInt64(max($0.ledger_phys_footprint_peak, 0)) } ?? 0\n    }\n\n    static func vmInfo() -> task_vm_info_data_t? {\n        var info = task_vm_info_data_t()\n        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)\n        let result = withUnsafeMutablePointer(to: &info) {\n            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {\n                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)\n            }\n        }\n        return result == KERN_SUCCESS ? info : nil\n    }\n\n    static func reading(_ event: String, _ function: String?, seconds: Double) -> ResidencyStep {\n        ResidencyStep(event: event, function: function, wiredBytes: wiredBytes(), footprintBytes: footprintBytes(),\n                      seconds: seconds)\n    }\n\n    /// Loads each named function of `url` in order (keeping all of them loaded) and runs one prediction on zero\n    /// inputs after each load, waiting `settle` seconds before every reading.\n    public static func run(compiledModel url: URL, functions: [String], units: String,\n                           settle: TimeInterval) throws -> [ResidencyStep] {\n        guard let computeUnits = PredictionRun.computeUnits[units] else {\n            throw PredictionRunError.unknownComputeUnits(units)\n        }\n        Thread.sleep(forTimeInterval: settle)\n        var steps = [reading(\"baseline\", nil, seconds: 0)]\n        var loaded: [MLModel] = []\n        for function in functions {\n            let configuration = MLModelConfiguration()\n            configuration.computeUnits = computeUnits\n            configuration.functionName = function\n            var start = Date()\n            let model = try MLModel(contentsOf: url, configuration: configuration)\n            let loadSeconds = Date().timeIntervalSince(start)\n            Thread.sleep(forTimeInterval: settle)\n            steps.append(reading(\"load\", function, seconds: loadSeconds))\n            let inputs = try PredictionRun.zeroInputs(for: model.modelDescription)\n            start = Date()\n            if model.modelDescription.stateDescriptionsByName.isEmpty {\n                _ = try model.prediction(from: inputs)\n            } else {\n                _ = try model.prediction(from: inputs, using: model.makeState())\n            }\n            let predictSeconds = Date().timeIntervalSince(start)\n            Thread.sleep(forTimeInterval: settle)\n            steps.append(reading(\"predict\", function, seconds: predictSeconds))\n            loaded.append(model)\n        }\n        withExtendedLifetime(loaded) {}\n        return steps\n    }\n}\n```\n\nAdd a `///` documentation comment above every public declaration that does not have one. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-14",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "runtime/Sources/SolitonRuntime/Sampler.swift@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `runtime/Sources/SolitonRuntime/Sampler.swift` from my project:\n\n```swift\nimport Foundation\n\n/// How a sampler draws: greedy at temperature 0, else the logits over the temperature, the `topK` most likely\n/// (0: all), then the smallest set whose probability reaches `topP`, as the prototype's sampler.\npublic struct SamplingParams: Sendable, Equatable {\n    public var temperature: Float\n    public var topP: Float\n    public var topK: Int\n    public var seed: UInt64\n\n    public init(temperature: Float = 0, topP: Float = 1, topK: Int = 0, seed: UInt64 = 0) {\n        self.temperature = temperature\n        self.topP = topP\n        self.topK = topK\n        self.seed = seed\n    }\n\n    public static let greedy = SamplingParams()\n\n    public var isGreedy: Bool { temperature <= 0 }\n}\n\n/// A session's sampler (11-runtime.md): greedy as NumPy's `argmax` picks, or a seeded draw. The random stream is\n/// SplitMix64, not NumPy's: sampled tokens follow the prototype's distribution, not its draws.\npublic final class Sampler {\n    public let params: SamplingParams\n    var stream: SplitMix64\n\n    public init(_ params: SamplingParams = .greedy) {\n        self.params = params\n        stream = SplitMix64(state: params.seed)\n    }\n\n    /// The stream back at its seed, as a new sampler's.\n    public func reseed() { stream = SplitMix64(state: params.seed) }\n\n    public func draw(_ logits: UnsafeBufferPointer<Float>) -> Int32 {\n        draw(logits, params)\n    }\n\n    /// A token of `logits` drawn with `params` from this sampler's stream.\n    public func draw(_ logits: UnsafeBufferPointer<Float>, _ params: SamplingParams) -> Int32 {\n        if params.isGreedy || logits.count < 2 { return Sampler.argmax(logits) }\n        let order = Sampler.top(logits, params.topK > 0 ? min(params.topK, logits.count) : logits.count)\n        guard let first = order.first else { return Sampler.argmax(logits) }\n        let peak = Double(logits[first]), temperature = Double(max(params.temperature, 1e-6))\n        var p = order.map { Foundation.exp((Double(logits[$0]) - peak) / temperature) }\n        let total = p.reduce(0, +)\n        // An infinite peak (an fp16 head's overflow) or logits all -inf give no distribution: draw as greedy picks.\n        guard total.isFinite && total > 0 else { return Sampler.argmax(logits) }\n        p = p.map { $0 / total }\n        var cumulative = 0.0, keep = p.count\n        for (i, q) in p.enumerated() {\n            cumulative += q\n            if cumulative >= Double(params.topP) {\n                keep = i + 1\n                break\n            }\n        }\n        let kept = p[..<keep].reduce(0, +)\n        let u = stream.uniform() * kept\n        var acc = 0.0\n        for i in 0..<keep {\n            acc += p[i]\n            if u < acc { return Int32(order[i]) }\n        }\n        return Int32(order[keep - 1])\n    }\n\n    /// The index of the first largest value; a NaN wins, as in NumPy.\n    public static func argmax(_ values: UnsafeBufferPointer<Float>) -> Int32 {\n        guard var best = values.first else { return 0 }\n        if best.isNaN { return 0 }\n        var index = 0\n        for i in 1..<values.count {\n            let v = values[i]\n            if v.isNaN { return Int32(i) }\n            if v > best {\n                best = v\n                index = i\n            }\n        }\n        return Int32(index)\n    }\n\n    /// The indices of the `k` largest finite values, largest first (the lower index first among equals).\n    static func top(_ values: UnsafeBufferPointer<Float>, _ k: Int) -> [Int] {\n        if k >= values.count {\n            return values.indices.filter { !values[$0].isNaN }.sorted { values[$0] > values[$1] || values[$0] == values[$1] && $0 < $1 }\n        }\n        var heap: [Int] = []                                // sorted, largest first\n        heap.reserveCapacity(k + 1)\n        for i in values.indices where !values[i].isNaN {\n            let v = values[i]\n            if heap.count == k, let last = heap.last, !(v > values[last]) { continue }\n            var at = heap.count\n            while at > 0 && v > values[heap[at - 1]] { at -= 1 }\n            heap.insert(i, at: at)\n            if heap.count > k { heap.removeLast() }\n        }\n        return heap\n    }\n}\n\n/// SplitMix64: a small, seedable stream of 64-bit values.\nstruct SplitMix64 {\n    var state: UInt64\n\n    mutating func next() -> UInt64 {\n        state &+= 0x9E37_79B9_7F4A_7C15\n        var z = state\n        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9\n        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB\n        return z ^ (z >> 31)\n    }\n\n    /// A uniform value in [0, 1).\n    mutating func uniform() -> Double { Double(next() >> 11) * 0x1.0p-53 }\n}\n```\n\nRename the type `SplitMix64` to `SeededGenerator` everywhere. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-15",
+   "type": "code_copy",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "source": "runtime/Tests/SolitonRuntimeTests/SamplerTests.swift@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `runtime/Tests/SolitonRuntimeTests/SamplerTests.swift` from my project:\n\n```swift\nimport Foundation\n@testable import SolitonRuntime\nimport Testing\n\n/// Greedy picks as NumPy's argmax; `top_k` 1, a tiny `top_p` or temperature 0 is greedy; otherwise draws follow the\n/// probabilities, over `temperature`, of the tokens `top_k` and `top_p` keep (the prototype sampler's test), and a\n/// seed fixes them.\n@Test func greedyIsNumPysArgmax() {\n    for (values, want) in [([1, 3, 3, 2] as [Float], 1), ([.nan, 1, 5, .nan], 0), ([-1, -1, -1], 0), ([2, .nan, 7], 1)] {\n        values.withUnsafeBufferPointer { #expect(Sampler.argmax($0) == Int32(want), \"\\(values)\") }\n    }\n}\n\n@Test func aSamplerDrawsFromTheTokensItKeeps() {\n    var stream = Stream(0)\n    let logits = (0..<200).map { _ in Float(stream.uniform() * 6 - 3) }\n    logits.withUnsafeBufferPointer { row in\n        for params in [SamplingParams(temperature: 1, topK: 1), SamplingParams(temperature: 1, topP: 1e-6),\n                       SamplingParams()] {\n            let sampler = Sampler(params)\n            #expect((0..<20).allSatisfy { _ in sampler.draw(row) == Sampler.argmax(row) }, \"\\(params)\")\n        }\n    }\n    let row = [0.5, 0.3, 0.15, 0.05].map { Float(log($0)) }\n    let cases: [(SamplingParams, [Double])] = [\n        (SamplingParams(temperature: 1, seed: 1), [0.5, 0.3, 0.15, 0.05]),\n        (SamplingParams(temperature: 1, topP: 0.7, seed: 1), [0.625, 0.375, 0, 0]),\n        (SamplingParams(temperature: 1, topK: 3, seed: 1), [0.5 / 0.95, 0.3 / 0.95, 0.15 / 0.95, 0]),\n        (SamplingParams(temperature: 0.5, seed: 1), [0.25, 0.09, 0.0225, 0.0025].map { $0 / 0.365 }),\n    ]\n    row.withUnsafeBufferPointer { row in\n        for (params, want) in cases {\n            let sampler = Sampler(params)\n            var counts = [Double](repeating: 0, count: 4)\n            for _ in 0..<4000 { counts[Int(sampler.draw(row))] += 1 / 4000 }\n            #expect(zip(counts, want).allSatisfy { abs($0 - $1) < 0.03 }, \"\\(params): \\(counts)\")\n        }\n        let a = Sampler(SamplingParams(temperature: 1, seed: 9)), b = Sampler(SamplingParams(temperature: 1, seed: 9))\n        let c = Sampler(SamplingParams(temperature: 1, seed: 10))\n        let draws = (0..<64).map { _ in a.draw(row) }\n        #expect(draws == (0..<64).map { _ in b.draw(row) })\n        #expect(draws != (0..<64).map { _ in c.draw(row) })\n    }\n}\n\n@Test func topKKeepsTheLargestFirstAndTheLowerIndexAmongEquals() {\n    let values: [Float] = [1, 5, 3, 5, .nan, 4, -2]\n    values.withUnsafeBufferPointer { v in\n        #expect(Sampler.top(v, 3) == [1, 3, 5])\n        #expect(Sampler.top(v, 7) == [1, 3, 5, 2, 0, 6])\n    }\n}\n\n/// An infinite peak (an fp16 head's overflow) or logits all -inf give no distribution to draw from: the draw is the\n/// greedy token, not whichever kept token the NaN arithmetic falls through to.\n@Test func aDrawWithoutADistributionIsGreedy() {\n    for (values, params) in [([1, .infinity, 2, 0.5] as [Float], SamplingParams(temperature: 1)),\n                             ([1, Float.infinity, 2, 0.5], SamplingParams(temperature: 1, topK: 2)),\n                             ([-Float.infinity, -Float.infinity, -Float.infinity], SamplingParams(temperature: 1, topP: 0.9))] {\n        values.withUnsafeBufferPointer { row in\n            let sampler = Sampler(params)\n            #expect((0..<16).allSatisfy { _ in sampler.draw(row) == Sampler.argmax(row) }, \"\\(values) \\(params)\")\n        }\n    }\n}\n```\n\nAdd one more test at the end, in the same style as the others, which checks that greedy sampling always returns the index of the largest logit. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "code-copy-16",
+   "type": "code_copy",
+   "split": "held_out",
+   "mode": "chat",
+   "thinking": false,
+   "source": "Makefile@25379bc",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is the file `Makefile` from my project:\n\n```make\n# Developer entry points. `make` runs the fast tier: environment, build, checks and tests.\nPYTHON   ?= python3.13\n# venvs are created from the resolved interpreter: a venv made through a symlinked interpreter\n# (for example a managed install linked into ~/.local/bin) cannot find its standard library.\nPYTHON_REAL = $(shell $(PYTHON) -c 'import os, sys; print(os.path.realpath(sys.executable))')\nSWIFT    ?= swift\nVENV     := .venv\nPY       := $(VENV)/bin/python\nPACKAGES := -e \"compiler[dev]\" -e \"runtime/python[prototype]\" -e \"harness[dev]\"\n\n.PHONY: all env build check check-binaries test test-python test-swift lock clean\n\nall: build check check-binaries test\n\nenv: $(VENV)/.installed\n\n$(VENV)/.installed: requirements.lock compiler/pyproject.toml harness/pyproject.toml runtime/python/pyproject.toml\n\t$(PYTHON_REAL) -m venv $(VENV)\n\t$(PY) -m pip install --quiet --disable-pip-version-check -c requirements.lock $(PACKAGES)\n\ttouch $@\n\nbuild:\n\t$(SWIFT) build --package-path runtime\n\t$(SWIFT) build --package-path harness/driver\n\ncheck: env\n\t$(PY) -m ruff check .\n\t$(PY) tools/check_imports.py\n\t$(PY) tools/check_interfaces.py\n\t$(PY) tools/check_models.py\n\t$(PY) tools/check_trust_policy.py\n\t@denylist=\"$$(git config --get soliton.denylist)\"; \\\n\tif [ -n \"$$denylist\" ]; then $(PY) tools/check_names.py --denylist \"$$denylist\"; \\\n\telse echo \"check_names: skipped (set git config soliton.denylist to enable it)\"; fi\n\t@if [ -f knowledge/tools/check_docs.py ]; then $(PY) knowledge/tools/check_docs.py; fi\n\ncheck-binaries: build env\n\t$(PY) tools/check_interfaces.py --binaries runtime/.build/debug harness/driver/.build/debug\n\ntest: test-python test-swift\n\ntest-python: env\n\t$(PY) -m pytest -q\n\ntest-swift:\n\t$(SWIFT) test --package-path runtime\n\t$(SWIFT) test --package-path harness/driver\n\n# Re-resolve every dependency from the pyproject.toml files and rewrite the lock.\nlock:\n\trm -rf .venv-lock\n\t$(PYTHON_REAL) -m venv .venv-lock\n\t.venv-lock/bin/python -m pip install --quiet --disable-pip-version-check $(PACKAGES)\n\t{ echo \"# Generated by 'make lock' from the pyproject.toml files; do not edit by hand.\"; \\\n\t  .venv-lock/bin/python -m pip freeze --exclude-editable; } > requirements.lock\n\trm -rf .venv-lock\n\nclean:\n\trm -rf $(VENV) .venv-lock runtime/.build harness/driver/.build .pytest_cache .ruff_cache\n```\n\nAdd a `format` target that runs `$(PY) -m ruff format .`, placed after the `check` target, add it to `.PHONY`, and leave the rest of the file unchanged. Return the complete updated file in one code block, with no explanation before or after it."
+    }
+   ]
+  },
+  {
+   "id": "chat-01",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain how public-key cryptography works to someone who knows high-school algebra but nothing about computer security. Start with an everyday analogy, then work through a small numerical example of RSA with tiny primes, and finish with the main places it is used today and its limitations."
+    }
+   ]
+  },
+  {
+   "id": "chat-02",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "My partner and I are spending five days in Lisbon in late May. We love food markets, long walks and small museums, and we're not interested in nightlife. Please draft a day-by-day itinerary with a plan for the morning, afternoon and evening of each day, including where to eat and roughly how long things take."
+    }
+   ]
+  },
+  {
+   "id": "chat-03",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a short story of about 700 words about a retired cartographer who discovers, forty years too late, a mistake on a map she drew as a young woman, and decides to visit the place to see what is really there."
+    }
+   ]
+  },
+  {
+   "id": "chat-04",
+   "type": "chat",
+   "split": "held_out",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "What are the differences between TCP and UDP? Start with a comparison table covering reliability, ordering, speed, overhead and typical uses. Then explain when you would choose each one, with three concrete examples from real applications."
+    }
+   ]
+  },
+  {
+   "id": "chat-05",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "My homemade sourdough keeps coming out dense, flat and a bit gummy in the middle. I feed my starter once a day and bake at 230°C. Walk me through the likely causes one by one, how to tell which one is my problem, and how to fix each."
+    }
+   ]
+  },
+  {
+   "id": "chat-06",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a cover letter for a junior data analyst position at a city public library system. About me: I have a bachelor's degree in statistics, two years of experience as a retail shift supervisor, and I volunteer teaching free spreadsheet classes at a community centre. Keep it warm but professional, about 400 words."
+    }
+   ]
+  },
+  {
+   "id": "chat-07",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain the causes of the First World War to a high-school student. Cover the long-term causes (alliances, militarism, imperialism, nationalism), the July Crisis of 1914 step by step, and why the war spread so quickly across Europe and beyond."
+    }
+   ]
+  },
+  {
+   "id": "chat-08",
+   "type": "chat",
+   "split": "held_out",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a Python function that reads a log file where each line looks like `2026-10-01 12:00:03 ERROR disk full` and returns, for each day, a count of messages per level. Handle malformed lines gracefully. Then explain how the code works and write a few pytest tests for it."
+    }
+   ]
+  },
+  {
+   "id": "chat-09",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "I'm trying to decide whether to keep renting or buy a home in a mid-sized city. Compare the two in detail: upfront and monthly costs, flexibility, risks, maintenance, and long-term wealth building. End with a practical checklist I can use to make the decision."
+    }
+   ]
+  },
+  {
+   "id": "chat-10",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "A ball is thrown straight up at 18 m/s from the edge of a roof 25 m above the ground, and it misses the roof on the way down. Taking g = 9.8 m/s², find the maximum height above the ground, the total time until it hits the ground, and its speed just before impact. Show every step and explain the reasoning."
+    }
+   ]
+  },
+  {
+   "id": "chat-11",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "I've just been promoted to manage a team of six engineers, and I've never been a manager before. Write a detailed guide to running effective weekly one-on-one meetings: what they're for, how to prepare, sample questions, common mistakes, and how to handle difficult conversations."
+    }
+   ]
+  },
+  {
+   "id": "chat-12",
+   "type": "chat",
+   "split": "held_out",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain the water cycle in detail, from evaporation to runoff and groundwater, and then describe how climate change is altering each part of it, with examples from different regions of the world."
+    }
+   ]
+  },
+  {
+   "id": "chat-13",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "I'm a complete beginner and want to learn acoustic guitar as an adult. I can practise 20 minutes a day. Make me a 12-week practice plan, week by week, with specific exercises, songs to aim for, and tips for staying motivated."
+    }
+   ]
+  },
+  {
+   "id": "chat-14",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a persuasive five-minute speech for a town council meeting, arguing that the town should fund a new public library branch in the growing east-side neighbourhood. Address the likely objections about cost."
+    }
+   ]
+  },
+  {
+   "id": "chat-15",
+   "type": "chat",
+   "split": "main",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain what a neural network is to a curious high-school student. Cover neurons and layers, how training with gradient descent works, what a loss function is, and what overfitting is, using simple examples and no heavy maths."
+    }
+   ]
+  },
+  {
+   "id": "chat-16",
+   "type": "chat",
+   "split": "held_out",
+   "mode": "chat",
+   "thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Draft a polite but firm email to my landlord. The heating in my flat has not worked properly for three weeks; I reported it on the 2nd, 9th and 16th of October, and nobody has come to fix it. I want a repair date within the next five days. Mention my rights as a tenant without sounding aggressive."
+    }
+   ]
+  },
+  {
+   "id": "random-01",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 101,
+   "length": 512
+  },
+  {
+   "id": "random-02",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 102,
+   "length": 512
+  },
+  {
+   "id": "random-03",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 103,
+   "length": 512
+  },
+  {
+   "id": "random-04",
+   "type": "random",
+   "split": "held_out",
+   "mode": "random",
+   "seed": 104,
+   "length": 512
+  },
+  {
+   "id": "random-05",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 105,
+   "length": 512
+  },
+  {
+   "id": "random-06",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 106,
+   "length": 512
+  },
+  {
+   "id": "random-07",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 107,
+   "length": 512
+  },
+  {
+   "id": "random-08",
+   "type": "random",
+   "split": "held_out",
+   "mode": "random",
+   "seed": 108,
+   "length": 512
+  },
+  {
+   "id": "random-09",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 109,
+   "length": 512
+  },
+  {
+   "id": "random-10",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 110,
+   "length": 512
+  },
+  {
+   "id": "random-11",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 111,
+   "length": 512
+  },
+  {
+   "id": "random-12",
+   "type": "random",
+   "split": "held_out",
+   "mode": "random",
+   "seed": 112,
+   "length": 512
+  },
+  {
+   "id": "random-13",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 113,
+   "length": 512
+  },
+  {
+   "id": "random-14",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 114,
+   "length": 512
+  },
+  {
+   "id": "random-15",
+   "type": "random",
+   "split": "main",
+   "mode": "random",
+   "seed": 115,
+   "length": 512
+  },
+  {
+   "id": "random-16",
+   "type": "random",
+   "split": "held_out",
+   "mode": "random",
+   "seed": 116,
+   "length": 512
+  }
+ ]
+}
