@@ -6,7 +6,7 @@ PYTHON_REAL = $(shell $(PYTHON) -c 'import os, sys; print(os.path.realpath(sys.e
 SWIFT    ?= swift
 VENV     := .venv
 PY       := $(VENV)/bin/python
-PACKAGES := -e "compiler[dev]" -e "runtime/python[prototype]" -e "harness[dev]"
+PACKAGES := -e "compiler[dev,mtp]" -e "runtime/python[prototype]" -e "harness[dev]"
 
 .PHONY: all env build check check-binaries test test-python test-swift lock clean
 

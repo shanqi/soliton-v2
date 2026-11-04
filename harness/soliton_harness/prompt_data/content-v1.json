@@ -121,7 +121,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "harness/soliton_harness/workloads.py@25379bc",
+   "source": "harness/soliton_harness/workloads.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -135,7 +135,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "tools/check_names.py@25379bc",
+   "source": "tools/check_names.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -149,7 +149,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "compiler/soliton/trace/capture.py@25379bc",
+   "source": "compiler/soliton/trace/capture.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -163,7 +163,7 @@
    "split": "held_out",
    "mode": "chat",
    "thinking": false,
-   "source": "harness/soliton_harness/placement/trace.py@25379bc",
+   "source": "harness/soliton_harness/placement/trace.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -177,7 +177,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "compiler/soliton/backends/coreml/package.py@25379bc",
+   "source": "compiler/soliton/backends/coreml/package.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -191,7 +191,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "compiler/soliton/authoring/guards.py@25379bc",
+   "source": "compiler/soliton/authoring/guards.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -205,7 +205,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "compiler/soliton/lower/precision.py@25379bc",
+   "source": "compiler/soliton/lower/precision.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -219,7 +219,7 @@
    "split": "held_out",
    "mode": "chat",
    "thinking": false,
-   "source": "tools/check_trust_policy.py@25379bc",
+   "source": "tools/check_trust_policy.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -233,7 +233,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "compiler/soliton/backends/coreml/build.py@25379bc",
+   "source": "compiler/soliton/backends/coreml/build.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -247,7 +247,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "compiler/soliton/lower/numerics.py@25379bc",
+   "source": "compiler/soliton/lower/numerics.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -261,7 +261,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "harness/soliton_harness/eval/refs.py@25379bc",
+   "source": "harness/soliton_harness/eval/refs.py@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -275,7 +275,7 @@
    "split": "held_out",
    "mode": "chat",
    "thinking": false,
-   "source": "harness/driver/Sources/SolitonBenchCore/PredictionRun.swift@25379bc",
+   "source": "harness/driver/Sources/SolitonBenchCore/PredictionRun.swift@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -289,7 +289,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "harness/driver/Sources/SolitonBenchCore/Residency.swift@25379bc",
+   "source": "harness/driver/Sources/SolitonBenchCore/Residency.swift@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -303,7 +303,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "runtime/Sources/SolitonRuntime/Sampler.swift@25379bc",
+   "source": "runtime/Sources/SolitonRuntime/Sampler.swift@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -317,7 +317,7 @@
    "split": "main",
    "mode": "chat",
    "thinking": false,
-   "source": "runtime/Tests/SolitonRuntimeTests/SamplerTests.swift@25379bc",
+   "source": "runtime/Tests/SolitonRuntimeTests/SamplerTests.swift@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -331,7 +331,7 @@
    "split": "held_out",
    "mode": "chat",
    "thinking": false,
-   "source": "Makefile@25379bc",
+   "source": "Makefile@25379bca039dfc32871eaea242460520d69e9343",
    "messages": [
     {
      "role": "user",
@@ -413,7 +413,7 @@
    "messages": [
     {
      "role": "user",
-     "content": "Write a cover letter for a junior data analyst position at a city public library system. About me: I have a bachelor's degree in statistics, two years of experience as a retail shift supervisor, and I volunteer teaching free spreadsheet classes at a community centre. Keep it warm but professional, about 400 words."
+     "content": "Write a cover letter for a junior data analyst position at a city public library system. About me: I have a bachelor's degree in statistics, two years of experience as a retail shift supervisor, and I volunteer teaching free spreadsheet classes at a community centre. Keep it warm but professional, about 700 words, with a paragraph on what each of those experiences taught me that the job needs."
     }
    ]
   },
@@ -465,7 +465,7 @@
    "messages": [
     {
      "role": "user",
-     "content": "A ball is thrown straight up at 18 m/s from the edge of a roof 25 m above the ground, and it misses the roof on the way down. Taking g = 9.8 m/s², find the maximum height above the ground, the total time until it hits the ground, and its speed just before impact. Show every step and explain the reasoning."
+     "content": "A ball is thrown straight up at 18 m/s from the edge of a roof 25 m above the ground, and it misses the roof on the way down. Taking g = 9.8 m/s², find the maximum height above the ground, the total time until it hits the ground, and its speed just before impact. Show every step and explain the reasoning. Then explain how air resistance would change each of the three answers, and list the assumptions of the simple model."
     }
    ]
   },
@@ -543,7 +543,7 @@
    "messages": [
     {
      "role": "user",
-     "content": "Draft a polite but firm email to my landlord. The heating in my flat has not worked properly for three weeks; I reported it on the 2nd, 9th and 16th of October, and nobody has come to fix it. I want a repair date within the next five days. Mention my rights as a tenant without sounding aggressive."
+     "content": "Draft a polite but firm email to my landlord. The heating in my flat has not worked properly for three weeks; I reported it on the 2nd, 9th and 16th of October, and nobody has come to fix it. I want a repair date within the next five days. Mention my rights as a tenant without sounding aggressive. Then, in a separate section for me, explain the rights a tenant usually has when essential repairs are delayed and the steps I can take next if the landlord still does not respond."
     }
    ]
   },
