@@ -402,10 +402,12 @@ public final class Session {
     /// Start the loads ahead that the runtime's policy allows when a run comes to call `sequence[k]`, the functions it
     /// calls in order (one entry per run of calls to the same function): in that order, and without skipping one,
     /// each function not loaded or loading, while fewer than `threads` loads are in flight and, for an on-demand
-    /// function, while it is at most `ahead` on-demand functions past the k-th.
+    /// function, while it is at most `ahead` on-demand functions past the k-th. None while the k-th function's own
+    /// load ahead has failed: the run makes it again first.
     func loadAhead(_ sequence: [String], from k: Int) throws {
         let host = runtime.host, policy = host.policy
         guard policy.threads > 0 else { return }
+        if host.pending[sequence[k]]?.failed == true { return }     // made again first, with no new load beside it
         var onDemand = 0
         for j in k..<sequence.count {
             let key = sequence[j]

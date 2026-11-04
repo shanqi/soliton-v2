@@ -456,11 +456,15 @@ func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
     // call would be, and the run goes on; only a load at the call that fails too fails the run, and the next run
     // loads the function again.
     let (runtime, loader) = chainRuntime(3, loading: LoadPolicy(ahead: 1, threads: 1))     // loads in a known order
+    loader.callTime = 0.01     // f3's load ahead has failed by the time the run comes to call f3
     let session = try runtime.session()
+    let residency = Residency(runtime)
     loader.unloadable = ["pkg.f3"]
     _ = try session.run("p", [["tokens": try int(3)]], keep: false)
     #expect(loader.loads == ["pkg.f1", "pkg.f3", "pkg.f3", "pkg.f5"] && runtime.resident.isEmpty)
     #expect(session.stats.loads == 3 && session.stats.loadWaitNanos > 0)
+    // f3 is made again on the run's thread with no load ahead beside it; f5 starts after
+    #expect(residency.sets == [["pkg.f1"], ["pkg.f1", "pkg.f3"], ["pkg.f3"], ["pkg.f3", "pkg.f5"]])
     loader.refuse("pkg.f3", times: 2)
     do {
         _ = try session.run("p", [["tokens": try int(3)]], keep: false)
@@ -468,8 +472,8 @@ func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
     } catch let e as SolitonError {
         #expect(e.kind == .residency && e.message.contains("step 1 of p (pkg.f3): pkg.f3: cannot load"), "\(e.message)")
     }
-    // f1 was released after its call; f5 may be loading ahead, left to the next run's release
-    #expect(runtime.resident.isSubset(of: ["pkg.f5"]) && session.stats.loads == 4)
+    // f1 was released after its call, and no load ahead started beside f3's failed one
+    #expect(runtime.resident.isEmpty && session.stats.loads == 4)
     _ = try session.run("p", [["tokens": try int(3)]], keep: false)
     #expect(Array(loader.loads.suffix(3)) == ["pkg.f1", "pkg.f3", "pkg.f5"] && runtime.resident.isEmpty)
     #expect(session.stats.loads == 7)

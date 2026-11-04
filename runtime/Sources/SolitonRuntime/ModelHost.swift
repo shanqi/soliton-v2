@@ -232,6 +232,14 @@ final class PendingLoad: @unchecked Sendable {
         return result != nil
     }
 
+    /// Whether the loader has returned an error.
+    var failed: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        if case .failure? = result { return true }
+        return false
+    }
+
     /// The loader's result, for a load that began at `start`; the caller keeps no reference to the function.
     func finish(_ result: consuming Result<LoadedFunction, Error>, start: UInt64) {
         condition.lock()
@@ -321,9 +329,10 @@ final class ModelHost {
     }
 
     /// The function `key`: loaded already, its load ahead waited for, or loaded now on this thread. A load ahead that
-    /// failed (one of several at once under memory pressure, say) is made again here, as a load on call would be, so
-    /// only a load made when the function is called fails the run. Returns the function, its load's generation, and
-    /// the load's time if this call took the load (nil if it was loaded).
+    /// failed (one of several at once under memory pressure, say) is made again here, on the run's thread, and no new
+    /// load starts beside it (`Session.loadAhead`): only a load made when the function is called fails the run, and
+    /// its error is the one reported. Returns the function, its load's generation, and the load's time if this call
+    /// took the load (nil if it was loaded): the time of the load that gave the function, and all the run waited.
     func function(_ key: String) throws -> (LoadedFunction, Int, LoadTime?) {
         if let f = loaded[key] { return (f, generations[key]!, nil) }
         let f: LoadedFunction, time: LoadTime
@@ -336,7 +345,7 @@ final class ModelHost {
             } else {
                 let (again, retried) = try loadNow(key)
                 f = again
-                time = LoadTime(load: nanos + retried, wait: Clock.now() - start)
+                time = LoadTime(load: retried, wait: Clock.now() - start)
             }
         } else {
             let (now, nanos) = try loadNow(key)
