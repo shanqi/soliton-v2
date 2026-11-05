@@ -425,3 +425,40 @@ def test_a_workspace_with_another_component_needs_its_authored_spec(drafted_work
     shutil.copytree(drafted_work / "traced", work / "traced")
     assert run("lower", work, "--backend", "none") == 1
     assert "authored/spec.json is missing: run soliton author (traced/ holds text, mtp)" in capsys.readouterr().err
+
+
+def copy_of(work, root):
+    """A copy of a workspace's authored spec and traced modules, and the checkpoint it was authored from."""
+    shutil.copytree(work / "authored", root / "authored")
+    shutil.copytree(work / "traced", root / "traced")
+    return root, pathlib.Path(json.loads((work / "authored" / "spec.json").read_text())["source"]["repo"])
+
+
+def test_a_component_traced_before_it_was_authored_away_is_named(drafted_work, tmp_path, capsys):
+    """Re-authored without its drafter, a workspace still holding traced/mtp/ is refused with the component named."""
+    from soliton import authoring
+
+    work, checkpoint = copy_of(drafted_work, tmp_path / "w")
+    authoring.write_authored(checkpoint, work)
+    assert run("lower", work, "--backend", "none") == 1
+    err = capsys.readouterr().err
+    assert "holds modules of component mtp, which" in err and "does not declare: re-run soliton trace" in err
+
+
+def test_the_kind_not_the_name_makes_a_component_a_drafter(drafted_work, tmp_path, monkeypatch, capsys):
+    """The same component authored as another kind (an encoder) lowers as the text does: its head in the stage's mode
+    with the int8 selectors, and the back end weighs its tables by the statistics, which then need its weights."""
+    from soliton.lower import stage
+
+    work, _ = copy_of(drafted_work, tmp_path / "w")
+    spec = json.loads((work / "authored" / "spec.json").read_text())
+    spec["components"][1]["kind"] = "encoder"
+    (work / "authored" / "spec.json").write_text(json.dumps(spec))
+    assert run("lower", work, "--backend", "none", "--mode", "exact", "--int8", "lm_head", "--head-shards", "2") == 0
+    head = ir.loads((work / "lowered" / "mtp" / "head@S1.ir.json").read_text())
+    assert {w.target_encoding for w in head.weights} == {"int8-pc"}
+    stats = calibration_file(tmp_path / "stats.safetensors", drafted_work)       # the text's weights only
+    monkeypatch.setattr(stage, "kinds_of", lambda work, components: {"text": "decoder", "mtp": "encoder"})
+    capsys.readouterr()
+    assert run("lower", drafted_work, "--mode", "lut4-g32", "--calibration", stats, "--head-shards", "2") == 1
+    assert "the calibration statistics have no entry for mtp." in capsys.readouterr().err

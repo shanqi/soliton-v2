@@ -127,13 +127,19 @@ def components_of(traced):
 
 
 def kinds_of(work, components):
-    """{component: its kind} from the workspace's authored spec; the main component alone needs no spec."""
+    """{component: its kind} from the workspace's authored spec; the main component alone needs no spec. ValueError
+    for a component the spec does not declare (traced before the checkpoint was authored without it)."""
     if list(components) == [COMPONENT]:
         return {COMPONENT: "decoder"}
     authored = pathlib.Path(work) / "authored" / "spec.json"
     if not authored.is_file():
         raise FileNotFoundError(f"{authored} is missing: run soliton author (traced/ holds {', '.join(components)})")
-    return {c["name"]: c["kind"] for c in json.loads(authored.read_text())["components"]}
+    kinds = {c["name"]: c["kind"] for c in json.loads(authored.read_text())["components"]}
+    stale = sorted(set(components) - set(kinds))
+    if stale:
+        raise ValueError(f"the workspace holds modules of component {', '.join(stale)}, which {authored} does not "
+                         "declare: re-run soliton trace")
+    return kinds
 
 
 def encoding_of(kind, entry, mode, int8):

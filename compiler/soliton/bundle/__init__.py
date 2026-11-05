@@ -345,6 +345,10 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
         raise BundleError(f"no planned residency for {', '.join(missing[:4])}" +
                           (f" (and {len(missing) - 4} more)" if len(missing) > 4 else ""))
     spec = json.loads((work / "authored" / "spec.json").read_text())
+    stale = [c for c in order if c not in {d["name"] for d in spec["components"]}]
+    if stale:
+        raise BundleError(f"the lowered modules hold component {', '.join(stale)}, which authored/spec.json does not "
+                          "declare: re-run soliton trace and soliton lower")
     source = json.loads((work / "authored" / "source.json").read_text())
     checks = work / "traced" / "checks.json"
     replay = json.loads(checks.read_text()).get("replay") if checks.is_file() else None

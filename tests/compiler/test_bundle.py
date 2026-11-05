@@ -470,3 +470,41 @@ def test_the_drafter_is_a_component_of_its_own_that_no_pipeline_runs(drafted, ca
     source = json.loads((drafted / "provenance" / "source.json").read_text())
     assert set(source["components"]) == {"mtp"}
     assert run("verify", drafted) == 0
+
+
+def drafted_workspace(drafted, root):
+    """A copy of the drafted bundle's workspace (authored, traced and lowered), and its checkpoint and drafter."""
+    work = root / "w"
+    shutil.copytree(drafted.parent / "w", work, symlinks=True)
+    return work, drafted.parent / "tiny", drafted.parent / "drafter"
+
+
+def test_a_component_lowered_before_it_was_authored_away_is_named(drafted, tmp_path, capsys):
+    """Re-authored without its drafter, a workspace whose lowered modules still hold the drafter's is refused before
+    anything is packaged, the component named."""
+    from soliton import authoring
+
+    work, checkpoint, _ = drafted_workspace(drafted, tmp_path)
+    authoring.write_authored(checkpoint, work)
+    assert package(work, tmp_path / "x.soliton", residency(work)) == 1
+    assert "hold component mtp, which authored/spec.json does not declare" in capsys.readouterr().err
+    assert not (tmp_path / "x.soliton").exists() and not (tmp_path / "x.soliton.partial").exists()
+
+
+def test_the_fidelity_mode_leaves_out_a_drafter_by_its_kind(drafted, tmp_path):
+    """The same component authored as another kind counts toward the bundle's fidelity mode: its lut4-g32 head beside
+    the exact text makes the mode mixed, where as a drafter it leaves the text's `exact`."""
+    from soliton import authoring
+    from soliton.models.qwen3_5 import FAMILY
+    from soliton.trace.stage import weight_store
+
+    work, checkpoint, drafter = drafted_workspace(drafted, tmp_path)
+    components = {"mtp": drafter}
+    store = weight_store(checkpoint, authoring.author(checkpoint, components=components), components)
+    spec = json.loads((work / "authored" / "spec.json").read_text())
+    spec["components"][1]["kind"] = "encoder"
+    (work / "authored" / "spec.json").write_text(json.dumps(spec))
+    manifest = bundle.write(work, tmp_path / "encoder.soliton", store, FAMILY.embedding, residency(work), {},
+                            log=lambda *a: None)
+    assert manifest["fidelity"]["mode"] == "mixed"
+    assert json.loads((drafted / "manifest.json").read_text())["fidelity"]["mode"] == "exact"

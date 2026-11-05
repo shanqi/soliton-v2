@@ -304,3 +304,18 @@ def test_a_drafter_quantized_unlike_the_text_keeps_its_own_settings(checkpoint, 
     assert index["mtp.layers.0.mlp.down_proj.weight"]["format"]["bits"] == 8
     assert index["language_model.lm_head.weight"]["format"] == {"kind": "affine", "bits": 4, "group_size": 64}
     assert ir.verify(lower_stage.lower_module(extend, "exact")) == []
+
+
+def test_a_component_without_a_trace_plan_is_refused(checkpoint, drafter, tmp_path, monkeypatch):
+    """A component the package declares without a trace plan, or one that is no ExtraComponent at all, has no plan;
+    the trace stage refuses to trace it."""
+    import dataclasses
+
+    from soliton.models.qwen3_5 import MTP
+
+    assert stage.plan_of(FAMILY, "vision") is None and stage.plan_of(FAMILY, "mtp") is not None
+    work = tmp_path / "work"
+    authoring.write_authored(checkpoint, work, components={"mtp": drafter})
+    monkeypatch.setitem(FAMILY.components, "mtp", dataclasses.replace(MTP, tracing=None))
+    with pytest.raises(TraceError, match="the qwen3_5 model package has no trace plan for mtp"):
+        stage.trace(checkpoint, work, [("decode", 1, 32)], components={"mtp": drafter})
