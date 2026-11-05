@@ -22,7 +22,8 @@ bundle directory.
   makes their token rows (`e`), their hidden rows (`h`) are the driver's to give, and extend and draft end in its
   bare head at their rows and sampling, row by row. Its masks are those of the text's entry points of their rows
   (`verify`, `decode`). No pipeline names it until ABI 2's speculative driver (ADR-045), and the bundle's fidelity
-  mode is its text component's: a draft's encodings never change the text.
+  mode leaves out every drafter component's encodings (kind `draft` in the spec): a draft's encodings never change
+  the text.
 - A bundle is `degraded` when a function is not planned wholly on the Neural Engine (stage 3's residency oracle) or
   stage 2's replay checks did not run, each reason named; the writer refuses to write one unless allowed. The planned
   residency must be the residency of these packages (each compiled package's digest).
@@ -42,6 +43,7 @@ from soliton import ir
 FORMAT = "soliton-bundle"
 RESIDENCY = "soliton-residency"
 COMPONENT = "text"
+DRAFT = "draft"              # the spec's kind for a drafter component, whose encodings never change the text
 MIN_OS = {"macOS": "27.0.1"}                                    # ADR-030
 UNHASHED = ("reports/verification.json",)
 CHUNK = 1 << 24
@@ -421,7 +423,9 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
             "model": {"family": spec["family"], "source": spec["source"]["repo"],
                       "revision": spec["source"]["revision"]},
             "backend": {"kind": "coreml", "min_os": MIN_OS},
-            "fidelity": {"mode": _mode([e for e in encodings.values() if "component" not in e], index.get("fidelity")),
+            "fidelity": {"mode": _mode([e for e in encodings.values()
+                                        if declared[e.get("component", COMPONENT)]["kind"] != DRAFT],
+                                       index.get("fidelity")),
                          "encodings": "reports/weights.json"},
             "footprint": _footprint(modules, host_bytes, weights_bytes),
             "components": [{"name": c, "kind": declared[c]["kind"], "compute_policy": "ne",

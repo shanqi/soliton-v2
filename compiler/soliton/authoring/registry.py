@@ -31,13 +31,15 @@ class ExtraComponent:
     """A component a family authors from a checkpoint of its own. `build(config, checkpoint)` gives its Component;
     `guards(main)` its guards, given the main checkpoint's config (a drafter must match its model); `config_levels`
     as for a family; `quantization(config, checkpoint)` the quantization its loader applies; `tracing` its trace
-    plan."""
+    plan; `reference` the distribution of the stock definition its parity tests compare against (`mlx-vlm`), whose
+    installed version source.json records."""
     name: str
     build: Callable
     guards: Callable
     config_levels: Callable
     quantization: Callable
     tracing: object | None = None
+    reference: str | None = None
 
     def all_guards(self, main):
         return [*self.guards(main), keys_guard(self.config_levels)]
@@ -107,12 +109,16 @@ def source_of(directory, config_bytes):
     return {"repo": repo, "revision": revision, "config_sha256": "sha256:" + hashlib.sha256(config_bytes).hexdigest()}
 
 
+def installed_version(dist):
+    """A distribution's installed version, or None."""
+    with contextlib.suppress(PackageNotFoundError):
+        return version(dist)
+    return None
+
+
 def toolchain():
-    def v(dist):
-        with contextlib.suppress(PackageNotFoundError):
-            return version(dist)
-        return "0.0.0"
-    return {"soliton": v("soliton"), "mlx": v("mlx"), "mlx_lm": v("mlx-lm")}
+    return {name: installed_version(dist) or "0.0.0" for name, dist in (("soliton", "soliton"), ("mlx", "mlx"),
+                                                                        ("mlx_lm", "mlx-lm"))}
 
 
 def read_checkpoint(directory):
@@ -226,8 +232,12 @@ def write_authored(directory, work, family=None, components=None):
     (out / "overrides.json").write_text(json.dumps(
         [{"name": o.name, "target": f"{o.module.__name__}.{o.attribute}", "reason": o.reason,
           "parity_test": o.parity_test} for o in changes], indent=2) + "\n")
-    own = {c.name: {**c.source, "files": files_of(components[c.name]), "license": license_of(components[c.name]),
-                    "mlx_module": c.mlx_module} for c in spec.components if c.source is not None}
+    own = {}
+    for c in (c for c in spec.components if c.source is not None):
+        reference = family.components[c.name].reference
+        own[c.name] = {**c.source, "files": files_of(components[c.name]), "license": license_of(components[c.name]),
+                       "mlx_module": c.mlx_module, **({"reference": {reference: installed_version(reference)}}
+                                                      if reference else {})}
     (out / "source.json").write_text(json.dumps(
         {**spec.source, "files": files_of(directory), "host": host, "license": license_of(directory),
          "mlx_module": family.mlx_module, "mlx_lm": spec.toolchain["mlx_lm"], **({"components": own} if own else {})},

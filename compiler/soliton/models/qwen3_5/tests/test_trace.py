@@ -17,13 +17,21 @@ import pytest
 from mlx_lm.utils import load_model
 
 from soliton import authoring, interp, ir
-from soliton.models.qwen3_5 import FAMILY
+from soliton.models.qwen3_5 import FAMILY, mtp
 from soliton.models.qwen3_5 import trace as plan
 from soliton.trace import ScheduleError, TraceError, capture, import_capture, replay
 from soliton.trace.capture import run
-from soliton.trace.stage import Weights, model_weights, replay_inputs, trace_head, trace_stack, trace_whole
+from soliton.trace.stage import (
+    Weights,
+    model_weights,
+    replay_inputs,
+    trace_head,
+    trace_stack,
+    trace_whole,
+    weight_store,
+)
 
-from .configs import write_tiny
+from .configs import write_tiny, write_tiny_drafter
 
 T = 32
 PREFILL = 16
@@ -370,3 +378,45 @@ def test_the_stock_kernel_without_its_override_is_not_a_marker(tiny):
         cap = capture(step.fn, [a for *_, a in step.args], step.params, record=False)
     with pytest.raises(TraceError, match="is not a composite marker"):
         import_capture(cap, "b", "block", [(r, s) for r, s, _ in step.args], step.results, markers=FAMILY.markers)
+
+
+@pytest.fixture(scope="module")
+def drafted(tmp_path_factory):
+    """The tiny bfloat16 checkpoint with a drafter checkpoint of its MTP head: the spec, the drafter's model for
+    tracing, the store holding both checkpoints and the dtypes."""
+    main = write_tiny(tmp_path_factory.mktemp("main"), mx.bfloat16)
+    components = {"mtp": write_tiny_drafter(tmp_path_factory.mktemp("drafter"), dtype=mx.bfloat16)}
+    spec = authoring.author(main, components=components)
+    model = mtp.load_model(components["mtp"], load_model(main, lazy=True)[0])
+    return spec, model, weight_store(main, spec, components), mtp.types(model)
+
+
+@pytest.mark.parametrize("entry, S", [("extend", 8), ("draft", 1)])
+def test_the_drafters_whole_pass_is_its_block_then_its_bare_head(drafted, entry, S):
+    """The mtp component traced as one function (its entry point the component's own of S rows) equals its block's
+    template, then its bare head: bit for bit with MLX on the GPU, the next keys and values too."""
+    spec, model, store, types = drafted
+    with FAMILY.patched():
+        whole, step = trace_whole(model, FAMILY, spec, S, T, Weights(store), types, component="mtp")
+        block = trace_stack(model, FAMILY, spec, S, T, Weights(store), types, entry=entry, component="mtp")[0]
+        head = trace_head(model, FAMILY, spec, S, Weights(store), types, component="mtp")[0]
+    assert whole.metadata["trace"]["entry"] == entry and ir.verify(whole) == []
+    f = whole.function("stack")
+    by_port = {p.value: x for p, x in zip(f.args, random_inputs(step), strict=True)}
+    expected = replay.run(whole, "stack", by_port, model_weights(model, whole))
+    g = block.function("block_mtp")
+    by_role = {(p.role, p.state): by_port[q.value] for p, q in zip(g.args, f.args, strict=True)}
+    out = replay.run(block, g.name, {p.value: by_role[p.role, p.state] for p in g.args}, model_weights(model, block),
+                     instance="layer0")
+    h = out[g.results[0].value]
+    k = head.function("head")
+    logits = replay.run(head, "head", {k.args[0].value: h}, model_weights(model, head))[k.results[0].value]
+    assert same(logits, expected[f.results[0].value])
+    for p, q in zip(g.results[1:], f.results[1:], strict=True):
+        assert same(out[p.value], expected[q.value]), p.state
+
+
+def test_a_drafters_entry_point_is_named_where_its_rows_do_not_name_one(drafted):
+    spec, model, store, types = drafted
+    with pytest.raises(ValueError, match="mtp has 0 entry points of S = 4 rows; name the one to trace"):
+        trace_whole(model, FAMILY, spec, 4, T, Weights(store), types, component="mtp")

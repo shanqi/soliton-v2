@@ -11,8 +11,9 @@ import pytest
 from mlx_lm.utils import load_model
 
 from soliton import authoring, cli, ir
+from soliton.lower import stage as lower_stage
 from soliton.models.qwen3_5 import FAMILY
-from soliton.models.qwen3_5.tests.configs import write_tiny, write_tiny_drafter
+from soliton.models.qwen3_5.tests.configs import tiny_drafter, write_tiny, write_tiny_drafter
 from soliton.trace import TraceError, replay, stage
 
 SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json").read_text())
@@ -266,7 +267,7 @@ def test_the_default_shapes_take_every_component(checkpoint, drafter):
 @pytest.mark.parametrize("shape, message", [
     ("mtp.verify=8,32", "verify is not an entry point of qwen3_5's mtp component"),
     ("mtp.extend=4,32", "extend takes S = 8 new tokens per call, not 4"),
-    ("mtp.head=4", "the head takes S = 1 or 8 rows per call"),
+    ("mtp.head=4", "the head takes S = 1 or 8 rows per call (its own and each extend entry point's), not 4"),
     ("vision.decode=1,32", "qwen3_5's spec has no component vision"),
 ])
 def test_a_components_shapes_are_checked_against_its_spec(checkpoint, drafter, tmp_path, capsys, shape, message):
@@ -281,3 +282,25 @@ def test_trace_needs_the_components_the_spec_was_authored_with(checkpoint, draft
     authoring.write_authored(checkpoint, work, components={"mtp": drafter})
     with pytest.raises(ValueError, match=r"with the components given: none\): re-run soliton author"):
         stage.trace(checkpoint, work, [("decode", 1, 32)])
+
+
+def test_a_drafter_quantized_unlike_the_text_keeps_its_own_settings(checkpoint, tmp_path):
+    """An 8-bit drafter in groups of 32 beside the 4-bit text in groups of 64 (the guards take any MLX affine setting
+    for it): its weights trace with its own settings, as the index records them, the text's with the text's, and the
+    drafter's extend lowers and passes the verifier."""
+    config = tiny_drafter()
+    config["quantization"] = config["quantization_config"] = {"group_size": 32, "bits": 8, "mode": "affine"}
+    (tmp_path / "drafter").mkdir()
+    drafter = write_tiny_drafter(tmp_path / "drafter", config, dtype=mx.bfloat16)
+    work = tmp_path / "work"
+    assert run("author", checkpoint, "-w", work, "--component", f"mtp={drafter}") == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", "mtp.extend=8,32", "--shape", "head=1") == 0
+    extend = ir.loads((work / "traced" / "mtp" / "extend@S8,T32.ir.json").read_text())
+    formats = {w.path: w.source_format for w in extend.weights}
+    assert formats["mtp.fc.weight"] == {"kind": "affine", "bits": 8, "group_size": 32}
+    assert all(f == {"kind": "affine", "bits": 8, "group_size": 32} for p, f in formats.items()
+               if p.startswith("mtp.") and f["kind"] == "affine")
+    index = json.loads((work / "traced" / "weights.index.json").read_text())
+    assert index["mtp.layers.0.mlp.down_proj.weight"]["format"]["bits"] == 8
+    assert index["language_model.lm_head.weight"]["format"] == {"kind": "affine", "bits": 4, "group_size": 64}
+    assert ir.verify(lower_stage.lower_module(extend, "exact")) == []

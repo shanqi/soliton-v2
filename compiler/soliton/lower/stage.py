@@ -2,11 +2,13 @@
 lowered/<component>/, under the same file name (and a verify module's `states` variant beside it, when asked for). A
 module takes PIPELINE in the fidelity mode, then P10 (a stack's segments and step program, the head's vocabulary
 shards and its program) and the device's precision, and must then pass the verifier, whose Neural Engine rules apply
-to it; a component's entry points must declare every state they share alike. The mtp drafter's modules (ADR-045) take
-the stage's mode, without its int8 selectors, and its bare head DRAFT_HEAD in every mode: a draft's encodings change
-how many drafts are accepted, never the text. The back end's half (P11's packages) is the caller's, as this package
-may not import a back end; it takes the modules by key, a main component's file name or `<component>/<file name>`.
-lowered/ is built aside and replaces the old one only when the whole stage succeeds."""
+to it; a component's entry points must declare every state they share alike. A drafter's modules (a component of kind
+`draft` in the authored spec: the mtp head, ADR-045) take the stage's mode, without its int8 selectors, and its bare
+head DRAFT_HEAD in every mode: a draft's encodings change how many drafts are accepted, never the text. The back
+end's half (P11's packages) is the caller's, as this package may not import a back end; it takes the modules by key,
+a main component's file name or `<component>/<file name>`. lowered/ is built aside and replaces the old one only when
+the whole stage succeeds."""
+import json
 import pathlib
 import shutil
 from collections import Counter
@@ -17,7 +19,8 @@ from . import PIPELINE, layout, linear_attention, partition, precision
 from . import weights as P5
 
 COMPONENT = "text"           # the main component; the others' modules name theirs in their metadata
-DRAFT_HEAD = "lut4-g32"      # the mtp drafter's bare head, in every mode (ADR-045)
+DRAFT = "draft"              # the spec's kind for a drafter component
+DRAFT_HEAD = "lut4-g32"      # a drafter's bare head, in every mode (ADR-045)
 
 
 CASTS = frozenset({"soliton.cast", "mlx.AsType"})
@@ -123,10 +126,20 @@ def components_of(traced):
     return {c: found[c] for c in sorted(found, key=lambda n: (n != COMPONENT, n)) if found[c]}
 
 
-def encoding_of(component, entry, mode, int8):
-    """(mode, int8 selectors) a module lowers in: the stage's for the main component; for the mtp drafter the stage's
+def kinds_of(work, components):
+    """{component: its kind} from the workspace's authored spec; the main component alone needs no spec."""
+    if list(components) == [COMPONENT]:
+        return {COMPONENT: "decoder"}
+    authored = pathlib.Path(work) / "authored" / "spec.json"
+    if not authored.is_file():
+        raise FileNotFoundError(f"{authored} is missing: run soliton author (traced/ holds {', '.join(components)})")
+    return {c["name"]: c["kind"] for c in json.loads(authored.read_text())["components"]}
+
+
+def encoding_of(kind, entry, mode, int8):
+    """(mode, int8 selectors) a module of a component of `kind` lowers in: the stage's, but for a drafter the stage's
     mode without the selectors, and DRAFT_HEAD for its head."""
-    if component == COMPONENT:
+    if kind != DRAFT:
         return mode, int8
     return (DRAFT_HEAD if entry == "head" else mode), ()
 
@@ -144,6 +157,7 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None,
     found = components_of(work / "traced")
     if not found.get(COMPONENT):
         raise FileNotFoundError(f"{main} holds no IR modules: run soliton trace first")
+    kinds = kinds_of(work, found)
     modules = [(c, path, ir.loads(path.read_text())) for c, files in found.items() for path in files]
     if verify_states and not any(m.metadata.get("trace", {}).get("entry") == "verify" for _, _, m in modules):
         raise ValueError(f"{main} holds no verify module for --verify-states: trace the verify entry point")
@@ -154,7 +168,7 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None,
         for component, path, traced_module in modules:
             (partial / component).mkdir(parents=True, exist_ok=True)
             entry = traced_module.metadata.get("trace", {}).get("entry")
-            own_mode, own_int8 = encoding_of(component, entry, mode, int8)
+            own_mode, own_int8 = encoding_of(kinds[component], entry, mode, int8)
             chose.update(P5.selected(traced_module, own_int8).values())
             for variant, name in [(None, path.name)] + ([("states", variant_file(path.name, "states"))]
                                                         if verify_states and entry == "verify" else []):

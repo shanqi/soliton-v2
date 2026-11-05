@@ -105,3 +105,44 @@ def test_loaded_weights_hold_no_file_open(checkpoint):
     before = len(os.listdir("/dev/fd"))
     held = [store.load(p) for p in sorted(store.tensors) if p.endswith(".weight")]
     assert held and len(os.listdir("/dev/fd")) <= before
+
+
+def drafter_checkpoint(directory, bits=8, group=32):
+    """A component's own checkpoint: one affine projection and a norm, quantized unlike the main one."""
+    directory.mkdir()
+    wq, sc, b = mx.quantize(mx.array(rng.standard_normal((32, 64)).astype(np.float32)), group_size=group, bits=bits)
+    tensors = {"fc.weight": wq, "fc.scales": sc.astype(mx.bfloat16), "fc.biases": b.astype(mx.bfloat16),
+               "norm.weight": mx.array(rng.uniform(0.5, 1.5, 64)).astype(mx.bfloat16)}
+    mx.save_safetensors(str(directory / "model.safetensors"), tensors)
+    (directory / "config.json").write_text(json.dumps({"quantization": {"group_size": group, "bits": bits,
+                                                                        "mode": "affine"}}))
+    return directory, tensors
+
+
+def test_a_components_checkpoint_is_held_under_its_prefix_in_its_own_settings(checkpoint, tmp_path):
+    """The mtp drafter's tensors (ADR-045) under `mtp.`: each parameter takes its own checkpoint's quantization
+    (8-bit, group 32, beside the main 4-bit, group 64), hash and data; the main checkpoint's are as before."""
+    main, written = checkpoint
+    directory, tensors = drafter_checkpoint(tmp_path / "drafter")
+    own = ir.WeightStore(directory)
+    store = ir.WeightStore(main, components={"mtp.": own})
+    assert store.paths() == sorted([*ir.WeightStore(main).paths(), "mtp.fc.weight", "mtp.norm.weight"])
+    assert store.component("mtp.fc.weight") == "mtp." and store.component("lm_head.weight") is None
+    assert store.source_format("mtp.fc.weight") == {"kind": "affine", "bits": 8, "group_size": 32}
+    assert store.source_format("model.layers.0.linear_attn.in_proj.weight") == {"kind": "affine", "bits": 4,
+                                                                              "group_size": 64}
+    assert store.content_hash("mtp.fc.weight") == own.content_hash("fc.weight")
+    ref = store.ref("mtp.fc.weight", "w")
+    assert (ref.path, ref.shape, ref.source_format["bits"]) == ("mtp.fc.weight", (32, 16), 8)
+    codes, scales, biases = store.load("mtp.fc.weight")
+    np.testing.assert_array_equal(codes, np.array(tensors["fc.weight"]))
+    np.testing.assert_array_equal(scales, np.array(tensors["fc.scales"].astype(mx.float32)))
+    np.testing.assert_array_equal(store.load("lm_head.weight")[0], np.array(written["lm_head.weight"]))
+
+
+def test_a_main_checkpoint_holding_a_name_under_a_component_prefix_is_refused(checkpoint, tmp_path):
+    main, _ = checkpoint
+    directory, _ = drafter_checkpoint(tmp_path / "drafter")
+    with pytest.raises(ValueError, match="holds model.layers.0.input_layernorm.weight, a name under component "
+                                         "prefix model."):
+        ir.WeightStore(main, components={"model.": ir.WeightStore(directory)})

@@ -183,9 +183,13 @@ def guards(main):
             Guard("mtp-quantization-understood", bound(quantization_of)), Guard("mtp-tensors", bound(tensors))]
 
 
-MAIN_SETTING = "a text setting of the main model; guard mtp-matches-model requires the main checkpoint's value"
-DRAFTER_TEXT = ConfigKeys(consumed=TEXT.consumed, ignored={
-    **dict.fromkeys(TEXT.ignored, MAIN_SETTING),
+MATCHED = "checked by guard mtp-matches-model, which requires the main checkpoint's value"
+DRAFTER_TEXT = ConfigKeys(consumed=TEXT.consumed, ignored={        # the text level's reasons hold for the drafter's
+    **TEXT.ignored,
+    **dict.fromkeys(CHECKED, MATCHED),
+    "quantization_config": "mlx-vlm reads the drafter's top-level quantization, never a copy in its text config",
+    "mlp_only_layers": "which layers of a mixture-of-experts model keep a dense MLP; guard mtp-matches-model requires "
+                       "the main checkpoint's num_experts, which guard dense-mlp requires to be none",
     "mtp_num_hidden_layers": "checked by guard mtp-one-layer",
     "mtp_use_dedicated_embeddings": "checked by guard mtp-shared-embeddings"})
 DRAFTER = ConfigKeys(consumed=frozenset({"model_type", "text_config", "quantization"}), ignored={
@@ -318,7 +322,7 @@ def head_step(model, S, types):
                 [("logits", None)], params)
 
 
-def stack_step(model, S, T, types, entry="extend"):
+def stack_step(model, S, T, types, entry=None):
     """The whole component, token embeddings and hidden rows to logits: the head and the bare head in one function
     (a tiny config's composition check)."""
     main_rows, (head, params) = entry != "draft", _lm_head(model)

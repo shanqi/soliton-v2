@@ -19,7 +19,8 @@ SUPPORT = [
      "exact, fp16 (its head lut4-g32)", "planned: the drafter (step 2.8)"),
 ]
 
-MTP = ExtraComponent("mtp", mtp.build, mtp.guards, mtp.config_levels, mtp.quantization, tracing=mtp)
+MTP = ExtraComponent("mtp", mtp.build, mtp.guards, mtp.config_levels, mtp.quantization, tracing=mtp,
+                     reference="mlx-vlm")
 
 FAMILY = register(Family("qwen3_5", ("qwen3_5",), "mlx_lm.models.qwen3_5", build_spec, GUARDS, config_levels,
                          OVERRIDES, MARKERS, host_files, SUPPORT, trace, embedding=EMBEDDING, components={"mtp": MTP}))

@@ -9,6 +9,7 @@ import jsonschema
 import pytest
 
 from soliton import authoring, cli
+from soliton.authoring.registry import installed_version
 from soliton.models.qwen3_5 import host_files
 from soliton.models.qwen3_5.tests.configs import real, tiny_drafter, write_tiny, write_tiny_drafter
 
@@ -207,6 +208,7 @@ def test_a_component_from_a_checkpoint_of_its_own_is_authored_beside_the_text(ti
     weights = drafter / "model.safetensors"
     assert source["components"]["mtp"]["files"]["model.safetensors"] == {
         "bytes": weights.stat().st_size, "sha256": "sha256:" + hashlib.sha256(weights.read_bytes()).hexdigest()}
+    assert source["components"]["mtp"]["reference"] == {"mlx-vlm": installed_version("mlx-vlm")}   # its parity's
     assert "components" not in json.loads((plain / "authored" / "source.json").read_text())
 
 

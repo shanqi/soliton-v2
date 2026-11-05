@@ -8,8 +8,8 @@ BC1S values, converting each function's layout once, at its boundary.
 | per-head (B, H, S, D) | the same (B, H, D, S) | heads |
 
 Both per-head standard layouts map to one BC1S value, so the transposes between them vanish; a reshape between rows
-and per-head values is a channel reshape, a split on the last axis a channel or head-dimension slice, and a join on
-the last axis a channel or head-dimension concat (the mtp drafter joins its two normed inputs, ADR-045). Projections
+and per-head values is a channel reshape, a split on the last axis a channel or head-dimension slice, and a join of
+rows on the last axis a channel concat (the mtp drafter joins its two normed inputs, ADR-045). Projections
 become 1×1 convs whose weights are declared (O, I, 1, 1), a palettized weight's uint4 indices and a scaled weight's
 int8 codes among them (one compressed kernel each); an MLX affine weight that `exact` keeps as stored takes M0's
 grouped-conv decomposition (EXP-0006),
@@ -282,16 +282,14 @@ class Lowering:
         return False
 
     def concat(self, op):
-        """A join on the last axis: rows join their channels, per-head values a head's dimension (the form one of them
-        has, which the others take)."""
-        rank = len(self.values[op.operands[0]].shape)
-        kind = BC1S if rank == 3 else HEADS
-        form = next((self.bc[o][2] for o in op.operands if o in self.bc and self.bc[o][1] == kind), None)
-        parts = [self.get(o, kind, form) for o in op.operands]
+        """A join of rows on their last axis, their channels (the mtp drafter's two normed inputs); other joins keep
+        their standard values."""
+        if any(len(self.values[o].shape) != 3 for o in op.operands):
+            return False
+        parts = [self.get(o, BC1S) for o in op.operands]
         if any(p is None for p in parts):
             return False
-        axis = 1 if kind == BC1S else 2
-        self.define(op.results[0], self.one("ne.concat", parts, {"axis": axis}, op, kind), kind, form or ROWS)
+        self.define(op.results[0], self.one("ne.concat", parts, {"axis": 1}, op), BC1S)
         return True
 
     def norm(self, x, axis, eps, op, mean, layout):

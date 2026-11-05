@@ -105,7 +105,9 @@ def check_states(decls, spec_states, T):
 
 def metadata(spec, device, entry, S, T, component=COMPONENT):
     """The module's metadata: the source and toolchain, and how it was traced (the device MLX traced on, the entry
-    point, its new tokens per call, its KV capacity, and its component when it is not the main one)."""
+    point, its new tokens per call, its KV capacity, and its component when it is not the main one). The source is
+    the conversion's, the main checkpoint, for every component; the spec and authored/source.json record a component's
+    own checkpoint."""
     return {"family": spec.family, "model_package": spec.family,
             "source": {"repo": spec.source["repo"], "revision": spec.source["revision"]},
             "mlx": spec.toolchain["mlx"], "mlx_lm": spec.toolchain["mlx_lm"], "device_profile": None,
@@ -114,8 +116,12 @@ def metadata(spec, device, entry, S, T, component=COMPONENT):
 
 
 def plan_of(family, component=COMPONENT):
-    """A component's trace plan: the family's for the main component, its ExtraComponent's for another."""
-    return family.tracing if component == COMPONENT else family.components[component].tracing
+    """A component's trace plan: the family's for the main component, its ExtraComponent's for one authored from a
+    checkpoint of its own; None for any other (trace refuses it)."""
+    if component == COMPONENT:
+        return family.tracing
+    extra = family.components.get(component)
+    return extra.tracing if extra is not None else None
 
 
 def capture_step(step, device, record, where):
@@ -133,7 +139,7 @@ def trace_stack(model, family, spec, S, T, weights, types, device="gpu", record=
     every block's states. Without `record`, marked calls trace as their stock functions. Returns (module, {template:
     primitive histogram})."""
     plan, refs, traced = plan_of(family, component), References(device), []
-    entry = entry or ("decode" if S == 1 else "prefill")
+    entry = entry or default_entry(spec, component, S)
     named = family.name if component == COMPONENT else f"{family.name} {component}"
     for block in plan.blocks(model):
         where = f"{named} block {block.index} ({block.prefix.rstrip('.')})"
@@ -174,8 +180,9 @@ def trace_head(model, family, spec, S, weights, types, device="gpu", component=C
 
 def trace_whole(model, family, spec, S, T, weights, types, device="gpu", component=COMPONENT, entry=None):
     """A component's whole forward pass, embeddings to logits, as one function `stack` (a tiny config's composition
-    check; a large model is never traced whole)."""
-    entry = entry or ("decode" if S == 1 else "prefill")
+    check; a large model is never traced whole). The entry point defaults to decode or prefill for the main component,
+    and to the component's own entry point of S rows for another (the drafter's `draft` at one row)."""
+    entry = entry or default_entry(spec, component, S)
     step = plan_of(family, component).stack_step(model, S, T, types, entry=entry)
     refs, where = References(device), f"{family.name} stack"
     imported = import_capture(capture_step(step, device, True, where), "stack", entry,
@@ -186,6 +193,17 @@ def trace_whole(model, family, spec, S, T, weights, types, device="gpu", compone
                        _states([imported.function], spec.component(component).states))
     ir.check(module)
     return module, step
+
+
+def default_entry(spec, component, S):
+    """The entry point a block traced at S rows serves: decode or prefill for the main component; for another, its
+    one entry point of S rows (ValueError when it has none or several)."""
+    if component == COMPONENT:
+        return "decode" if S == 1 else "prefill"
+    names = [e.name for e in spec.component(component).entry_points if e.name != "head" and e.seq_len == S]
+    if len(names) != 1:
+        raise ValueError(f"{component} has {len(names)} entry points of S = {S} rows; name the one to trace")
+    return names[0]
 
 
 ROWS = frozenset({"verify", "extend"})   # entry points whose step programs give logits for every row (ADR-042)
@@ -238,8 +256,9 @@ def check_shapes(spec, shapes):
         e = entries[entry]
         rows = head_rows(spec, component)
         if entry == "head" and S not in rows:
+            others = " or ".join(sorted({x.name for x in components[component].entry_points if x.name in ROWS}))
             raise ValueError(f"the head takes S = {' or '.join(map(str, rows))} rows per call (its own and each "
-                             f"verify entry point's), not {S}")
+                             f"{others} entry point's), not {S}")
         if entry != "head" and S != e.seq_len:
             raise ValueError(f"{entry} takes S = {e.seq_len} new tokens per call, not {S}")
         if e.buckets and (T is None or T < S):

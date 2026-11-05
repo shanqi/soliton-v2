@@ -240,11 +240,11 @@ def reuse(held, wanted, encode):
 def coreml_backend(work, checkpoint=None, statistics=None, fidelity=None):
     """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint and
     held to the content hash the trace recorded (the spec pins the checkpoint's path and config, not its bytes); a
-    palettized weight of the main component has its tables weighted by `statistics` (calibration()'s), which
-    functions.json records, as it records `fidelity`, the lowering's mode and int8 selectors. Those statistics are the
-    main model's own inputs, so another component's palettized weights (the mtp drafter's, whose head reads the
-    drafter's output) weigh every value alike. A package's entry points share their weights, so each is encoded
-    once."""
+    palettized weight has its tables weighted by `statistics` (calibration()'s), which functions.json records, as it
+    records `fidelity`, the lowering's mode and int8 selectors. Those statistics are the main model's own inputs, so a
+    drafter's palettized weights (a component of kind `draft`, whose head reads the drafter's output) weigh every
+    value alike, and the record names such components (`unweighted`). A package's entry points share their weights,
+    so each is encoded once."""
     from soliton.backends import coreml
     from soliton.lower import stage
     from soliton.lower import weights as P5
@@ -253,6 +253,10 @@ def coreml_backend(work, checkpoint=None, statistics=None, fidelity=None):
 
     def write(directory, modules):
         store, hashes, last = weight_store(work, checkpoint), {}, {}
+        kinds = stage.kinds_of(work, {stage.component_of(m) for m in modules.values()} | {stage.COMPONENT})
+        drafted = sorted({stage.component_of(m) for m in modules.values()
+                          if kinds[stage.component_of(m)] == stage.DRAFT})
+        unweighted = {**record, "unweighted": drafted} if record is not None and drafted else record
 
         def bind(module, ids):
             refs = [w for w in module.weights if w.id in ids]
@@ -262,7 +266,7 @@ def coreml_backend(work, checkpoint=None, statistics=None, fidelity=None):
                 if hashes[w.path] != w.content_hash:
                     raise ValueError(f"{w.path}: the checkpoint's bytes are not the ones traced (its content hash "
                                      "differs); re-run soliton author and soliton trace")
-            weighted = importance if stage.component_of(module) == stage.COMPONENT else None
+            weighted = None if kinds[stage.component_of(module)] == stage.DRAFT else importance
             by_key = {(w.path, w.target_encoding, weighted is not None): w for w in refs}
 
             def encode(missing):
@@ -270,7 +274,7 @@ def coreml_backend(work, checkpoint=None, statistics=None, fidelity=None):
                 return {k: made[by_key[k].id] for k in missing}
             data = reuse(last, list(by_key), encode)
             return {w.id: data[w.path, w.target_encoding, weighted is not None] for w in refs}
-        coreml.build(modules, directory / "coreml", bind, calibration=record, fidelity=fidelity)
+        coreml.build(modules, directory / "coreml", bind, calibration=unweighted, fidelity=fidelity)
     return write
 
 

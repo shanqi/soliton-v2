@@ -174,6 +174,7 @@ def test_lower_weights_a_lut_modes_tables_by_its_calibration(traced_work, tmp_pa
     index = json.loads((traced_work / "lowered" / "coreml" / "functions.json").read_text())
     assert index["calibration"]["sha256"] == "sha256:" + hashlib.sha256(stats.read_bytes()).hexdigest()
     assert index["calibration"]["statistic"] == "mean_square" and index["calibration"]["dataset"] == "random"
+    assert "unweighted" not in index["calibration"]                  # no drafter: the record is as before
     capsys.readouterr()
     path = "language_model.model.layers.0.mlp.down_proj.weight"
     assert run("lower", traced_work, "--mode", "lut4-g32", "--calibration",
@@ -404,3 +405,23 @@ def test_the_statistics_weigh_the_texts_tables_and_not_the_drafters(drafted_work
     monkeypatch.setattr(P5, "bind", recording)
     assert run("lower", drafted_work, "--mode", "lut4-g32", "--calibration", stats, "--head-shards", "2") == 0
     assert set(weighted) == {("text", True), ("mtp", False)}
+    index = json.loads((drafted_work / "lowered" / "coreml" / "functions.json").read_text())
+    assert index["calibration"]["unweighted"] == ["mtp"]
+
+
+def test_a_drafter_is_known_by_its_kind_in_the_spec():
+    """The drafter's encodings follow from the spec's kind `draft`, not from a component's name: another component
+    (an encoder, later) lowers in the stage's mode with its selectors."""
+    from soliton.lower import stage
+
+    assert stage.encoding_of("draft", "head", "exact", ("lm_head",)) == ("lut4-g32", ())
+    assert stage.encoding_of("draft", "extend", "fp16", ("lm_head",)) == ("fp16", ())
+    assert stage.encoding_of("encoder", "head", "exact", ("lm_head",)) == ("exact", ("lm_head",))
+    assert stage.encoding_of("decoder", "decode", "lut4-g32", ()) == ("lut4-g32", ())
+
+
+def test_a_workspace_with_another_component_needs_its_authored_spec(drafted_work, tmp_path, capsys):
+    work = tmp_path / "copy"
+    shutil.copytree(drafted_work / "traced", work / "traced")
+    assert run("lower", work, "--backend", "none") == 1
+    assert "authored/spec.json is missing: run soliton author (traced/ holds text, mtp)" in capsys.readouterr().err
