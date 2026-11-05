@@ -20,8 +20,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=9.2,<10", "jsonschema>=4.26,<5", "pyyaml>=6.0,<7", "ruff==0.17.3"]
-# The MTP head's definition (mlx-vlm's qwen3_5_mtp drafter) for speculative decoding (ADR-042), exactly pinned like
-# mlx-lm; an extra until the compiler imports it (plan step 2.8), since it brings datasets, opencv and servers.
+# The MTP head's stock definition (mlx-vlm's qwen3_5_mtp drafter) for speculative decoding (ADR-042), exactly pinned
+# like mlx-lm: the qwen3_5 package's MTP head is built from mlx-lm's modules and only its parity test imports mlx-vlm
+# (step 2.8), so it stays an extra, since it brings datasets, opencv and servers.
 mtp = ["mlx-vlm==0.7.11"]
 
 # Subcommands of `soliton` (the command itself is the harness's, soliton_harness.cli).

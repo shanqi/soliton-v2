@@ -39,8 +39,10 @@ TEXT = ConfigKeys(consumed=TEXT_FIELDS, ignored={
     "attention_dropout": "training only",
     "mamba_ssm_dtype": "the recurrent state's reference precision; Soliton keeps the state in fp16 and the "
                        "long-context gates judge it",
-    "mtp_num_hidden_layers": "the MTP component (M3); mlx-lm's sanitize drops its weights",
-    "mtp_use_dedicated_embeddings": "the MTP component (M3); mlx-lm's sanitize drops its weights",
+    "mtp_num_hidden_layers": "the mtp component's (ADR-042, M2; its head is mtp.py); the text component's weights "
+                             "hold none of it, as mlx-lm's sanitize drops them",
+    "mtp_use_dedicated_embeddings": "the mtp component's (ADR-042, M2; its head shares the text's embeddings); "
+                                    "mlx-lm's sanitize drops its weights",
     "mlp_only_layers": "which layers of a mixture-of-experts checkpoint keep a dense MLP; guard dense-mlp refuses "
                        "mixture of experts, so every layer is dense, and mlx-lm does not read it"})
 OUTER = ConfigKeys(consumed=frozenset({"model_type", "text_config", "quantization", "architectures"}), ignored={
