@@ -1,4 +1,8 @@
 {
+  "component-source-alone.json": {
+    "path": "/components/1",
+    "keyword": "dependentRequired"
+  },
   "missing-entry-points.json": {
     "path": "/components/0",
     "keyword": "required"

@@ -32,7 +32,8 @@ def inputs(f, rng):
 
 
 @pytest.mark.parametrize("mode", ["fp16", "exact"])
-@pytest.mark.parametrize("entry", ["decode/deep", "prefill/deep", "head", "decode/bf16", "prefill/bf16"])
+@pytest.mark.parametrize("entry", ["decode/deep", "prefill/deep", "head", "decode/bf16", "prefill/bf16", "mtp.extend",
+                                   "mtp.head"])
 def test_the_device_runs_fp16_ne_work_and_meets_the_verifier(traced, entry, mode):
     before = partitioned(traced[entry][0], mode, shards=4 if entry.startswith("head") else 1)
     after = precision.run(before)

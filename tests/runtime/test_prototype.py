@@ -15,7 +15,7 @@ from mlx_lm.utils import load_model
 
 from soliton import bundle, cli, interp, ir
 from soliton.lower import weights as P5
-from soliton.models.qwen3_5.tests.configs import write_tiny
+from soliton.models.qwen3_5.tests.configs import write_tiny, write_tiny_drafter
 from soliton_runtime import prototype
 from soliton_runtime.bundle import BundleError
 
@@ -44,18 +44,24 @@ def tokenizer_files():
     return {"tokenizer.json": tokenizer.to_str(), "tokenizer_config.json": json.dumps(config)}
 
 
-def packaged(root, capacity=128, verify=False, **text):
+def packaged(root, capacity=128, verify=False, drafter=False, **text):
     """The tiny checkpoint (its text config changed by `text`) packaged as a bundle at KV capacity `capacity`, with
-    verify (S = 8), its `states` variant and the head at eight rows when `verify`, its functions planned on the CPU (so
+    verify (S = 8), its `states` variant and the head at eight rows when `verify`, with its MTP drafter as the `mtp`
+    component (its prefill, extend, draft and bare head) when `drafter`, its functions planned on the CPU (so
     degraded): the bundle, its workspace and the checkpoint."""
     (root / "tiny").mkdir()
     checkpoint = write_tiny(root / "tiny", mx.bfloat16, **text)
     for name, contents in tokenizer_files().items():
         (checkpoint / name).write_text(contents)
     work = root / "w"
-    assert run("author", checkpoint, "-w", work) == 0
+    if drafter:
+        (root / "drafter").mkdir()
+        write_tiny_drafter(root / "drafter", dtype=mx.bfloat16)
+    assert run("author", checkpoint, "-w", work, *(("--component", f"mtp={root / 'drafter'}") if drafter else ())) == 0
     shapes = [f"decode=1,{capacity}", f"prefill=64,{capacity}", "head=1",
-              *((f"verify=8,{capacity}", "head=8") if verify else ())]
+              *((f"verify=8,{capacity}", "head=8") if verify else ()),
+              *((f"mtp.prefill=64,{capacity}", f"mtp.extend=8,{capacity}", f"mtp.draft=1,{capacity}", "mtp.head=1",
+                 "mtp.head=8") if drafter else ())]
     assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s))) == 0
     assert run("lower", work, *(("--verify-states",) if verify else ())) == 0
     coreml = work / "lowered" / "coreml"
@@ -76,6 +82,13 @@ def tiny(tmp_path_factory):
     model, _ = load_model(checkpoint)
     model.set_dtype(mx.float32)
     return path, work, model
+
+
+@pytest.fixture(scope="module")
+def drafted(tmp_path_factory):
+    """The tiny checkpoint packaged with its MTP drafter as a second component, which no ABI 1 pipeline runs."""
+    path, work, _ = packaged(tmp_path_factory.mktemp("drafted"), drafter=True)
+    return path, work
 
 
 @pytest.fixture(scope="module")
@@ -656,3 +669,15 @@ def test_a_runtime_refuses_what_it_does_not_implement(tiny, tmp_path, change, me
     (copy / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(BundleError, match=message):
         prototype.Runtime(copy, "cpu_only")
+
+
+def test_a_bundle_with_a_drafter_runs_its_text_as_before(tiny, drafted):
+    """The drafter's component beside the text's (ADR-045): the runtime reads the bundle, and greedy generation through
+    the chunked prefill and decode gives the same tokens and logits as the bundle without it, bit for bit (the text's
+    packages are the same; Core ML's CPU is deterministic)."""
+    def run_bundle(path):
+        return prototype.Session(prototype.Runtime(path, "cpu_only")).generate(PROMPT, 6)
+    want_tokens, want_logits = run_bundle(tiny[0])
+    tokens, logits = run_bundle(drafted[0])
+    assert tokens == want_tokens
+    assert all(np.array_equal(a, b) for a, b in zip(logits, want_logits, strict=True))

@@ -64,7 +64,7 @@ def _results(states):
     return [(f"{role}_out", state) for role, state, _ in states]
 
 
-def block_step(block, S, T, types):
+def block_step(block, S, T, types, entry=None):
     layer, states = block.module, state_inputs(block, T, types)
     hidden = ("hidden", None, mx.zeros((1, S, layer.input_layernorm.weight.shape[0]), types["hidden"]))
     if block.kind == "linear":
@@ -103,7 +103,7 @@ def head_step(model, S, types):
                 [("logits", None)], params)
 
 
-def stack_step(model, S, T, types):
+def stack_step(model, S, T, types, entry=None):
     """mlx-lm's own TextModel call from embeddings to logits, every cache a shim."""
     text, stack = model.language_model, blocks(model)
     states = [state_inputs(b, T, types) for b in stack]

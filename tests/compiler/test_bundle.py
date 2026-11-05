@@ -15,7 +15,7 @@ import mlx.core as mx
 import pytest
 
 from soliton import bundle, cli, ir
-from soliton.models.qwen3_5.tests.configs import write_tiny
+from soliton.models.qwen3_5.tests.configs import write_tiny, write_tiny_drafter
 from soliton_harness import placement
 
 SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" /
@@ -32,15 +32,18 @@ def run(*argv):
     return args.handler(args)
 
 
-def workspace(root, *shapes, check=True, files=None, lower=(), **config):
-    """A tiny checkpoint (with `files` added before authoring) authored, traced and lowered in root/w (with the
-    `lower` options)."""
+def workspace(root, *shapes, check=True, files=None, lower=(), drafter=False, **config):
+    """A tiny checkpoint (with `files` added before authoring; with a drafter checkpoint of its MTP head as the `mtp`
+    component) authored, traced and lowered in root/w (with the `lower` options)."""
     (root / "tiny").mkdir(parents=True)
     checkpoint = write_tiny(root / "tiny", mx.bfloat16, **config)
     for name, text in (files or {}).items():
         (checkpoint / name).write_text(text)
     work = root / "w"
-    assert run("author", checkpoint, "-w", work) == 0
+    if drafter:
+        (root / "drafter").mkdir()
+        write_tiny_drafter(root / "drafter", dtype=mx.bfloat16)
+    assert run("author", checkpoint, "-w", work, *(("--component", f"mtp={root / 'drafter'}") if drafter else ())) == 0
     assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s)),
                *(() if check else ("--no-check",))) == 0
     assert run("lower", work, *lower) == 0
@@ -81,11 +84,12 @@ def bindings(value):
     return [value] if isinstance(value, str) else list(value.values() if isinstance(value, dict) else value)
 
 
-def defined_before_read(component):
-    """Every program's bindings are session inputs, persistent states or earlier steps' outputs."""
+def defined_before_read(component, given=frozenset()):
+    """Every program's bindings are session inputs, persistent states, earlier steps' outputs or those `given` (the
+    driver's)."""
     states = {f"{n}[{layer}]" for s in component["states"] for n in s["names"] for layer in s["layers"]}
     for program, steps in component["step_programs"].items():
-        defined = SESSION | states
+        defined = SESSION | states | set(given)
         for step in steps:
             for b in bindings(step.get("in", [])) + step.get("states", []):
                 assert b in defined, (program, step["op"], b)
@@ -410,3 +414,59 @@ def test_the_bundles_mode_reads_the_lowerings_int8_selectors():
     assert bundle._mode([{"target_encoding": "fp16"}], {"mode": "fp16", "int8": ["lm_head"]}) == "fp16"  # none chosen
     assert bundle._mode([{"target_encoding": e} for e in ("fp16", "lut4-g32")], {"mode": "lut4-g32", "int8": []}) \
         == "lut4-g32"
+
+
+@pytest.fixture(scope="module")
+def drafted(tmp_path_factory):
+    """The tiny checkpoint with its MTP drafter as the `mtp` component (prefill, extend, draft, its bare head at one row
+    and at eight) beside decode and the head, lowered in `exact`, packaged."""
+    root = tmp_path_factory.mktemp("drafted")
+    work, _ = workspace(root, "decode=1,128", "head=1", "mtp.prefill=64,128", "mtp.extend=8,128", "mtp.draft=1,128",
+                        "mtp.head=1", "mtp.head=8", drafter=True)
+    out = root / "tiny.soliton"
+    assert package(work, out, residency(work)) == 0
+    return out
+
+
+def test_the_drafter_is_a_component_of_its_own_that_no_pipeline_runs(drafted, capsys):
+    """components/mtp/ holds its packages; its programs' token rows are the embedding lookup's (`e`), their hidden
+    rows the driver's (`h`), extend and draft end in its bare head at their rows and sampling, prefill in the KV
+    writes; its masks are those of the text's entry points of their rows. The chat pipeline runs the text alone, the
+    fidelity mode is the text's (`exact`, beside the drafter's lut4-g32 head) and the report keys the drafter's weights
+    by its name. The manifest matches its schema and soliton verify passes."""
+    manifest = json.loads((drafted / "manifest.json").read_text())
+    jsonschema.validate(manifest, SCHEMA)
+    text, mtp = manifest["components"]
+    assert (text["name"], text["kind"], mtp["name"], mtp["kind"]) == ("text", "decoder", "mtp", "draft")
+    defined_before_read(text)
+    defined_before_read(mtp, given={"h"})
+    assert sorted((drafted / "components" / "mtp").iterdir()) and all(
+        f["package"].startswith("components/mtp/mtp_") for f in mtp["functions"])
+    functions = {f"{f['package'].rsplit('/', 1)[1].removesuffix('.mlpackage')}.{f['name']}" for f in mtp["functions"]}
+    assert functions == {"mtp_sb00.prefill_t128", "mtp_sb00.extend_t128", "mtp_sb00.draft_t128",
+                         *(f"mtp_head_0{j}.{n}" for j in range(4) for n in ("head", "head_s8"))}
+    assert set(mtp["step_programs"]) == {"prefill_t128", "extend_t128", "draft_t128"}
+    assert mtp["states"] == [{"kind": "kv", "layers": [0], "shape_per_layer": [1, 128, 1, "T"], "dtype": "fp16",
+                              "names": ["kv_k", "kv_v"], "buckets": [128], "pattern": "readonly_io"}]
+    for name, mask, head in (("prefill_t128", "prefill", None), ("extend_t128", "verify", "head_s8"),
+                             ("draft_t128", "decode", "head")):
+        steps = mtp["step_programs"][name]
+        assert steps[0]["op"] == "host.embedding_lookup" and steps[0]["out"] == "e"
+        call = next(s for s in steps if s["op"] == "predict")
+        assert call["in"]["hidden"] == "h" and call["in"]["embeddings"] == "e" and call["out"]["hidden_out"] == "h_out"
+        assert next(s for s in steps if s["op"] == "host.make_mask")["kind"] == mask
+        if head is None:
+            assert steps[-1]["op"] == "host.kv_store"
+        else:
+            assert [s["function"] for s in steps if s["op"] == "predict"][1:] == [f"mtp_head_0{j}.{head}"
+                                                                                 for j in range(4)]
+            assert [s["op"] for s in steps[-2:]] == ["host.logits_merge", "host.sample"]
+    assert [p["components"] for p in manifest["pipelines"]] == [["text"]]
+    assert manifest["fidelity"]["mode"] == "exact"
+    report = json.loads((drafted / "reports" / "weights.json").read_text())
+    assert report["mtp/language_model.lm_head.weight"] == {**report["mtp/language_model.lm_head.weight"],
+                                                          "component": "mtp", "target_encoding": "lut4-g32"}
+    assert report["language_model.lm_head.weight"]["target_encoding"] == "exact"
+    source = json.loads((drafted / "provenance" / "source.json").read_text())
+    assert set(source["components"]) == {"mtp"}
+    assert run("verify", drafted) == 0

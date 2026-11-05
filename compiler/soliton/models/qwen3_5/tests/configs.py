@@ -1,13 +1,13 @@
 """Configs for the qwen3_5 package tests: the tiny random model (the 27B's 3:1 DeltaNet head ratio at 4 layers and
-256 hidden), written as a checkpoint when a test needs one, and the real checkpoints' config.json files in configs/
-(public, Apache-2.0)."""
+256 hidden), written as a checkpoint when a test needs one, and its MTP head as a drafter checkpoint; and the real
+checkpoints' config.json files in configs/, the drafters' in configs/drafters/ (public, Apache-2.0)."""
 import copy
 import json
 import pathlib
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_unflatten
 from mlx_lm.models import qwen3_5
 
 CONFIGS = pathlib.Path(__file__).resolve().parent / "configs"
@@ -40,6 +40,44 @@ def real(name):
 
 
 REAL = sorted(p.stem for p in CONFIGS.glob("*.json"))
+DRAFTERS = sorted(p.stem for p in (CONFIGS / "drafters").glob("*.json"))
+
+
+def real_drafter(name):
+    return json.loads((CONFIGS / "drafters" / f"{name}.json").read_text())
+
+
+def tiny_drafter(**text):
+    """The tiny model's MTP head as mlx_vlm.convert writes a drafter's config: the main model's text config (with
+    `text` changed), its quantization, mlx-vlm's draft block size."""
+    main = tiny()
+    main["text_config"].update(mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False)
+    main["text_config"].update(text)
+    return {"block_size": 3, "model_type": "qwen3_5_mtp", "quantization": dict(main["quantization"]),
+            "quantization_config": dict(main["quantization"]), "text_config": main["text_config"],
+            "tie_word_embeddings": False, "vision_config": {}}
+
+
+def write_tiny_drafter(directory, config=None, scale=0.5, dtype=mx.float32):
+    """A drafter checkpoint of the tiny model's MTP head (tiny_drafter(), or `config`): random weights (seeded; the
+    norms random too, around 1) in `dtype`, quantized as its config says, saved under the head's names as
+    mlx_vlm.convert saves them. Returns the directory."""
+    from soliton.models.qwen3_5 import mtp
+
+    config = config or tiny_drafter()
+    mx.random.seed(1)
+    head = mtp.MTPHead(qwen3_5.TextModelArgs.from_dict(config["text_config"]))
+    head.update(tree_unflatten([(k, 1.0 + mx.random.normal(v.shape) * 0.1 if v.ndim == 1 else
+                                 mx.random.normal(v.shape) * scale / v.shape[-1] ** 0.5)
+                                for k, v in tree_flatten(head.parameters())]))
+    head.set_dtype(dtype)
+    if q := config.get("quantization"):
+        nn.quantize(head, group_size=q["group_size"], bits=q["bits"])
+    directory = pathlib.Path(directory)
+    mx.save_safetensors(str(directory / "model.safetensors"), dict(tree_flatten(head.parameters())),
+                        metadata={"format": "mlx"})
+    (directory / "config.json").write_text(json.dumps(config))
+    return directory
 
 
 def write_tiny(directory, dtype=mx.float32, quantized=True, predicate=None, **text):

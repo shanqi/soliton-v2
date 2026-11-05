@@ -58,9 +58,11 @@ def _settings(quantization):
 
 class WeightStore:
     """`quantization` is what mlx-lm's loader applies, as the author stage records it (ModelSpec.quantization), when
-    the checkpoint's layers differ from config.json's settings; without it, config.json's settings stand."""
+    the checkpoint's layers differ from config.json's settings; without it, config.json's settings stand.
+    `components` maps a parameter-path prefix (`mtp.`) to the store of a component authored from a checkpoint of its
+    own: this store holds that store's tensors under the prefix, each in its own quantization settings."""
 
-    def __init__(self, directory, quantization=None):
+    def __init__(self, directory, quantization=None, components=None):
         self.directory = pathlib.Path(directory)
         config = json.loads((self.directory / "config.json").read_text())
         self.quantization = (quantization if quantization is not None else
@@ -68,6 +70,20 @@ class WeightStore:
         self.tensors = {}
         for path in sorted(self.directory.glob("*.safetensors")):
             self.tensors.update({name: (path, *t) for name, t in _tensors(path).items()})
+        self.components = dict(components or {})
+        for prefix, store in self.components.items():
+            clash = sorted(n for n in self.tensors if n.startswith(prefix))
+            if clash:
+                raise ValueError(f"{self.directory} holds {clash[0]}, a name under component prefix {prefix}")
+            self.tensors.update({prefix + name: entry for name, entry in store.tensors.items()})
+
+    def _component(self, path):
+        """(prefix, store) of the component whose tensors `path` names, or (None, None) for this checkpoint's."""
+        return next(((p, s) for p, s in self.components.items() if path.startswith(p)), (None, None))
+
+    def component(self, path):
+        """The prefix of the component checkpoint that holds parameter `path`, or None for this checkpoint's."""
+        return self._component(path)[0]
 
     def paths(self):
         """Every parameter path: tensor names, with an affine weight's scales and biases folded into its entry."""
@@ -78,6 +94,9 @@ class WeightStore:
         return name.rsplit(".", 1)[0] + ".weight"
 
     def _parts(self, path):
+        prefix, store = self._component(path)
+        if store is not None:
+            return [prefix + name for name in store._parts(path.removeprefix(prefix))]
         if path not in self.tensors:
             raise WeightError(f"the checkpoint has no parameter {path}")
         module = path.removesuffix(".weight")
@@ -87,7 +106,10 @@ class WeightStore:
 
     def source_format(self, path):
         """{"kind": "fp32" | "fp16" | "bf16"}, or {"kind": "affine", "bits", "group_size"} from the quantization
-        settings (a module's own entry overrides the defaults)."""
+        settings (a module's own entry overrides the defaults); a component's parameter in that component's."""
+        prefix, store = self._component(path)
+        if store is not None:
+            return store.source_format(path.removeprefix(prefix))
         parts = self._parts(path)
         if len(parts) > 1:
             defaults, modules = _settings(self.quantization)

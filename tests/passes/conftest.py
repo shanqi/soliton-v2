@@ -1,17 +1,20 @@
 """Fixtures for the pass tests: the tiny qwen3_5 checkpoint traced at decode, prefill, verify and the head (at one row
-and at verify's eight), with its weights for the interpreter."""
+and at verify's eight), and its MTP drafter (ADR-045) at prefill, extend, draft and its bare head, with their weights
+for the interpreter."""
 import mlx.core as mx
 import pytest
 from mlx_lm.utils import load_model
 
-from soliton import authoring, ir
-from soliton.models.qwen3_5 import FAMILY
-from soliton.models.qwen3_5.tests.configs import write_tiny
-from soliton.trace.stage import Weights, trace_head, trace_stack
+from soliton import authoring
+from soliton.models.qwen3_5 import FAMILY, mtp
+from soliton.models.qwen3_5.tests.configs import tiny_drafter, write_tiny, write_tiny_drafter
+from soliton.trace.stage import Weights, trace_head, trace_stack, weight_store
 
 T = 32
 SHAPES = {"decode": 1, "prefill": 16, "verify": 8}
 VERIFY = SHAPES["verify"]
+DRAFTS = {"mtp.prefill": ("prefill", 16), "mtp.extend": ("extend", VERIFY), "mtp.draft": ("draft", 1)}
+DRAFTED = ("", "/bf16")            # the variants traced with a drafter
 
 
 @pytest.fixture(scope="session")
@@ -22,7 +25,9 @@ def traced(tmp_path_factory):
     bfloat16 one, as the real checkpoints are stored, as "decode/bf16", "prefill/bf16", "head/bf16", of one whose
     DeltaNet has one value head per key head and value heads narrower than key heads (dk 32, dv 16) as "…/gdn", of
     one with two schedule periods (8 blocks) as "…/deep", of one whose LM head is 8-bit in groups of 32 and down
-    projections 8-bit in groups of 128 as "…/mixed", and of one whose LM head is not quantized as "…/densehead". Each
+    projections 8-bit in groups of 128 as "…/mixed", and of one whose LM head is not quantized as "…/densehead". The
+    base and bfloat16 variants have a drafter checkpoint of their MTP head too, traced as "mtp.prefill", "mtp.extend",
+    "mtp.draft", "mtp.head" and "mtp.head_s8" (with the suffix), its MLX model as out["drafter" + suffix]. Each
     module's store is out["store" + suffix]."""
     out = {}
     def mixed(path, m):
@@ -39,18 +44,31 @@ def traced(tmp_path_factory):
                 (mx.float32, "/densehead", {}, lambda path, m: not path.endswith("lm_head") and
                  hasattr(m, "to_quantized")))
     for dtype, suffix, text, predicate in variants:
-        d = write_tiny(tmp_path_factory.mktemp(f"tiny{suffix.strip('/') or 'base'}"), dtype, predicate=predicate,
-                       **text)
+        name = suffix.strip('/') or 'base'
+        d = write_tiny(tmp_path_factory.mktemp(f"tiny{name}"), dtype, predicate=predicate, **text)
+        components = {"mtp": write_tiny_drafter(tmp_path_factory.mktemp(f"drafter{name}"), tiny_drafter(**text),
+                                                dtype=dtype)} if suffix in DRAFTED else {}
         model = load_model(d, lazy=True)[0]
-        spec = authoring.author(d)
-        store = ir.WeightStore(d, spec.quantization or {})
+        spec = authoring.author(d, components=components)
+        store = weight_store(d, spec, components)
         out["store" + suffix] = store
         with FAMILY.patched():
             types = FAMILY.tracing.types(model)
             for entry, S in SHAPES.items():
                 module, _ = trace_stack(model, FAMILY, spec, S, T, Weights(store), types, entry=entry)
                 out[entry + suffix] = (module, store.bind(module))
-            for name, S in (("head", 1), ("head_s8", VERIFY)):
+            for head, S in (("head", 1), ("head_s8", VERIFY)):
                 module, _ = trace_head(model, FAMILY, spec, S, Weights(store), types)
-                out[name + suffix] = (module, store.bind(module))
+                out[head + suffix] = (module, store.bind(module))
+            if components:
+                drafter = mtp.load_model(components["mtp"], model)
+                out["drafter" + suffix] = drafter
+                drafted = mtp.types(drafter)
+                for key, (entry, S) in DRAFTS.items():
+                    module, _ = trace_stack(drafter, FAMILY, spec, S, T, Weights(store), drafted, entry=entry,
+                                            component="mtp")
+                    out[key + suffix] = (module, store.bind(module))
+                for head, S in (("mtp.head", 1), ("mtp.head_s8", VERIFY)):
+                    module, _ = trace_head(drafter, FAMILY, spec, S, Weights(store), drafted, component="mtp")
+                    out[head + suffix] = (module, store.bind(module))
     return out

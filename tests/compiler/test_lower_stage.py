@@ -22,7 +22,7 @@ from safetensors.numpy import save_file
 from soliton import cli, interp, ir
 from soliton.backends import coreml
 from soliton.lower import weights as P5
-from soliton.models.qwen3_5.tests.configs import write_tiny
+from soliton.models.qwen3_5.tests.configs import write_tiny, write_tiny_drafter
 
 SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json").read_text())
 
@@ -341,3 +341,66 @@ def test_every_function_of_a_wider_bundle_is_planned_on_the_neural_engine(tmp_pa
             planned[name, function] = "plan: neural_engine 100.0%" in proc.stdout and \
                 "verdict: ne_planned" in proc.stdout
     assert len(planned) == 6 and all(planned.values()), planned
+
+
+@pytest.fixture(scope="module")
+def drafted_work(tmp_path_factory):
+    """The tiny checkpoint with its MTP drafter, traced at decode and the head, the drafter at extend, draft and its
+    bare head at their rows."""
+    checkpoint = write_tiny(tmp_path_factory.mktemp("tiny"), mx.bfloat16)
+    drafter = write_tiny_drafter(tmp_path_factory.mktemp("drafter"), dtype=mx.bfloat16)
+    work = tmp_path_factory.mktemp("work") / "w"
+    assert run("author", checkpoint, "-w", work, "--component", f"mtp={drafter}") == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,128", "--shape", "head=1",
+               "--shape", "mtp.extend=8,128", "--shape", "mtp.draft=1,128", "--shape", "mtp.head=1",
+               "--shape", "mtp.head=8", "--no-check") == 0
+    return work
+
+
+@pytest.mark.parametrize("mode, int8", [("exact", ()), ("lut4-g32", ("lm_head",))])
+def test_the_drafter_lowers_beside_the_text_its_head_in_lut4_g32(drafted_work, mode, int8, capsys):
+    """lowered/mtp/ holds the drafter's programs, each passing the verifier; its packages are `mtp_sb00` and
+    `mtp_head_<NN>`; its bare head is lut4-g32 in every mode and the int8 selectors, the text's, never reach it."""
+    argv = [a for s in int8 for a in ("--int8", s)]
+    assert run("lower", drafted_work, "--mode", mode, *argv, "--head-shards", "2") == 0
+    out = capsys.readouterr().out
+    assert "mtp/extend@S8,T128: program extend: 1 calls (segment × 1" in out
+    assert "mtp/head@S8: program head: 2 calls" in out
+    lowered = drafted_work / "lowered" / "mtp"
+    assert sorted(p.name for p in lowered.iterdir()) == ["draft@S1,T128.ir.json", "extend@S8,T128.ir.json",
+                                                         "head@S1.ir.json", "head@S8.ir.json"]
+    for path in lowered.iterdir():
+        module = ir.loads(path.read_text())
+        assert ir.verify(module) == [], path.name
+        jsonschema.validate(ir.to_dict(module), SCHEMA)
+        assert module.metadata["trace"]["component"] == "mtp"
+    head = ir.loads((lowered / "head@S1.ir.json").read_text())
+    assert {w.target_encoding for w in head.weights} == {"lut4-g32"}
+    text_head = ir.loads((drafted_work / "lowered" / "text" / "head@S1.ir.json").read_text())
+    lm_head = next(w for w in text_head.weights if w.path == "language_model.lm_head.weight")
+    assert lm_head.target_encoding == ("int8-pc" if int8 else "exact")
+    extend = ir.loads((lowered / "extend@S8,T128.ir.json").read_text())
+    projections = {w.target_encoding for w in extend.weights if w.path.startswith("mtp.") and "norm" not in w.path}
+    assert projections == {"exact" if mode == "exact" else "lut4-g32"}
+    program = extend.functions[0]
+    assert [p.role for p in program.args][:2] == ["hidden", "embeddings"]
+    index = json.loads((drafted_work / "lowered" / "coreml" / "functions.json").read_text())
+    assert sorted(index["packages"]) == ["head_00", "head_01", "mtp_head_00", "mtp_head_01", "mtp_sb00", "sb00"]
+    assert sorted(index["packages"]["mtp_sb00"]["functions"]) == ["draft_t128", "extend_t128"]
+    assert index["calls"]["mtp/extend@S8,T128.ir.json"] == [{"package": "mtp_sb00", "function": "extend_t128"}]
+    assert sorted(index["packages"]["mtp_head_00"]["functions"]) == ["head", "head_s8"]
+
+
+def test_the_statistics_weigh_the_texts_tables_and_not_the_drafters(drafted_work, tmp_path, monkeypatch):
+    """Calibration statistics are the main model's own inputs, so `--calibration` weighs the text's palettized tables
+    alone; the drafter's (whose head reads the drafter's output) weigh every value alike, and the statistics need no
+    entry for them."""
+    stats = calibration_file(tmp_path / "stats.safetensors", drafted_work)       # the text's weights only
+    weighted, stock = [], P5.bind
+
+    def recording(module, store, importance=None):
+        weighted.append((module.metadata["trace"].get("component", "text"), importance is not None))
+        return stock(module, store, importance)
+    monkeypatch.setattr(P5, "bind", recording)
+    assert run("lower", drafted_work, "--mode", "lut4-g32", "--calibration", stats, "--head-shards", "2") == 0
+    assert set(weighted) == {("text", True), ("mtp", False)}

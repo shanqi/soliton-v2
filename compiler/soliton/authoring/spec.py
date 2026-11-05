@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 FORMAT, FORMAT_VERSION = "soliton-model-spec", 1
 FIDELITY_MODES = ("exact", "fp16", "int4-pc", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc", "mixed")
 HOST_STAGES = ("embedding_lookup", "tokenizer", "chat_template", "sampling")
+OWN_CHECKPOINT = ("source", "quantization", "guards", "config_keys")     # a component's record of its own checkpoint
 
 
 @dataclass
@@ -31,7 +32,10 @@ class StateSpec:
 
 @dataclass
 class Component:
-    """An independently compiled sub-model with its own weights, entry points and states."""
+    """An independently compiled sub-model with its own weights, entry points and states. A component authored from a
+    checkpoint of its own (a drafter's, say) records that checkpoint as the spec records the main one: its `source`,
+    `quantization`, the `guards` it passed and its `config_keys`; they are None for a component of the main
+    checkpoint."""
     name: str
     kind: str
     mlx_module: str
@@ -39,6 +43,10 @@ class Component:
     block_schedule: dict
     entry_points: list
     states: list
+    source: dict | None = None
+    quantization: dict | None = None
+    guards: list | None = None
+    config_keys: dict | None = None
 
 
 @dataclass
@@ -72,6 +80,9 @@ class ModelSpec:
             for e in c["entry_points"]:
                 if e["buckets"] is None:
                     del e["buckets"]
+            if c["source"] is None:
+                for key in OWN_CHECKPOINT:
+                    del c[key]
         if d["config_keys"] is None:
             del d["config_keys"]
         order = ["format", "format_version", "family", "source", "toolchain", "quantization", "fidelity_modes",

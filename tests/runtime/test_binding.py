@@ -8,7 +8,7 @@ import os
 
 import numpy as np
 import pytest
-from test_prototype import PROMPT, tiny, two_segments, verifying  # noqa: F401 - the bundles, as fixtures
+from test_prototype import PROMPT, drafted, tiny, two_segments, verifying  # noqa: F401 - the bundles, as fixtures
 
 from soliton_runtime import binding, prototype
 
@@ -58,6 +58,16 @@ def test_a_bundle_with_verify_programs_runs_as_before(lib, verifying):  # noqa: 
     """ABI 1 on a bundle that also holds verify, its `states` variant and the head at eight rows (ADR-042), which no
     ABI 1 call runs: the prototype's tokens and logits, bit for bit, through the chunked prefill and decode."""
     path, _ = verifying
+    want_tokens, want_logits = prototype_run(path, PROMPT, 6)
+    with binding.open(path, units="cpu_only") as bundle, bundle.session() as session:
+        tokens, logits = session.generate(PROMPT, 6)
+    assert tokens == want_tokens and same(logits, want_logits)
+
+
+def test_a_bundle_with_a_drafter_runs_as_before(lib, drafted):  # noqa: F811
+    """ABI 1 on a bundle that also holds the MTP drafter's component (ADR-045), which no ABI 1 pipeline runs: the
+    reader accepts its programs, and the prototype's tokens and logits come back, bit for bit."""
+    path, _ = drafted
     want_tokens, want_logits = prototype_run(path, PROMPT, 6)
     with binding.open(path, units="cpu_only") as bundle, bundle.session() as session:
         tokens, logits = session.generate(PROMPT, 6)

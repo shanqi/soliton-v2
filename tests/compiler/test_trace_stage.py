@@ -12,7 +12,7 @@ from mlx_lm.utils import load_model
 
 from soliton import authoring, cli, ir
 from soliton.models.qwen3_5 import FAMILY
-from soliton.models.qwen3_5.tests.configs import write_tiny
+from soliton.models.qwen3_5.tests.configs import write_tiny, write_tiny_drafter
 from soliton.trace import TraceError, replay, stage
 
 SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json").read_text())
@@ -204,3 +204,80 @@ def test_mlx_s_own_refusals_name_the_block(tiny_traced, checkpoint):
     with authoring.installed(pure_ops, *(m.override() for m in FAMILY.markers)), pytest.raises(
             TraceError, match=r"qwen3_5 block 0 \(language_model.model.layers.0\): .*Contiguous"):
         stage.trace_stack(model, FAMILY, spec, 1, 32, stage.Weights(ir.WeightStore(checkpoint)), types)
+
+
+@pytest.fixture(scope="module")
+def drafter(tmp_path_factory):
+    """A drafter checkpoint of the tiny bfloat16 checkpoint's MTP head."""
+    return write_tiny_drafter(tmp_path_factory.mktemp("drafter"), dtype=mx.bfloat16)
+
+
+DRAFTED = ["--shape", "mtp.prefill=64,128", "--shape", "mtp.extend=8,128", "--shape", "mtp.draft=1,128",
+           "--shape", "mtp.head=1", "--shape", "mtp.head=8"]
+
+
+def test_a_component_from_a_checkpoint_of_its_own_traces_into_its_own_directory(checkpoint, drafter, tmp_path,
+                                                                                capsys):
+    """`soliton trace` finds the drafter checkpoint from the authored spec: traced/mtp/ holds its block at each entry
+    point and its bare head at one row and eight, each naming its component; their weights are the drafter's under
+    `mtp.` and the main model's final norm and LM head, the index naming the drafter's; every module replays MLX."""
+    work = tmp_path / "work"
+    assert run("author", checkpoint, "-w", work, "--component", f"mtp={drafter}") == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,128", *DRAFTED) == 0
+    out = capsys.readouterr().out
+    assert "mtp.extend S=8 T=128: mtp × 1" in out and "mtp.head S=8: head, 1 ops" in out
+    traced = work / "traced"
+    assert sorted(p.name for p in (traced / "mtp").iterdir()) == [
+        "draft@S1,T128.ir.json", "extend@S8,T128.ir.json", "head@S1.ir.json", "head@S8.ir.json",
+        "prefill@S64,T128.ir.json"]
+    assert sorted(p.name for p in (traced / "text").iterdir()) == ["decode@S1,T128.ir.json"]
+    extend = ir.loads((traced / "mtp" / "extend@S8,T128.ir.json").read_text())
+    assert ir.verify(extend) == []
+    jsonschema.validate(ir.to_dict(extend), SCHEMA)
+    assert extend.metadata["trace"] == {"device": "gpu", "entry": "extend", "seq_len": 8, "capacity": 128,
+                                        "component": "mtp"}
+    assert [(t.name, t.function, [i.name for i in t.instances]) for t in extend.templates] == [
+        ("mtp", "block_mtp", ["layer0"])]
+    assert [p.role for p in extend.function("block_mtp").args] == ["embeddings", "hidden", "position", "mask", "kv_k",
+                                                                  "kv_v"]
+    assert {s.name for s in extend.states} == {"kv_k[0]", "kv_v[0]"}
+    paths = {w.path for w in extend.weights}
+    assert "language_model.model.norm.weight" in paths and "mtp.fc.weight" in paths and len(paths) == 16
+    drafted = ir.WeightStore(drafter)
+    assert all(w.content_hash == drafted.content_hash(w.path.removeprefix("mtp.")) for w in extend.weights
+               if w.path.startswith("mtp."))
+    head = ir.loads((traced / "mtp" / "head@S8.ir.json").read_text())
+    assert {w.path for w in head.weights} == {"language_model.lm_head.weight"}
+    assert head.metadata["trace"]["component"] == "mtp"
+    index = json.loads((traced / "weights.index.json").read_text())
+    assert index["mtp.fc.weight"]["component"] == "mtp" and "component" not in index["language_model.lm_head.weight"]
+    assert index["mtp.fc.weight"]["format"] == {"kind": "affine", "bits": 4, "group_size": 64}
+    goldens = json.loads((traced / "goldens" / "histograms.json").read_text())
+    assert goldens["mtp.draft@S1,T128"]["mtp"]["RMSNorm"] == 7 and goldens["mtp.extend@S8,T128"]["mtp"]["RMSNorm"] == 8
+    assert json.loads((traced / "checks.json").read_text()) == {"replay": "passed"}
+
+
+def test_the_default_shapes_take_every_component(checkpoint, drafter):
+    spec = authoring.author(checkpoint, components={"mtp": drafter})
+    assert stage.shapes_of(spec)[5:] == [("mtp.prefill", 64, 8192), ("mtp.extend", 8, 8192), ("mtp.draft", 1, 8192),
+                                         ("mtp.head", 1, None), ("mtp.head", 8, None)]
+
+
+@pytest.mark.parametrize("shape, message", [
+    ("mtp.verify=8,32", "verify is not an entry point of qwen3_5's mtp component"),
+    ("mtp.extend=4,32", "extend takes S = 8 new tokens per call, not 4"),
+    ("mtp.head=4", "the head takes S = 1 or 8 rows per call"),
+    ("vision.decode=1,32", "qwen3_5's spec has no component vision"),
+])
+def test_a_components_shapes_are_checked_against_its_spec(checkpoint, drafter, tmp_path, capsys, shape, message):
+    work = tmp_path / "work"
+    assert run("author", checkpoint, "-w", work, "--component", f"mtp={drafter}") == 0
+    assert run("trace", checkpoint, "-w", work, "--shape", shape) == 1
+    assert message in capsys.readouterr().err
+
+
+def test_trace_needs_the_components_the_spec_was_authored_with(checkpoint, drafter, tmp_path):
+    work = tmp_path / "work"
+    authoring.write_authored(checkpoint, work, components={"mtp": drafter})
+    with pytest.raises(ValueError, match=r"with the components given: none\): re-run soliton author"):
+        stage.trace(checkpoint, work, [("decode", 1, 32)])

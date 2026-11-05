@@ -1,9 +1,12 @@
-"""Stage 3's IR half (02-workflow.md): each module of the workspace's traced/ through the passes into lowered/text/,
-under the same file name (and a verify module's `states` variant beside it, when asked for). A module takes PIPELINE
-in the fidelity mode, then P10 (a stack's segments and step program, the head's vocabulary shards and its program) and
-the device's precision, and must then pass the verifier, whose Neural Engine rules apply to it; the entry points must
-declare every state they share alike. The back end's half (P11's packages) is the caller's, as this package may not
-import a back end. lowered/ is built aside and replaces the old one only when the whole stage succeeds."""
+"""Stage 3's IR half (02-workflow.md): each module of the workspace's traced/<component>/ through the passes into
+lowered/<component>/, under the same file name (and a verify module's `states` variant beside it, when asked for). A
+module takes PIPELINE in the fidelity mode, then P10 (a stack's segments and step program, the head's vocabulary
+shards and its program) and the device's precision, and must then pass the verifier, whose Neural Engine rules apply
+to it; a component's entry points must declare every state they share alike. The mtp drafter's modules (ADR-045) take
+the stage's mode, without its int8 selectors, and its bare head DRAFT_HEAD in every mode: a draft's encodings change
+how many drafts are accepted, never the text. The back end's half (P11's packages) is the caller's, as this package
+may not import a back end; it takes the modules by key, a main component's file name or `<component>/<file name>`.
+lowered/ is built aside and replaces the old one only when the whole stage succeeds."""
 import pathlib
 import shutil
 from collections import Counter
@@ -13,7 +16,8 @@ from soliton import ir
 from . import PIPELINE, layout, linear_attention, partition, precision
 from . import weights as P5
 
-COMPONENT = "text"
+COMPONENT = "text"           # the main component; the others' modules name theirs in their metadata
+DRAFT_HEAD = "lut4-g32"      # the mtp drafter's bare head, in every mode (ADR-045)
 
 
 CASTS = frozenset({"soliton.cast", "mlx.AsType"})
@@ -102,44 +106,73 @@ def variant_file(name, variant):
     return f"{name.removesuffix('.ir.json')}.{variant}.ir.json"
 
 
+def module_key(component, name):
+    """A lowered module's key for the back end: its file name, prefixed by its component's when not the main one."""
+    return name if component == COMPONENT else f"{component}/{name}"
+
+
+def component_of(module):
+    """The spec component a traced or lowered module belongs to (its metadata names any but the main one)."""
+    return module.metadata.get("trace", {}).get("component", COMPONENT)
+
+
+def components_of(traced):
+    """{component: its traced module files} for each directory of traced/ that holds IR modules (not goldens/): the
+    main component first, then the others by name."""
+    found = {d.name: sorted(d.glob("*.ir.json")) for d in traced.iterdir() if d.is_dir()} if traced.is_dir() else {}
+    return {c: found[c] for c in sorted(found, key=lambda n: (n != COMPONENT, n)) if found[c]}
+
+
+def encoding_of(component, entry, mode, int8):
+    """(mode, int8 selectors) a module lowers in: the stage's for the main component; for the mtp drafter the stage's
+    mode without the selectors, and DRAFT_HEAD for its head."""
+    if component == COMPONENT:
+        return mode, int8
+    return (DRAFT_HEAD if entry == "head" else mode), ()
+
+
 def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None, int8=(), verify_states=False):
     """Stage 3 for the workspace `work` in fidelity mode `mode`, the weights the `int8` selectors choose int8-pc (P5):
-    the head in `head_shards` vocabulary shards, the stack in segments of `periods` schedule periods; with
+    each head in `head_shards` vocabulary shards, each stack in segments of `periods` schedule periods; with
     `verify_states`, each verify module a second time as its `states` variant (variant_file); then
-    `backend(directory, modules)`, if given, writes the back end's output for the lowered modules (by file name) into
-    the new lowered/ before it replaces the old. Returns the IR files written. ValueError, before the back end runs,
-    for a selector that chooses no weight in any module, or `verify_states` without a traced verify module."""
+    `backend(directory, modules)`, if given, writes the back end's output for the lowered modules (by key,
+    module_key) into the new lowered/ before it replaces the old. Returns the IR files written. ValueError, before the
+    back end runs, for a selector that chooses no weight in any of the main component's modules, or `verify_states`
+    without a traced verify module."""
     work = pathlib.Path(work)
-    traced = work / "traced" / COMPONENT
-    files = sorted(traced.glob("*.ir.json")) if traced.is_dir() else []
-    if not files:
-        raise FileNotFoundError(f"{traced} holds no IR modules: run soliton trace first")
-    modules = [(path, ir.loads(path.read_text())) for path in files]
-    if verify_states and not any(m.metadata.get("trace", {}).get("entry") == "verify" for _, m in modules):
-        raise ValueError(f"{traced} holds no verify module for --verify-states: trace the verify entry point")
+    main = work / "traced" / COMPONENT
+    found = components_of(work / "traced")
+    if not found.get(COMPONENT):
+        raise FileNotFoundError(f"{main} holds no IR modules: run soliton trace first")
+    modules = [(c, path, ir.loads(path.read_text())) for c, files in found.items() for path in files]
+    if verify_states and not any(m.metadata.get("trace", {}).get("entry") == "verify" for _, _, m in modules):
+        raise ValueError(f"{main} holds no verify module for --verify-states: trace the verify entry point")
     out, partial = work / "lowered", work / "lowered.partial"
     shutil.rmtree(partial, ignore_errors=True)
     written, lowered, chose = [], {}, set()
     try:
-        (partial / COMPONENT).mkdir(parents=True)
-        for path, traced_module in modules:
+        for component, path, traced_module in modules:
+            (partial / component).mkdir(parents=True, exist_ok=True)
             entry = traced_module.metadata.get("trace", {}).get("entry")
-            chose.update(P5.selected(traced_module, int8).values())
+            own_mode, own_int8 = encoding_of(component, entry, mode, int8)
+            chose.update(P5.selected(traced_module, own_int8).values())
             for variant, name in [(None, path.name)] + ([("states", variant_file(path.name, "states"))]
                                                         if verify_states and entry == "verify" else []):
+                key = module_key(component, name)
                 try:
-                    module = lower_module(traced_module, mode, head_shards if entry == "head" else 1, periods, int8,
-                                          variant)
+                    module = lower_module(traced_module, own_mode, head_shards if entry == "head" else 1, periods,
+                                          own_int8, variant)
                 except ValueError as e:
-                    raise ValueError(f"{name}: {e}") from None
-                (partial / COMPONENT / name).write_text(ir.dumps(module))
-                written.append(out / COMPONENT / name)
-                lowered[name] = module
-                log(f"{name.removesuffix('.ir.json')}: {summary(module)}")
+                    raise ValueError(f"{key}: {e}") from None
+                (partial / component / name).write_text(ir.dumps(module))
+                written.append(out / component / name)
+                lowered[key] = module
+                log(f"{key.removesuffix('.ir.json')}: {summary(module)}")
         idle = [s for s in dict.fromkeys(int8) if s not in chose]
         if idle:
-            raise ValueError(f"the int8 selector {idle[0]} chooses no weight in {traced}")
-        shared_states(lowered)
+            raise ValueError(f"the int8 selector {idle[0]} chooses no weight in {main}")
+        for component in found:
+            shared_states({k: m for k, m in lowered.items() if component_of(m) == component})
         if backend is not None:
             backend(partial, lowered)
     except BaseException:

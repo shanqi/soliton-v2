@@ -1,6 +1,9 @@
 """The family registry and the author stage (03-model-packages.md). A model package registers a Family under the
 config.json `model_type` values it takes; resolve() finds a checkpoint's family, and author() checks the config
-against the family's guards and returns its ModelSpec with the source, toolchain, overrides and markers recorded."""
+against the family's guards and returns its ModelSpec with the source, toolchain, overrides and markers recorded. A
+family may also author components from checkpoints of their own (ExtraComponent; ADR-045's `mtp` drafter): each
+such checkpoint passes the component's guards, which see the main checkpoint's config too, and its component records
+its source, quantization, guards and config keys."""
 import contextlib
 import difflib
 import hashlib
@@ -24,13 +27,31 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(eq=False)
+class ExtraComponent:
+    """A component a family authors from a checkpoint of its own. `build(config, checkpoint)` gives its Component;
+    `guards(main)` its guards, given the main checkpoint's config (a drafter must match its model); `config_levels`
+    as for a family; `quantization(config, checkpoint)` the quantization its loader applies; `tracing` its trace
+    plan."""
+    name: str
+    build: Callable
+    guards: Callable
+    config_levels: Callable
+    quantization: Callable
+    tracing: object | None = None
+
+    def all_guards(self, main):
+        return [*self.guards(main), keys_guard(self.config_levels)]
+
+
+@dataclass(eq=False)
 class Family:
     """A model package. `build_spec(config, checkpoint)` gives the ModelSpec's components, entry points, states and
     stages; `config_levels(config)` lists the config's levels with the keys each consumes and ignores;
     `host_files(directory)` names the tokenizer and chat-template files (FileNotFoundError when one is missing);
     `tracing` is the package's trace plan (soliton.trace.TracePlan); `embedding` is the checkpoint parameter the
-    runtime's embedding lookup reads, which a bundle carries as host data. The guards, overrides and composite markers
-    are the package's declarations."""
+    runtime's embedding lookup reads, which a bundle carries as host data; `components` maps a name to each
+    ExtraComponent the family authors from a checkpoint of its own. The guards, overrides and composite markers are
+    the package's declarations."""
     name: str
     model_types: tuple
     mlx_module: str
@@ -43,6 +64,7 @@ class Family:
     support: list = field(default_factory=list)
     tracing: object | None = None
     embedding: str | None = None
+    components: dict = field(default_factory=dict)
 
     def all_guards(self):
         return [*self.guards, keys_guard(self.config_levels)]
@@ -112,9 +134,29 @@ def read_config(directory):
     return data, config
 
 
-def author(directory, family=None):
-    """The ModelSpec of the checkpoint in `directory`; GuardError when the family refuses it, ValueError when its
-    config.json is not a JSON object."""
+def extra_component(family, name, directory, main):
+    """Component `name` of `family` authored from the checkpoint in `directory`, against the main checkpoint's config
+    `main`: its guards passed, its source, quantization, guards and config keys recorded. ValueError when the family
+    authors no such component; GuardError when its guards refuse the checkpoint."""
+    if name not in family.components:
+        known = ", ".join(sorted(family.components)) or "none"
+        raise ValueError(f"the {family.name} model package authors no component {name!r} from a checkpoint of its own "
+                         f"(it has: {known})")
+    extra, directory = family.components[name], pathlib.Path(directory)
+    config_bytes, config = read_config(directory)
+    checkpoint = read_checkpoint(directory)
+    passed = check_guards(f"{family.name} {name}", extra.all_guards(main), config, checkpoint)
+    component = extra.build(config, checkpoint)
+    component.source, component.guards = source_of(directory, config_bytes), passed
+    component.quantization = extra.quantization(config, checkpoint)
+    component.config_keys = record_keys(extra.config_levels, config)
+    return component
+
+
+def author(directory, family=None, components=None):
+    """The ModelSpec of the checkpoint in `directory`, with a component for each of `components` ({name: directory of
+    its own checkpoint}); GuardError when the family refuses a checkpoint, ValueError when a config.json is not a JSON
+    object or the family authors no such component."""
     directory = pathlib.Path(directory)
     config_bytes, config = read_config(directory)
     family = family or resolve(config)
@@ -126,6 +168,7 @@ def author(directory, family=None):
     spec.markers = [m.declaration() for m in family.markers]
     spec.guards = passed
     spec.config_keys = record_keys(family.config_levels, config)
+    spec.components += [extra_component(family, name, d, config) for name, d in sorted((components or {}).items())]
     return spec
 
 
@@ -162,13 +205,20 @@ def license_of(directory):
     return None
 
 
-def write_authored(directory, work, family=None):
+def files_of(directory):
+    """Each file of a checkpoint directory with its size and sha256."""
+    return {p.name: {"bytes": p.stat().st_size, "sha256": file_digest(p)}
+            for p in sorted(pathlib.Path(directory).iterdir()) if p.is_file()}
+
+
+def write_authored(directory, work, family=None, components=None):
     """Stage 1's artifacts in work/authored/ (02-workflow.md): spec.json; overrides.json, each override and marker
     with its target, reason and parity test; source.json, the checkpoint's repo, revision, file hashes, host files,
-    license and MLX definition. Returns the ModelSpec; FileNotFoundError when a host file is missing."""
+    license and MLX definition, and under `components` the same for each component authored from a checkpoint of its
+    own (`components`, {name: directory}). Returns the ModelSpec; FileNotFoundError when a host file is missing."""
     directory, out = pathlib.Path(directory), pathlib.Path(work) / "authored"
     family = family or resolve(read_config(directory)[1])
-    spec = author(directory, family)
+    spec = author(directory, family, components)
     host = family.host_files(directory) if family.host_files else {}
     out.mkdir(parents=True, exist_ok=True)
     (out / "spec.json").write_text(spec.dumps())
@@ -176,9 +226,10 @@ def write_authored(directory, work, family=None):
     (out / "overrides.json").write_text(json.dumps(
         [{"name": o.name, "target": f"{o.module.__name__}.{o.attribute}", "reason": o.reason,
           "parity_test": o.parity_test} for o in changes], indent=2) + "\n")
-    files = {p.name: {"bytes": p.stat().st_size, "sha256": file_digest(p)}
-             for p in sorted(directory.iterdir()) if p.is_file()}
+    own = {c.name: {**c.source, "files": files_of(components[c.name]), "license": license_of(components[c.name]),
+                    "mlx_module": c.mlx_module} for c in spec.components if c.source is not None}
     (out / "source.json").write_text(json.dumps(
-        {**spec.source, "files": files, "host": host, "license": license_of(directory),
-         "mlx_module": family.mlx_module, "mlx_lm": spec.toolchain["mlx_lm"]}, indent=2) + "\n")
+        {**spec.source, "files": files_of(directory), "host": host, "license": license_of(directory),
+         "mlx_module": family.mlx_module, "mlx_lm": spec.toolchain["mlx_lm"], **({"components": own} if own else {})},
+        indent=2) + "\n")
     return spec

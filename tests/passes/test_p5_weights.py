@@ -104,7 +104,7 @@ def test_lut_modes_keep_projections_under_min_rows_in_fp16():
 
 
 @pytest.mark.parametrize("entry, mode", [("decode", "lut4-g32"), ("prefill", "lut4-g32"), ("head", "lut4-g32"),
-                                         ("decode", "lut4-g16"), ("prefill", "lut4-g8")])
+                                         ("decode", "lut4-g16"), ("prefill", "lut4-g8"), ("mtp.extend", "lut4-g32")])
 def test_lut_mode_computes_what_its_tables_hold(traced, entry, mode):
     """The palettized module run on its encoded data equals the fp16 module run on the matrices the tables decode to,
     bit for bit: the indices read in the stored layout, each row by its own table."""
@@ -192,7 +192,7 @@ def test_the_lm_head_selector_makes_the_head_int8_in_any_mode(traced, mode):
 
 @pytest.mark.parametrize("entry, mode, int8", [("decode", "int8-pc", ()), ("prefill", "int8-pc", ()),
                                                ("head", "int8-pc", ()), ("head", "lut4-g32", ("lm_head",)),
-                                               ("head/mixed", "exact", ("lm_head",))])
+                                               ("head/mixed", "exact", ("lm_head",)), ("mtp.draft", "int8-pc", ())])
 def test_int8_computes_what_its_codes_and_scales_hold(traced, entry, mode, int8):
     """The scaled module run on its encoded data equals the fp16 module run on the matrices its codes and scales (and
     tables) decode to, bit for bit: each code read in the stored layout, times its own row's scale; an 8-bit head in

@@ -1,0 +1,63 @@
+{
+  "format": "soliton-ir",
+  "format_version": 1,
+  "stage": "lowered",
+  "metadata": {
+    "family": "qwen3_5",
+    "model_package": "qwen3_5",
+    "source": {"repo": "tests/fixtures/qwen3_5-tiny-4bit", "revision": null},
+    "mlx": "0.32.4",
+    "mlx_lm": "0.32.2",
+    "device_profile": "sha256:9a107e1bd7eac0500c1a1efbf91d36e1106d21444b0c2f50629439271da925c4",
+    "trace": {"device": "gpu", "entry": "extend", "seq_len": 8, "capacity": 32, "component": "mtp"}
+  },
+  "weights": [
+    {
+      "id": "w_head0",
+      "path": "lm_head.weight",
+      "shape": [512, 32],
+      "source_format": {"kind": "affine", "bits": 4, "group_size": 64},
+      "target_encoding": "int4-pc",
+      "content_hash": "sha256:2cd0626fb583d6367af63056323e687e5fa8c0eb2640ff6050616503e7b5f7fa"
+    }
+  ],
+  "states": [],
+  "templates": [],
+  "functions": [
+    {
+      "name": "head_shard_0",
+      "entry": "speculate",
+      "args": [{"value": "h", "role": "hidden"}],
+      "results": [{"value": "logits", "role": "logits"}],
+      "states": [],
+      "values": [
+        {"id": "h", "shape": [1, 256, 1, 1], "dtype": "fp16", "layout": "bc1s", "role": "hidden"},
+        {"id": "wq", "shape": [512, 256, 1, 1], "dtype": "uint4", "layout": "bc1s", "const": {"weight": "w_head0"}},
+        {"id": "lg", "shape": [1, 512, 1, 1], "dtype": "fp16", "layout": "bc1s"},
+        {"id": "logits", "shape": [1, 512], "dtype": "fp32", "layout": "std", "role": "logits"}
+      ],
+      "ops": [
+        {
+          "id": "op0",
+          "kind": "ne.conv1x1",
+          "operands": ["h", "wq"],
+          "results": ["lg"],
+          "attrs": {},
+          "provenance": {"primitive": "QuantizedMatmul", "params": ["lm_head.weight"], "passes": ["P2", "P5", "P6"]}
+        },
+        {
+          "id": "op1",
+          "kind": "host.logits_merge",
+          "operands": ["lg"],
+          "results": ["logits"],
+          "attrs": {},
+          "provenance": {"params": [], "passes": ["P10"]}
+        }
+      ],
+      "regions": [
+        {"device": "ne", "ops": ["op0"]},
+        {"device": "host", "ops": ["op1"], "declaration": "logits merge is a host op of the step program"}
+      ]
+    }
+  ]
+}

@@ -1,12 +1,16 @@
 """The qwen3_5 guards: the real and tiny configs pass every guard, and for each guard configs that fail it, which the
-author stage refuses with the guard's name. Each failing config is one mlx-lm would build into another model."""
+author stage refuses with the guard's name. Each failing config is one mlx-lm would build into another model. The
+same for the mtp component's drafter checkpoints (mtp.py), whose guards see the main checkpoint's config too: each
+failing drafter is one that is not the main model's head, or one the head's definition would not load."""
+import mlx.core as mx
 import pytest
+from mlx.utils import tree_flatten
 
 from soliton import authoring
 from soliton.authoring import Checkpoint
-from soliton.models.qwen3_5 import FAMILY
+from soliton.models.qwen3_5 import FAMILY, MTP, mtp
 
-from .configs import REAL, real, tiny
+from .configs import DRAFTERS, REAL, real, real_drafter, tiny, tiny_drafter
 
 
 def text(c):
@@ -109,3 +113,86 @@ def test_a_config_a_guard_cannot_read_fails_it():
     text(config).update(head_dim=None, num_attention_heads=0)          # mlx-lm derives head_dim by dividing by 0
     problems = refused(config)
     assert "dense-mlp" in problems and "rope-supported" in problems
+
+
+def drafter_tensors(config):
+    """The tensors' headers of a drafter checkpoint for `config`, as the head's definition holds them."""
+    return {k: ("U32" if v.dtype == mx.uint32 else "BF16", tuple(v.shape))
+            for k, v in tree_flatten(mtp.built(config).parameters())}
+
+
+def drafted(config, main, tensors=None):
+    checkpoint = Checkpoint(frozenset({"config.json", "model.safetensors"}),
+                            drafter_tensors(config) if tensors is None else tensors)
+    return authoring.check_guards("qwen3_5 mtp", MTP.all_guards(main), config, checkpoint)
+
+
+def drafter_refused(config, main, tensors=None):
+    with pytest.raises(authoring.GuardError) as err:
+        drafted(config, main, tensors)
+    return [name for name, _ in err.value.problems]
+
+
+def renamed(tensors, old, new):
+    tensors[new] = tensors.pop(old)
+
+
+MTP_FAILING = {      # guard: (a change to the drafter's config, a change to its tensors)
+    "drafter-checkpoint": (lambda c: c.update(model_type="qwen3_5"), None),
+    "mtp-one-layer": (lambda c: text(c).update(mtp_num_hidden_layers=2), None),
+    "mtp-shared-embeddings": (lambda c: text(c).update(mtp_use_dedicated_embeddings=True), None),
+    "mtp-matches-model": (lambda c: text(c).update(rms_norm_eps=1e-5), None),
+    "mtp-quantization-understood": (lambda c: c["quantization"].update(bits=3), None),
+    "mtp-tensors": (None, lambda t: t.pop("layers.0.mlp.down_proj.biases")),
+    "config-keys-accounted": (lambda c: c.update(draft_vocab_size=1024), None),
+}
+MTP_MORE_FAILING = [
+    ("drafter-checkpoint", lambda c: c.pop("text_config") and c.update(hidden_size=256), None),
+    ("mtp-matches-model", lambda c: c.update(tie_word_embeddings=True), None),
+    ("mtp-matches-model", lambda c: text(c).update(hidden_act="gelu"), None),
+    ("mtp-matches-model", lambda c: text(c)["rope_parameters"].update(rope_theta=1e6), None),
+    ("mtp-quantization-understood", lambda c: c.pop("quantization") and c.pop("quantization_config"), None),
+    ("mtp-quantization-understood", lambda c: c.update(quantization_config={"group_size": 32, "bits": 4}), None),
+    ("mtp-quantization-understood", lambda c: [q.update({"fc": {"group_size": 64, "bits": 8}})
+                                               for q in (c["quantization"], c["quantization_config"])], None),
+    ("mtp-tensors", None, lambda t: t.update({"embed_tokens.weight": ("BF16", (1024, 256))})),
+    ("mtp-tensors", None, lambda t: t.update({"fc.weight": ("U32", (256, 128))})),
+    ("mtp-tensors", None, lambda t: [renamed(t, k, mtp.PREFIX + k) for k in list(t)]),
+    ("mtp-tensors", None, lambda t: t.update({"layers.0.mlp.experts.gate_up_proj": ("BF16", (8, 1024, 256))})),
+    ("config-keys-accounted", lambda c: text(c).update(sliding_window=4096), None),
+]
+
+
+@pytest.mark.parametrize("config, main", [(tiny_drafter(), tiny()), *((real_drafter(d), real("qwen3.8-27b-4bit"))
+                                                                       for d in DRAFTERS)],
+                         ids=["tiny", *DRAFTERS])
+def test_known_drafters_pass_every_guard(config, main):
+    assert drafted(config, main) == [g.name for g in MTP.all_guards(main)]
+
+
+def test_every_drafter_guard_has_a_failing_config():
+    assert set(MTP_FAILING) == {g.name for g in MTP.all_guards(tiny())}
+
+
+@pytest.mark.parametrize("guard, change, tensors", [*((g, c, t) for g, (c, t) in MTP_FAILING.items()),
+                                                    *MTP_MORE_FAILING])
+def test_a_failing_drafter_is_refused_by_its_guard(guard, change, tensors):
+    config = tiny_drafter()
+    held = drafter_tensors(config)
+    if change:
+        change(config)
+    if tensors:
+        tensors(held)
+    assert guard in drafter_refused(config, tiny(), held)
+
+
+def test_a_drafter_of_another_model_is_refused():
+    """The tiny head beside the 27B: its every width differs."""
+    problems = drafter_refused(tiny_drafter(), real("qwen3.8-27b-4bit"))
+    assert problems == ["mtp-matches-model"]
+
+
+def test_a_text_only_main_checkpoint_takes_its_drafter_too():
+    main = tiny()
+    flat(main)
+    assert drafted(tiny_drafter(), main) == [g.name for g in MTP.all_guards(main)]

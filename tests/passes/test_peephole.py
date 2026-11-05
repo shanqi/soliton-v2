@@ -15,7 +15,8 @@ def lowered(module):
     return attention.run(layout.run(P5.run(hoist.run(raising.run(canonicalize.run(module))), "fp16")))
 
 
-@pytest.mark.parametrize("entry", ["decode", "prefill", "head", "prefill/hd256", "decode/bf16", "prefill/bf16"])
+@pytest.mark.parametrize("entry", ["decode", "prefill", "head", "prefill/hd256", "decode/bf16", "prefill/bf16",
+                                   "mtp.extend", "mtp.draft/bf16"])
 def test_the_clean_up_is_exact(traced, entry):
     module, _ = traced[entry]
     before = lowered(module)

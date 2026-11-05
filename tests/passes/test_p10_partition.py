@@ -21,11 +21,13 @@ def lowered(module, mode="fp16"):
 
 
 def inputs(module, rng):
-    """{role or state name: array}: the hidden rows, the position and real length, and every state."""
+    """{role or state name: array}: the hidden rows (and the drafter's token rows, `embeddings`), the position and
+    real length (13 rows, or all but three of fewer), and every state."""
     f = next(f for f in module.functions if f.entry == "block")
-    hidden = next(f.value_map()[p.value] for p in f.args if p.role == "hidden")
-    out = {"hidden": (rng.standard_normal(hidden.shape) * 0.5).astype(np.float32),
-           "position": np.array(5, np.int32), "lengths": np.array([13], np.int32)}
+    rows = {p.role: f.value_map()[p.value] for p in f.args if p.role in ("hidden", "embeddings")}
+    S = rows["hidden"].shape[-1 if rows["hidden"].layout == "bc1s" else 1]
+    out = {role: (rng.standard_normal(v.shape) * 0.5).astype(np.float32) for role, v in rows.items()}
+    out.update(position=np.array(5, np.int32), lengths=np.array([13 if S >= 16 else max(1, S - 3)], np.int32))
     out.update({s.name: (rng.standard_normal(s.shape) * 0.5).astype(np.float32) for s in module.states})
     return out
 
@@ -76,7 +78,9 @@ def assert_runs_the_blocks(before, after, weights, entry):
 @pytest.mark.parametrize("entry, periods", [("decode/deep", 1), ("prefill/deep", 1), ("decode/deep", 2),
                                             ("prefill/deep", 2), ("decode", 1), ("prefill", 1), ("decode/bf16", 1),
                                             ("prefill/bf16", 1), ("decode/hd256", 1), ("prefill/hd256", 1),
-                                            ("decode/gdn", 1), ("prefill/gdn", 1), ("prefill/mixed", 1)])
+                                            ("decode/gdn", 1), ("prefill/gdn", 1), ("prefill/mixed", 1),
+                                            ("mtp.prefill", 1), ("mtp.extend", 1), ("mtp.draft", 1),
+                                            ("mtp.extend/bf16", 1)])
 def test_the_step_program_runs_the_blocks_exactly(traced, entry, periods, mode):
     """Bit for bit, each block's weights moved apart from the others', and the module valid against the format's
     schema; its calls are consecutive, the host's work after them."""
@@ -84,7 +88,8 @@ def test_the_step_program_runs_the_blocks_exactly(traced, entry, periods, mode):
     after = partition.run(before, periods)
     assert ir.verify(after) == [], ir.verify(after)[:5]
     jsonschema.validate(ir.to_dict(after), SCHEMA)
-    assert_runs_the_blocks(before, after, distinct(P5.bind(before, store(traced, entry))), entry.split("/")[0])
+    assert_runs_the_blocks(before, after, distinct(P5.bind(before, store(traced, entry))),
+                           entry.split("/")[0].rpartition(".")[2])
     kinds = [op.kind for op in after.functions[0].ops]
     calls = [i for i, k in enumerate(kinds) if k == "host.predict"]
     assert calls == list(range(calls[0], calls[0] + len(calls))), kinds
@@ -111,7 +116,8 @@ def test_a_schedule_with_a_tail_takes_a_second_segment(traced, entry):
     assert ir.verify(after) == [], ir.verify(after)[:5]
     assert sorted((t.name, len(t.weight_slots) > 0, [i.name for i in t.instances]) for t in after.templates) == [
         ("segment", True, ["segment0"]), ("segment_b", True, ["segment1"])]
-    assert_runs_the_blocks(before, after, distinct(P5.bind(before, store(traced, entry))), entry.split("/")[0])
+    assert_runs_the_blocks(before, after, distinct(P5.bind(before, store(traced, entry))),
+                           entry.split("/")[0].rpartition(".")[2])
 
 
 def _stack(block, weights=(), states=(), slots=()):
@@ -172,10 +178,54 @@ def test_arguments_the_partition_cannot_route_are_refused():
         f = ir.Function("block_t", "block", [ir.Port("h", "hidden"), ir.Port("a", role)],
                         [ir.Port("out", "hidden_out")], [], values, ops)
         return _stack(f)
-    with pytest.raises(ValueError, match="neither the hidden, a state nor an integer"):
+    with pytest.raises(ValueError, match=r"neither the hidden, a row input \(embeddings\), a state nor an integer"):
         partition.run(block("fp32", "decay_c", "add"))
     with pytest.raises(ValueError, match="reads an integer"):
         partition.run(block("int32", "position", "mul"))
+
+
+def _rows_block(host_reads=False):
+    """A block reading the hidden rows and the token rows (`embeddings`, the mtp drafter's second row input): out =
+    h·w + e, or a host op over e when `host_reads`."""
+    values = [ir.Value("h", (1, 4, 1, 1), "fp32", "bc1s"), ir.Value("e", (1, 4, 1, 1), "fp32", "bc1s"),
+              ir.Value("w", (1, 4, 1, 1), "fp32", const={"weight": "w0"}),
+              ir.Value("hw", (1, 4, 1, 1), "fp32", "bc1s"),
+              ir.Value("out", (1, 4, 1, 1), "fp32", "bc1s")]
+    ops = [ir.Op("op0", "ne.mul", ["h", "w"], ["hw"]), ir.Op("op1", "ne.add", ["hw", "e"], ["out"])]
+    if host_reads:
+        values.append(ir.Value("m", (1, 1, 1, 1), "fp32"))
+        ops.insert(0, ir.Op("op9", "host.row_mask", ["e"], ["m"], {"chunk": 1}))
+    f = ir.Function("block_t", "block", [ir.Port("h", "hidden"), ir.Port("e", "embeddings")],
+                    [ir.Port("out", "hidden_out")], [], values, ops)
+    return _stack(f, weights=[("w0", (1, 4, 1, 1)), ("w1", (1, 4, 1, 1))], slots=["w"])
+
+
+def test_a_row_input_is_one_program_argument_every_segment_reads():
+    """The token rows are an argument of the step program once, after the hidden rows, handed to each block's segment
+    (they do not pass from block to block as the hidden rows do); the program runs the blocks exactly."""
+    before = _rows_block()
+    assert ir.verify(before) == [], ir.verify(before)
+    after = partition.run(before)
+    assert ir.verify(after) == [], ir.verify(after)
+    program = after.function("decode")
+    assert [p.role for p in program.args] == ["hidden", "embeddings"]
+    e = program.args[1].value
+    calls = [op for op in program.ops if op.kind == "host.predict"]
+    assert len(calls) == 2 and all(e in op.operands for op in calls)
+    rng = np.random.default_rng(5)
+    weights = {w: rng.standard_normal((1, 4, 1, 1)).astype(np.float32) for w in ("w0", "w1")}
+    data = {"hidden": rng.standard_normal((1, 4, 1, 1)).astype(np.float32),
+            "embeddings": rng.standard_normal((1, 4, 1, 1)).astype(np.float32)}
+    got = interp.run(after, "decode", {p.value: data[p.role] for p in program.args}, weights)
+    h = data["hidden"]
+    for L in (0, 1):
+        h = h * weights[f"w{L}"] + data["embeddings"]
+    np.testing.assert_array_equal(got[program.results[0].value], h)
+
+
+def test_a_host_op_over_a_row_input_is_refused():
+    with pytest.raises(ValueError, match="host op op9 .* reads the embeddings rows"):
+        partition.run(_rows_block(host_reads=True))
 
 
 @pytest.mark.parametrize("results", [["rows", "rows"], ["passed"]])

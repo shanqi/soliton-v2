@@ -2,7 +2,8 @@
 bundle directory.
 
 - `components/text/` holds the back end's packages and their compiled forms (hard links to `lowered/coreml/`, copies
-  across volumes, so a bundle beside its workspace takes no second copy of the weights); `host/embedding/` the
+  across volumes, so a bundle beside its workspace takes no second copy of the weights), and `components/<name>/` a
+  component authored from a checkpoint of its own (ADR-045's `mtp` drafter) its own; `host/embedding/` the
   embedding table as the checkpoint stores it (an affine weight's codes, scales and biases, byte for byte);
   `tokenizer/` the checkpoint's tokenizer files and chat template; `provenance/` the authored source and spec, the
   toolchain, the device and the calibration statistics palettized weights were weighted by; `reports/` the planned
@@ -17,6 +18,11 @@ bundle directory.
   sampling (the session's sampler, the manifest's defaults, greedy without them); a prefill program stops after the
   stack, so a prompt's last token goes through decode. Decode and head functions load eagerly, prefill functions on
   demand (ADR-031).
+- The mtp drafter's programs (`prefill_t<T>`, `extend_t<T>`, `draft_t<T>`) are its component's: the embedding lookup
+  makes their token rows (`e`), their hidden rows (`h`) are the driver's to give, and extend and draft end in its
+  bare head at their rows and sampling, row by row. Its masks are those of the text's entry points of their rows
+  (`verify`, `decode`). No pipeline names it until ABI 2's speculative driver (ADR-045), and the bundle's fidelity
+  mode is its text component's: a draft's encodings never change the text.
 - A bundle is `degraded` when a function is not planned wholly on the Neural Engine (stage 3's residency oracle) or
   stage 2's replay checks did not run, each reason named; the writer refuses to write one unless allowed. The planned
   residency must be the residency of these packages (each compiled package's digest).
@@ -39,8 +45,9 @@ COMPONENT = "text"
 MIN_OS = {"macOS": "27.0.1"}                                    # ADR-030
 UNHASHED = ("reports/verification.json",)
 CHUNK = 1 << 24
+MASK_KINDS = {"extend": "verify", "draft": "decode"}     # the drafter's masks: those of the text's entries of its rows
 STEP_FIELDS = {"host.rope_tables": lambda op, entry: {"partial_dims": op.attrs["dims"]},
-               "host.make_mask": lambda op, entry: {"kind": entry},
+               "host.make_mask": lambda op, entry: {"kind": MASK_KINDS.get(entry, entry)},
                "host.kv_store": lambda op, entry: {"pattern": "readonly_io"}}
 
 
@@ -164,20 +171,25 @@ def _embedding(store, parameter, directory, source):
     return offset, fmt
 
 
+ROW_BINDINGS = {"hidden": "h", "embeddings": "e"}
+
+
 def _lookup(program, fmt):
-    """The embedding lookup that makes the program's hidden rows from the session's tokens, as it takes them."""
-    v = program.value_map()[next(p.value for p in program.args if p.role == "hidden")]
-    return {"op": "host.embedding_lookup", "in": "tokens", "out": "h",
+    """The embedding lookup that makes the program's token rows from the session's tokens, as it takes them: its
+    hidden rows, or its `embeddings` where it has them (the mtp drafter's, whose hidden rows are the driver's)."""
+    role = "embeddings" if any(p.role == "embeddings" for p in program.args) else "hidden"
+    v = program.value_map()[next(p.value for p in program.args if p.role == role)]
+    return {"op": "host.embedding_lookup", "in": "tokens", "out": ROW_BINDINGS[role],
             "attrs": {"table": "host/embedding", "format": fmt, "shape": list(v.shape), "layout": v.layout,
                       "dtype": v.dtype}}
 
 
 def _binder(program, prefix, hidden="h", hidden_out="h_out"):
-    """A program's value id → its binding: a state's name, the session's inputs and the hidden rows by role, the
-    rest its id prefixed with the program's name."""
+    """A program's value id → its binding: a state's name, the session's inputs and the rows by role (hidden `h`, token
+    embeddings `e`), the rest its id prefixed with the program's name."""
     named = {}
     for p in program.args:
-        named[p.value] = p.state or {"hidden": hidden}.get(p.role, p.role)
+        named[p.value] = p.state or {**ROW_BINDINGS, "hidden": hidden}.get(p.role, p.role)
     for p in program.results:
         named[p.value] = p.state or {"hidden_out": hidden_out}.get(p.role, p.role)
     return lambda vid: named.get(vid, f"{prefix}:{vid}")
@@ -252,7 +264,7 @@ def _states(modules):
 def _footprint(modules, embedding_bytes, weights_bytes):
     sizes = {"fp16": 2, "bf16": 2, "fp32": 4, "int8": 1}
     per_token = fixed = 0
-    for s in {s.name: s for module in modules.values() for s in module.states}.values():
+    for s in {(component_of(module), s.name): s for module in modules.values() for s in module.states}.values():
         elements = 1
         for d in (s.shape[:-1] if s.capacity == "bucketed" else s.shape):
             elements *= d
@@ -280,7 +292,17 @@ def _package_bytes(path):
     return sum(p.stat().st_size for p in pathlib.Path(path).rglob("*") if p.is_file() and "weights" in p.parts)
 
 
-LOGITS = frozenset({"decode", "verify"})     # the entry points whose step programs end in the head and sampling
+LOGITS = frozenset({"decode", "verify", "extend", "draft"})     # entry points whose programs end in a head and sampling
+
+
+def component_of(module):
+    """The spec component a lowered module belongs to (its metadata names any but the main one)."""
+    return module.metadata.get("trace", {}).get("component", COMPONENT)
+
+
+def _lowered(work, key):
+    """The lowered module file of a back end key: a main component's file name, or `<component>/<file name>`."""
+    return pathlib.Path(work) / "lowered" / (key if "/" in key else f"{COMPONENT}/{key}")
 
 
 def _destination(out):
@@ -313,7 +335,8 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
         raise BundleError(f"the residency file is not a {RESIDENCY} file: write it with soliton placement --plan-all")
     planned = residency["packages"]
     index = json.loads((coreml / "functions.json").read_text())
-    modules = {f: ir.loads((work / "lowered" / "text" / f).read_text()) for f in index["calls"]}
+    modules = {f: ir.loads(_lowered(work, f).read_text()) for f in index["calls"]}
+    order = sorted({component_of(m) for m in modules.values()}, key=lambda c: (c != COMPONENT, c))
     missing = [f"{p}.{f}" for p, info in index["packages"].items() for f in info["functions"]
                if not planned.get(p, {}).get("functions", {}).get(f)]
     if missing:
@@ -326,29 +349,30 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
     partial = out.with_name(out.name + ".partial")
     shutil.rmtree(partial, ignore_errors=True)
     try:
-        text = partial / "components" / COMPONENT
-        text.mkdir(parents=True)
-        functions, weights_bytes = [], 0
+        functions, weights_bytes = {c: [] for c in order}, 0
         for pkg, info in sorted(index["packages"].items()):
+            component = component_of(modules[next(iter(info["functions"].values()))["module"]])
+            home = partial / "components" / component
+            home.mkdir(parents=True, exist_ok=True)
             for name in (info["package"], info["compiled"]):
-                shutil.copytree(coreml / name, text / name, copy_function=_link_or_copy)
-            if tree_digest(text / info["compiled"]) != planned[pkg].get("compiled_digest"):
+                shutil.copytree(coreml / name, home / name, copy_function=_link_or_copy)
+            if tree_digest(home / info["compiled"]) != planned[pkg].get("compiled_digest"):
                 raise BundleError(f"the residency file was planned for another build of {pkg}: re-run soliton "
                                   "placement --plan-all")
-            weights_bytes += _package_bytes(text / info["package"])
-            tag = file_digest(text / info["package"] / "Manifest.json")[:8]
+            weights_bytes += _package_bytes(home / info["package"])
+            tag = file_digest(home / info["package"] / "Manifest.json")[:8]
             for fname, desc in info["functions"].items():
                 f = modules[desc["module"]].function(desc["function"])
                 io_in = _io(f, desc["args"], f.args)
                 io_out = _io(f, desc["results"], f.results)
-                entry = {"package": f"components/{COMPONENT}/{info['package']}", "name": fname,
-                         "template": desc["function"], "display_name": f"soliton-{tag}-{COMPONENT}-{pkg}-{fname}",
+                entry = {"package": f"components/{component}/{info['package']}", "name": fname,
+                         "template": desc["function"], "display_name": f"soliton-{tag}-{component}-{pkg}-{fname}",
                          "load": "on_demand" if fname.startswith("prefill") else "eager",
                          "inputs": io_in(desc["inputs"]), "outputs": io_out(desc["outputs"]),
                          "planned_residency": planned[pkg]["functions"][fname]}
                 if desc["states"]:
                     entry["states"] = io_in(desc["states"])
-                functions.append(entry)
+                functions[component].append(entry)
         host_bytes, fmt = _embedding(store, embedding, partial / "host" / "embedding", source)
         sampling, eos = _sampling(source, store.directory), _eos_ids(source, store.directory)
         tokenizer = partial / "tokenizer"
@@ -368,35 +392,22 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
         reports = partial / "reports"
         reports.mkdir()
         (reports / "residency.json").write_text(json.dumps(residency, indent=2, sort_keys=True) + "\n")
-        encodings = {w.id: {"path": w.path, "source_format": w.source_format, "target_encoding": w.target_encoding,
-                            "content_hash": w.content_hash} for m in modules.values() for w in m.weights}
+        encodings = {}
+        for m in modules.values():
+            component = component_of(m)
+            for w in m.weights:
+                encodings[w.id if component == COMPONENT else f"{component}/{w.id}"] = {
+                    "path": w.path, "source_format": w.source_format, "target_encoding": w.target_encoding,
+                    "content_hash": w.content_hash, **({"component": component} if component != COMPONENT else {})}
         (reports / "weights.json").write_text(json.dumps(encodings, indent=2, sort_keys=True) + "\n")
-        heads = {m.metadata["trace"]["seq_len"]: (f, m) for f, m in modules.items()
-                 if m.metadata["trace"]["entry"] == "head"}
-        programs = {}
-        for f, m in sorted(modules.items()):
-            entry = m.metadata["trace"]["entry"]
-            if entry == "head":
-                continue
-            name = m.entry_name
-            if name in programs:
-                raise BundleError(f"two modules make step program {name}")
-            steps = [_lookup(m.functions[0], fmt),
-                     *_steps(m, entry, index["calls"][f], index, _binder(m.functions[0], name))]
-            rows = m.metadata["trace"]["seq_len"]
-            if entry in LOGITS and heads:
-                if rows not in heads:
-                    raise BundleError(f"step program {name} gives logits for {rows} rows, and the workspace has no "
-                                      f"head lowered at S = {rows}: trace the head at it")
-                head = heads[rows]
-                steps += _steps(head[1], "head", index["calls"][head[0]], index,
-                                _binder(head[1].functions[0], f"{name}.head", hidden="h_out"))
-                steps.append({"op": "host.sample", "in": "logits", "out": "next_token"})
-            programs[name] = steps
-        rope = next((s["attrs"] for steps in programs.values() for s in steps if s["op"] == "host.rope_tables"), None)
-        component = spec["components"][0]
+        programs = {c: _programs({f: m for f, m in modules.items() if component_of(m) == c}, index, fmt)
+                    for c in order}
+        rope = next((s["attrs"] for steps in programs[COMPONENT].values() for s in steps
+                     if s["op"] == "host.rope_tables"), None)
+        declared = {c["name"]: c for c in spec["components"]}
+        every = [f for c in order for f in functions[c]]
         reasons = [f"{f['package'].rsplit('/', 1)[-1].removesuffix('.mlpackage')}.{f['name']} is planned "
-                   f"{f['planned_residency']}" for f in functions if f["planned_residency"] != {"neural_engine": 1.0}]
+                   f"{f['planned_residency']}" for f in every if f["planned_residency"] != {"neural_engine": 1.0}]
         if replay != "passed":
             reasons.append("stage 2's replay checks " + ("were skipped (soliton trace --no-check)" if replay else
                                                          "are not recorded (traced/checks.json)"))
@@ -410,11 +421,13 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
             "model": {"family": spec["family"], "source": spec["source"]["repo"],
                       "revision": spec["source"]["revision"]},
             "backend": {"kind": "coreml", "min_os": MIN_OS},
-            "fidelity": {"mode": _mode(encodings.values(), index.get("fidelity")), "encodings": "reports/weights.json"},
+            "fidelity": {"mode": _mode([e for e in encodings.values() if "component" not in e], index.get("fidelity")),
+                         "encodings": "reports/weights.json"},
             "footprint": _footprint(modules, host_bytes, weights_bytes),
-            "components": [{"name": COMPONENT, "kind": "decoder", "compute_policy": "ne",
-                            "dims": {k: v for k, v in component["dims"].items() if isinstance(v, int)},
-                            "states": _states(modules), "functions": functions, "step_programs": programs}],
+            "components": [{"name": c, "kind": declared[c]["kind"], "compute_policy": "ne",
+                            "dims": {k: v for k, v in declared[c]["dims"].items() if isinstance(v, int)},
+                            "states": _states({f: m for f, m in modules.items() if component_of(m) == c}),
+                            "functions": functions[c], "step_programs": programs[c]} for c in order],
             "pipelines": [{"name": "chat", "driver": "autoregressive", "components": [COMPONENT],
                            "host": {"embedding": "host/embedding",
                                     **({"rope": {"partial_dims": rope["dims"], "theta": rope["base"]}} if rope
@@ -434,9 +447,37 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
         out.rename(old)
     partial.rename(out)
     shutil.rmtree(old, ignore_errors=True)
-    log(f"wrote {out}: {manifest['status']}, {len(functions)} functions; step programs "
-        f"{', '.join(f'{k} ({len(v)} steps)' for k, v in programs.items())}")
+    log(f"wrote {out}: {manifest['status']}, {len(every)} functions; step programs "
+        + "; ".join(f"{c}: " + ", ".join(f"{k} ({len(v)} steps)" for k, v in programs[c].items()) for c in order))
     return manifest
+
+
+def _programs(modules, index, fmt):
+    """One component's step programs from its lowered modules (by back end key): each stack module's program, after
+    the embedding lookup, and, for an entry point whose program gives logits, the head at its rows and sampling."""
+    heads = {m.metadata["trace"]["seq_len"]: (f, m) for f, m in modules.items()
+             if m.metadata["trace"]["entry"] == "head"}
+    programs = {}
+    for f, m in sorted(modules.items()):
+        entry = m.metadata["trace"]["entry"]
+        if entry == "head":
+            continue
+        name = m.entry_name
+        if name in programs:
+            raise BundleError(f"two modules make step program {name}")
+        steps = [_lookup(m.functions[0], fmt),
+                 *_steps(m, entry, index["calls"][f], index, _binder(m.functions[0], name))]
+        rows = m.metadata["trace"]["seq_len"]
+        if entry in LOGITS and heads:
+            if rows not in heads:
+                raise BundleError(f"step program {name} gives logits for {rows} rows, and the workspace has no "
+                                  f"head lowered at S = {rows}: trace the head at it")
+            head = heads[rows]
+            steps += _steps(head[1], "head", index["calls"][head[0]], index,
+                            _binder(head[1].functions[0], f"{name}.head", hidden="h_out"))
+            steps.append({"op": "host.sample", "in": "logits", "out": "next_token"})
+        programs[name] = steps
+    return programs
 
 
 def verify(bundle):

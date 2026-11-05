@@ -10,7 +10,7 @@ import pytest
 
 from soliton import authoring, cli
 from soliton.models.qwen3_5 import host_files
-from soliton.models.qwen3_5.tests.configs import real
+from soliton.models.qwen3_5.tests.configs import real, tiny_drafter, write_tiny, write_tiny_drafter
 
 SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-model-spec.v1.schema.json")
                     .read_text())
@@ -171,3 +171,58 @@ def test_models_lists_the_families(capsys):
     assert run("models") == 0
     out = capsys.readouterr().out
     assert "qwen3_5: model_type qwen3_5; MLX definition mlx_lm.models.qwen3_5" in out and "Qwen3.8-27B 4-bit" in out
+    assert "component mtp, from a checkpoint of its own (soliton author --component mtp=…): 7 guards" in out
+
+
+@pytest.fixture(scope="module")
+def tiny_pair(tmp_path_factory):
+    """The tiny checkpoint and a drafter checkpoint of its MTP head."""
+    return (write_tiny(tmp_path_factory.mktemp("tiny")), write_tiny_drafter(tmp_path_factory.mktemp("drafter")))
+
+
+def test_a_component_from_a_checkpoint_of_its_own_is_authored_beside_the_text(tiny_pair, tmp_path, capsys):
+    """`--component mtp=<drafter>`: the spec's second component records the drafter's source, quantization, guards and
+    config keys, source.json its files; the text component is as it is without it."""
+    main, drafter = tiny_pair
+    work, plain = tmp_path / "work", tmp_path / "plain"
+    assert run("author", main, "-w", work, "--component", f"mtp={drafter}") == 0
+    out = capsys.readouterr().out
+    assert f"component mtp from {drafter}, 1 layer, prefill(S=64), extend(S=8), draft(S=1), head(S=1)" in out
+    assert "mtp guards passed: drafter-checkpoint, mtp-one-layer" in out
+    spec = json.loads((work / "authored" / "spec.json").read_text())
+    jsonschema.validate(spec, SCHEMA)
+    text, head = spec["components"]
+    assert run("author", main, "-w", plain) == 0
+    assert json.loads((plain / "authored" / "spec.json").read_text())["components"] == [text]
+    assert (head["name"], head["kind"], head["mlx_module"]) == ("mtp", "draft",
+                                                                "mlx_vlm.speculative.drafters.qwen3_5_mtp")
+    assert head["source"] == {"repo": str(drafter), "revision": None, "config_sha256": "sha256:" + hashlib.sha256(
+        (drafter / "config.json").read_bytes()).hexdigest()}
+    assert head["quantization"] == {"mode": "affine", "bits": 4, "group_size": 64}
+    assert head["guards"][-1] == "config-keys-accounted" and "text_config.hidden_size" in \
+        head["config_keys"]["consumed"] and "block_size" in head["config_keys"]["ignored"]
+    assert head["states"] == [{"kind": "kv", "layers": [0], "tensors": ["k", "v"], "shape_per_layer": [1, 2, "T", 64],
+                               "dtype": "fp16", "capacity": "bucketed", "update": "positional"}]
+    source = json.loads((work / "authored" / "source.json").read_text())
+    weights = drafter / "model.safetensors"
+    assert source["components"]["mtp"]["files"]["model.safetensors"] == {
+        "bytes": weights.stat().st_size, "sha256": "sha256:" + hashlib.sha256(weights.read_bytes()).hexdigest()}
+    assert "components" not in json.loads((plain / "authored" / "source.json").read_text())
+
+
+def test_component_refusals_end_in_a_message(tiny_pair, tmp_path, capsys):
+    main, drafter = tiny_pair
+    work = tmp_path / "work"
+    assert run("author", main, "-w", work, "--component", f"vision={drafter}") == 1
+    assert "authors no component 'vision'" in capsys.readouterr().err
+    (tmp_path / "other").mkdir()
+    other = write_tiny_drafter(tmp_path / "other", tiny_drafter(rms_norm_eps=1e-5))
+    assert run("author", main, "-w", work, "--component", f"mtp={other}") == 1
+    assert "guard mtp-matches-model: rms_norm_eps differ" in capsys.readouterr().err
+    assert run("author", main, "-w", work, "--component", f"mtp={drafter}", "--component", f"mtp={drafter}") == 2
+    assert "a component is given twice" in capsys.readouterr().err
+    assert run("author", main, "-w", work, "--component", f"mtp={tmp_path / 'missing'}") == 1
+    assert "neither a directory nor a repo" in capsys.readouterr().err
+    assert not work.exists()
+    with pytest.raises(SystemExit):
+        run("author", main, "-w", work, "--component", "mtp")

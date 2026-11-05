@@ -59,22 +59,44 @@ def add_author(subparsers):
     p.add_argument("checkpoint", help="a checkpoint directory, or a Hugging Face repo id (repo or repo@revision) in "
                                       "the local cache")
     p.add_argument("-w", "--work", type=pathlib.Path, required=True, help="the conversion's workspace directory")
+    p.add_argument("--component", type=component, action="append", metavar="NAME=CHECKPOINT",
+                   help="also author component NAME from a checkpoint of its own (a directory or a cached repo id), "
+                        "such as mtp=mlx-community/Qwen3.8-27B-MTP-4bit@<revision> for the MTP drafter; repeatable")
     p.set_defaults(handler=author)
+
+
+def component(text):
+    """NAME=CHECKPOINT as (name, checkpoint reference)."""
+    name, _, ref = text.partition("=")
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", name) or not ref:
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=CHECKPOINT")
+    return name, ref
 
 
 def author(args):
     from soliton import authoring, models  # noqa: F401  (importing models registers every family)
 
+    names = [name for name, _ in args.component or []]
+    if len(set(names)) != len(names):
+        print("soliton author: a component is given twice", file=sys.stderr)
+        return 2
     try:
-        spec = authoring.write_authored(checkpoint_directory(args.checkpoint), args.work)
+        components = {name: checkpoint_directory(ref) for name, ref in args.component or []}
+        spec = authoring.write_authored(checkpoint_directory(args.checkpoint), args.work, components=components)
     except (OSError, ValueError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton author: {e}", file=sys.stderr)
         return 1
     for c in spec.components:
         entries = ", ".join(f"{e.name}(S={e.seq_len})" for e in c.entry_points)
-        print(f"{spec.family}: component {c.name}, {c.dims['layers']} layers, {entries}; "
+        own = f" from {c.source['repo']}" + (f"@{c.source['revision'][:8]}" if c.source["revision"] else "") \
+            if c.source else ""
+        layers = f"{c.dims['layers']} layer" + ("s" if c.dims["layers"] != 1 else "")
+        print(f"{spec.family}: component {c.name}{own}, {layers}, {entries}; "
               f"states {', '.join(s.kind for s in c.states)}")
     print(f"guards passed: {', '.join(spec.guards)}")
+    for c in spec.components:
+        if c.guards:
+            print(f"{c.name} guards passed: {', '.join(c.guards)}")
     print(f"overrides: {', '.join(o['name'] for o in spec.overrides) or 'none'}; markers: "
           f"{', '.join(m['composite'] for m in spec.markers) or 'none'}; modes: {', '.join(spec.fidelity_modes)}")
     print(f"wrote {args.work / 'authored'}")
@@ -99,10 +121,22 @@ def add_trace(subparsers):
     p.add_argument("checkpoint", help="the checkpoint authored into the workspace (a directory or a cached repo id)")
     p.add_argument("-w", "--work", type=pathlib.Path, required=True, help="the conversion's workspace directory")
     p.add_argument("--shape", type=shape, action="append", metavar="ENTRY=S[,T]",
-                   help="trace this entry point at this shape instead of the spec's (repeatable)")
+                   help="trace this entry point at this shape instead of the spec's (repeatable; another component's "
+                        "entry points by its name, mtp.draft=1,8192)")
     p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="the device MLX traces on")
     p.add_argument("--no-check", action="store_true", help="skip replaying each template and the head against MLX")
     p.set_defaults(handler=trace)
+
+
+def authored_components(work):
+    """{name: directory} of each component the workspace's spec authored from a checkpoint of its own, found as its
+    source names it (a Hugging Face cache repo at its revision, or a directory). {} without a spec."""
+    authored = pathlib.Path(work) / "authored" / "spec.json"
+    if not authored.is_file():
+        return {}
+    return {c["name"]: checkpoint_directory(f"{c['source']['repo']}@{c['source']['revision']}"
+                                            if c["source"].get("revision") else c["source"]["repo"])
+            for c in json.loads(authored.read_text())["components"] if "source" in c}
 
 
 def trace(args):
@@ -110,7 +144,8 @@ def trace(args):
     from soliton.trace import stage
 
     try:
-        stage.trace(checkpoint_directory(args.checkpoint), args.work, args.shape, args.device, not args.no_check)
+        stage.trace(checkpoint_directory(args.checkpoint), args.work, args.shape, args.device, not args.no_check,
+                    components=authored_components(args.work))
     except (OSError, ValueError, LookupError, RuntimeError) as e:
         print(f"soliton trace: {e}", file=sys.stderr)
         return 1
@@ -148,9 +183,11 @@ def add_lower(subparsers):
 
 def weight_store(work, checkpoint=None):
     """The weight store of the checkpoint the workspace was authored from: `checkpoint`, or the source that
-    authored/spec.json names (a Hugging Face cache repo at its revision, or a directory). ValueError unless its spec is
-    still the authored one, as soliton trace checks."""
-    from soliton import authoring, ir, models  # noqa: F401  (importing models registers every family)
+    authored/spec.json names (a Hugging Face cache repo at its revision, or a directory), holding each component
+    checkpoint's tensors as the trace stage does (under the component's name). ValueError unless its spec is still the
+    authored one, as soliton trace checks."""
+    from soliton import authoring, models  # noqa: F401  (importing models registers every family)
+    from soliton.trace.stage import weight_store as traced_store
 
     authored = pathlib.Path(work) / "authored" / "spec.json"
     if not authored.is_file():
@@ -158,12 +195,12 @@ def weight_store(work, checkpoint=None):
     if checkpoint is None:
         source = json.loads(authored.read_text())["source"]
         checkpoint = f"{source['repo']}@{source['revision']}" if source.get("revision") else source["repo"]
-    directory = checkpoint_directory(checkpoint)
-    spec = authoring.author(directory)
+    directory, components = checkpoint_directory(checkpoint), authored_components(work)
+    spec = authoring.author(directory, components=components)
     if authored.read_text() != spec.dumps():
         raise ValueError(f"{directory} is not the checkpoint {authored} was authored from, or its spec has changed: "
                          "re-run soliton author and soliton trace")
-    return ir.WeightStore(directory, spec.quantization or {})
+    return traced_store(directory, spec, components)
 
 
 def calibration(path):
@@ -203,10 +240,13 @@ def reuse(held, wanted, encode):
 def coreml_backend(work, checkpoint=None, statistics=None, fidelity=None):
     """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint and
     held to the content hash the trace recorded (the spec pins the checkpoint's path and config, not its bytes); a
-    palettized weight's tables weighted by `statistics` (calibration()'s), which functions.json records, as it records
-    `fidelity`, the lowering's mode and int8 selectors. A package's entry points share their weights, so each is
-    encoded once."""
+    palettized weight of the main component has its tables weighted by `statistics` (calibration()'s), which
+    functions.json records, as it records `fidelity`, the lowering's mode and int8 selectors. Those statistics are the
+    main model's own inputs, so another component's palettized weights (the mtp drafter's, whose head reads the
+    drafter's output) weigh every value alike. A package's entry points share their weights, so each is encoded
+    once."""
     from soliton.backends import coreml
+    from soliton.lower import stage
     from soliton.lower import weights as P5
 
     importance, record = statistics or (None, None)
@@ -222,13 +262,14 @@ def coreml_backend(work, checkpoint=None, statistics=None, fidelity=None):
                 if hashes[w.path] != w.content_hash:
                     raise ValueError(f"{w.path}: the checkpoint's bytes are not the ones traced (its content hash "
                                      "differs); re-run soliton author and soliton trace")
-            by_key = {(w.path, w.target_encoding): w for w in refs}
+            weighted = importance if stage.component_of(module) == stage.COMPONENT else None
+            by_key = {(w.path, w.target_encoding, weighted is not None): w for w in refs}
 
             def encode(missing):
-                made = P5.bind(dataclasses.replace(module, weights=[by_key[k] for k in missing]), store, importance)
+                made = P5.bind(dataclasses.replace(module, weights=[by_key[k] for k in missing]), store, weighted)
                 return {k: made[by_key[k].id] for k in missing}
             data = reuse(last, list(by_key), encode)
-            return {w.id: data[w.path, w.target_encoding] for w in refs}
+            return {w.id: data[w.path, w.target_encoding, weighted is not None] for w in refs}
         coreml.build(modules, directory / "coreml", bind, calibration=record, fidelity=fidelity)
     return write
 
@@ -461,6 +502,9 @@ def list_models(args):
     for f in authoring.families():
         print(f"{f.name}: model_type {', '.join(f.model_types)}; MLX definition {f.mlx_module}; "
               f"{len(f.overrides)} overrides, {len(f.markers)} markers, {len(f.all_guards())} guards")
+        for name, extra in sorted(f.components.items()):
+            print(f"  component {name}, from a checkpoint of its own (soliton author --component {name}=…): "
+                  f"{len(extra.all_guards({}))} guards")
         for checkpoint, entries, modes, status in f.support:
             print(f"  {checkpoint}: {entries}; {modes}; {status}")
     return 0

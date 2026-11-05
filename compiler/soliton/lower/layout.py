@@ -8,7 +8,8 @@ BC1S values, converting each function's layout once, at its boundary.
 | per-head (B, H, S, D) | the same (B, H, D, S) | heads |
 
 Both per-head standard layouts map to one BC1S value, so the transposes between them vanish; a reshape between rows
-and per-head values is a channel reshape, a split on the last axis a channel or head-dimension slice. Projections
+and per-head values is a channel reshape, a split on the last axis a channel or head-dimension slice, and a join on
+the last axis a channel or head-dimension concat (the mtp drafter joins its two normed inputs, ADR-045). Projections
 become 1×1 convs whose weights are declared (O, I, 1, 1), a palettized weight's uint4 indices and a scaled weight's
 int8 codes among them (one compressed kernel each); an MLX affine weight that `exact` keeps as stored takes M0's
 grouped-conv decomposition (EXP-0006),
@@ -20,7 +21,8 @@ weak in the ne rules.
 Ops a later pass lowers (attention P7, KV writes P8, the recurrence and the causal conv P8b) and anything this pass
 does not know keep their standard values, behind explicit bridges (`ne.transpose`, `ne.reshape`) that those passes
 absorb; a lowered op bridges a standard operand in when its layout is unambiguous (rows, or the form another operand
-gives). The hidden argument and result become `bc1s` ports; every other port keeps its layout. The check is fp32
+gives). The hidden argument and result become `bc1s` ports, as does a token-embedding argument (`embeddings`, the
+mtp drafter's second row input); every other port keeps its layout. The check is fp32
 tolerance (the norms scale before they square)."""
 import math
 
@@ -34,6 +36,7 @@ PASS = "P6"
 BC1S, HEADS = "bc1s", "bc1s_heads"
 MAX_PRESCALE = 64.0          # a norm's input may reach 65504 / 64 = 1023 before its prescale overflows fp16
 ROWS, HEADS_FIRST = "rows", "heads"
+ROW_PORTS = ("hidden", "embeddings")     # arguments of rows the host makes in BC1S: hidden rows, token embeddings
 BINARY = {"mlx.Add": "ne.add", "mlx.Subtract": "ne.sub", "mlx.Multiply": "ne.mul", "mlx.Divide": "ne.real_div",
           "mlx.Maximum": "ne.maximum", "mlx.Minimum": "ne.minimum", "soliton.residual_add": "ne.add"}
 UNARY = {"mlx.Sigmoid": "composed", "mlx.Exp": "ne.exp", "mlx.Log": "ne.log", "mlx.Sqrt": "ne.sqrt",
@@ -258,6 +261,8 @@ class Lowering:
             bc, _, form = self.bc[ops[0]]
             self.define(op.results[0], bc, HEADS, HEADS_FIRST if form == ROWS else ROWS)
             return True
+        if k == "mlx.Concatenate" and op.attrs["axis"] in (-1, len(values[ops[0]].shape) - 1):
+            return self.concat(op)
         if k == "mlx.Split" and op.attrs["axis"] in (-1, len(values[ops[0]].shape) - 1):
             rank = len(values[ops[0]].shape)
             kind = BC1S if rank == 3 else HEADS
@@ -275,6 +280,19 @@ class Lowering:
                 self.define(r, self.one("ne.slice", [x], {"begin": begin, "end": end}, op, kind), kind, form)
             return True
         return False
+
+    def concat(self, op):
+        """A join on the last axis: rows join their channels, per-head values a head's dimension (the form one of them
+        has, which the others take)."""
+        rank = len(self.values[op.operands[0]].shape)
+        kind = BC1S if rank == 3 else HEADS
+        form = next((self.bc[o][2] for o in op.operands if o in self.bc and self.bc[o][1] == kind), None)
+        parts = [self.get(o, kind, form) for o in op.operands]
+        if any(p is None for p in parts):
+            return False
+        axis = 1 if kind == BC1S else 2
+        self.define(op.results[0], self.one("ne.concat", parts, {"axis": axis}, op, kind), kind, form or ROWS)
+        return True
 
     def norm(self, x, axis, eps, op, mean, layout):
         """M0's fp16-safe norm (EXP-0017 `sblib.norm`): RMSNorm (`mean`) or the L2 norm along `axis` are both
@@ -366,7 +384,7 @@ class Lowering:
         f, args = self.f, []
         for p in f.args:
             v = self.values[p.value]
-            if p.role == "hidden" and len(v.shape) == 3:
+            if p.role in ROW_PORTS and len(v.shape) == 3:
                 bc = self.new(bc_shape(v.shape, BC1S), v.dtype, BC1S, p.value)
                 args.append(ir.Port(bc, p.role, p.state))
                 self.define(p.value, bc, BC1S)

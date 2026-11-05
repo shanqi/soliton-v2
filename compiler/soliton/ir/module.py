@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 FORMAT, FORMAT_VERSION = "soliton-ir", 1
 DTYPES = frozenset({"fp32", "fp16", "bf16", "int8", "int16", "int32", "uint8", "uint32", "bool", "int4", "uint4"})
 STAGES = ("traced", "raised", "lowered")
-ENTRIES = frozenset({"decode", "prefill", "head", "verify", "block", "reference"})
+ENTRIES = frozenset({"decode", "prefill", "head", "verify", "extend", "draft", "block", "reference"})
 DEVICES = frozenset({"ne", "gpu", "cpu", "host"})
 NAMESPACES = frozenset({"mlx", "soliton", "ne", "host"})
 STATE_KINDS = frozenset({"kv", "conv", "recurrent"})

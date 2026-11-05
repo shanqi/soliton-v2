@@ -1,8 +1,9 @@
 """The qwen3_5 model package: mlx-lm's Qwen3.5 family (Qwen3.5, Qwen3.6 and Qwen3.8 checkpoints; gated attention
-and Gated DeltaNet in a three-plus-one layout), the text component."""
-from soliton.authoring import Family, register
+and Gated DeltaNet in a three-plus-one layout), the text component; and the `mtp` component, the model's MTP head,
+authored from a drafter checkpoint of its own (ADR-045)."""
+from soliton.authoring import ExtraComponent, Family, register
 
-from . import trace
+from . import mtp, trace
 from .guards import GUARDS, config_levels
 from .host import EMBEDDING, host_files
 from .overrides import MARKERS, OVERRIDES
@@ -14,9 +15,13 @@ SUPPORT = [
     ("Qwen3.5-0.8B 4-bit", "decode, prefill, verify, head", "exact, fp16", "planned: first real weights (step 1.8)"),
     ("Qwen3.5-9B 4-bit", "decode, prefill, verify, head", "exact, fp16", "planned: the ladder (step 1.11)"),
     ("Qwen3.8-27B 4-bit", "decode, prefill, verify, head", "exact, fp16", "planned: the target (step 1.12)"),
+    ("its MTP head 4-bit (mlx-community/Qwen3.8-27B-MTP-4bit), the mtp component", "prefill, extend, draft, head",
+     "exact, fp16 (its head lut4-g32)", "planned: the drafter (step 2.8)"),
 ]
 
-FAMILY = register(Family("qwen3_5", ("qwen3_5",), "mlx_lm.models.qwen3_5", build_spec, GUARDS, config_levels,
-                         OVERRIDES, MARKERS, host_files, SUPPORT, trace, embedding=EMBEDDING))
+MTP = ExtraComponent("mtp", mtp.build, mtp.guards, mtp.config_levels, mtp.quantization, tracing=mtp)
 
-__all__ = ["FAMILY", "SUPPORT", "build_spec", "host_files"]
+FAMILY = register(Family("qwen3_5", ("qwen3_5",), "mlx_lm.models.qwen3_5", build_spec, GUARDS, config_levels,
+                         OVERRIDES, MARKERS, host_files, SUPPORT, trace, embedding=EMBEDDING, components={"mtp": MTP}))
+
+__all__ = ["FAMILY", "MTP", "SUPPORT", "build_spec", "host_files"]

@@ -1,4 +1,8 @@
 {
+  "function-entry-unknown.json": {
+    "path": "/functions/0/entry",
+    "keyword": "enum"
+  },
   "host-region-without-declaration.json": {
     "path": "/functions/0/regions/1",
     "keyword": "required"
@@ -18,6 +22,10 @@
   "state-scale-not-positive.json": {
     "path": "/states/1/scale",
     "keyword": "exclusiveMinimum"
+  },
+  "trace-component-not-a-name.json": {
+    "path": "/metadata/trace/component",
+    "keyword": "pattern"
   },
   "unknown-dtype.json": {
     "path": "/functions/0/values/0/dtype",

@@ -30,7 +30,7 @@
         "mlx_lm": {"$ref": "#/$defs/version"},
         "device_profile": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
         "trace": {
-          "description": "How the trace stage captured this module: the device MLX traced on (on the CPU, fused primitives decompose), and the entry point with its new tokens per call and KV capacity (null for the head).",
+          "description": "How the trace stage captured this module: the device MLX traced on (on the CPU, fused primitives decompose), the entry point with its new tokens per call and KV capacity (null for the head), and the spec's component when it is not the main one (`text`), such as the `mtp` drafter (ADR-045).",
           "type": "object",
           "additionalProperties": false,
           "required": ["device", "entry", "seq_len", "capacity"],
@@ -38,7 +38,8 @@
             "device": {"enum": ["gpu", "cpu"]},
             "entry": {"$ref": "#/$defs/name"},
             "seq_len": {"type": "integer", "minimum": 1},
-            "capacity": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
+            "capacity": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+            "component": {"$ref": "#/$defs/name"}
           }
         },
         "lowering": {
@@ -144,7 +145,7 @@
       "required": ["name", "entry", "args", "results", "states", "values", "ops"],
       "properties": {
         "name": {"$ref": "#/$defs/ref"},
-        "entry": {"enum": ["decode", "prefill", "head", "verify", "block", "reference"]},
+        "entry": {"enum": ["decode", "prefill", "head", "verify", "extend", "draft", "block", "reference"]},
         "args": {"type": "array", "items": {"$ref": "#/$defs/port"}},
         "results": {"type": "array", "items": {"$ref": "#/$defs/port"}},
         "states": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/ref"}},

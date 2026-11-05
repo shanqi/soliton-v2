@@ -13,11 +13,15 @@ periods and the step program that runs them.
   calls, and a segment returns the device values in its place. A segment takes a block's state only when its device
   ops read it or make its next value (a Core ML state is an input too); one that only host work touches, or that
   passes through unread, stays in the program. Refused, each with the reason: an `mlx.*` op over host values alone
-  (work a host op should do, P3), a host op that reads the hidden rows, a device op that reads an integer (a host
-  value or a state), and a float argument that is neither the hidden nor a state.
-- The step program is a function of the module's entry kind: the stack's arguments (hidden, the position and lengths
-  the host reads, every block's states) and results (hidden and every next state), its ops the host work before the
-  calls, one `host.predict` call per segment in order, then the host work after them, so the calls are consecutive.
+  (work a host op should do, P3), a host op that reads the hidden rows (or another row input), a device op that reads
+  an integer (a host value or a state), and a float argument that is neither the hidden, a row input nor a state.
+- A row input besides the hidden (`embeddings`, the token rows the mtp drafter reads beside the main model's hidden
+  rows; ADR-045) is an argument of the step program, handed to every segment whose blocks read it: unlike the hidden
+  it does not pass from block to block.
+- The step program is a function of the module's entry kind: the stack's arguments (hidden, the row inputs, the
+  position and lengths the host reads, every block's states) and results (hidden and every next state), its ops the
+  host work before the calls, one `host.predict` call per segment in order, then the host work after them, so the
+  calls are consecutive.
   A block's results that are neither its hidden nor a state (each row's states, P8b's `positions`) are its segment's
   results too, and the program's, by block: `<role>_<L>` for block L.
 - A head module's function splits at P6's channel concat of the logits' projection shards: each shard is a function
@@ -34,6 +38,7 @@ from soliton import ir
 from .rewrite import Graph, stamp
 
 PASS = "P10"
+ROW_INPUTS = frozenset({"embeddings"})       # float rows a block reads beside the hidden, the same for every block
 INTEGERS = frozenset({"int8", "int16", "int32", "uint8", "uint32", "bool"})
 HOST_ROLES = {"host.rope_tables": ("cos", "sin"), "host.make_mask": ("mask",), "host.row_mask": ("row_mask",),
               "host.conv_select": ("conv_select",), "host.kv_onehot": ("kv_write",)}
@@ -61,10 +66,11 @@ class Block:
         where = f"block {L} ({template.function})"
         ints = {p.value for p in self.f.args if self.values[p.value].dtype in INTEGERS and p.state is None}
         for p in self.f.args:
-            if p.value not in ints and p.role != "hidden" and p.state is None:
-                raise ValueError(f"{where}: argument {p.role} is neither the hidden, a state nor an integer the host "
-                                 "reads; P10 does not route it")
-        hidden = {p.value for p in self.f.args if p.role == "hidden"}
+            if p.value not in ints and p.role != "hidden" and p.role not in ROW_INPUTS and p.state is None:
+                raise ValueError(f"{where}: argument {p.role} is neither the hidden, a row input "
+                                 f"({', '.join(sorted(ROW_INPUTS))}), a state nor an integer the host reads; P10 does "
+                                 "not route it")
+        rows = {p.value: p.role for p in self.f.args if p.role == "hidden" or p.role in ROW_INPUTS}
         self.held, self.keys = set(ints), {p.value: json.dumps(["arg", p.role]) for p in self.f.args if p.value in ints}
         self.host = []
         for op in self.f.ops:
@@ -73,9 +79,9 @@ class Block:
                 raise ValueError(f"{where}: {op.kind} (op {op.id}) over host values is outside the step programs' "
                                  "host ops; P3 should make a host op of it")
             if op.kind.startswith("host."):
-                if hidden & set(op.operands):
-                    raise ValueError(f"{where}: host op {op.id} ({op.kind}) reads the hidden rows; a segment cannot "
-                                     "be split there")
+                if read := [rows[o] for o in op.operands if o in rows]:
+                    raise ValueError(f"{where}: host op {op.id} ({op.kind}) reads the {read[0]} rows; a segment "
+                                     "cannot be split there")
                 self.host.append(op)
                 operands = [self.keys.get(o) or self.constant_key(o) for o in op.operands]
                 for i, r in enumerate(op.results):
@@ -150,10 +156,10 @@ def _role(blocks, key):
 
 def segment(group, name):
     """The segment function of `group` (its Blocks, in order), written with the group's weights; with each argument's
-    and result's source: ("hidden",), ("state", j, port role), ("host", key) for an argument; ("hidden",),
-    ("state", j, port role) or ("export", j, block value id) for a result."""
+    and result's source: ("hidden",), ("row", role), ("state", j, port role), ("host", key) for an argument;
+    ("hidden",), ("state", j, port role) or ("export", j, block value id) for a result."""
     values, ops, args, arg_src, results, result_src, inputs, exports = {}, [], [], [], [], [], {}, []
-    hidden = None
+    hidden, rows = None, {}
     for j, b in enumerate(group):
         prefix, m = f"b{j}.", {}
 
@@ -170,6 +176,13 @@ def segment(group, name):
                     args.append(ir.Port(hidden, "hidden"))
                     arg_src.append(("hidden",))
                 m[p.value] = hidden
+            elif p.role in ROW_INPUTS:
+                if p.value in b.on_device and p.role not in rows:
+                    rows[p.role] = value(p.value)
+                    args.append(ir.Port(rows[p.role], p.role))
+                    arg_src.append(("row", p.role))
+                if p.role in rows:
+                    m[p.value] = rows[p.role]
             elif p.value not in b.held and p.value in b.on_device:
                 args.append(ir.Port(value(p.value), p.role, b.state(p.state)))
                 arg_src.append(("state", j, p.role))
@@ -338,6 +351,12 @@ def _program(module, groups, built, entry):
     hidden = next(q for q in first.f.args if q.role == "hidden")
     h = p.new(first.values[hidden.value], "hidden")
     args.append(ir.Port(h, "hidden"))
+    rows = {}
+    for b in (b for g in groups for b in g):                       # the other row inputs, once by role
+        for q in b.f.args:
+            if q.role in ROW_INPUTS and q.role not in rows:
+                rows[q.role] = p.new(b.values[q.value], q.role)
+                args.append(ir.Port(rows[q.role], q.role))
     for b in (b for g in groups for b in g):                       # the host's arguments, once by role
         for q in b.f.args:
             if q.value in b.held and q.role not in by_role:
@@ -371,6 +390,8 @@ def _program(module, groups, built, entry):
         for src in arg_src:
             if src[0] == "hidden":
                 operands.append(h)
+            elif src[0] == "row":
+                operands.append(rows[src[1]])
             elif src[0] == "state":
                 operands.append(state_args[group[src[1]].L, src[2]])
             else:
