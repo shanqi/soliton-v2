@@ -209,6 +209,21 @@ def test_an_int8_selector_that_chooses_nothing_is_refused(traced_work, tmp_path,
         run("lower", work, "--int8", "mlp")
 
 
+def test_verify_states_without_a_traced_verify_module_is_refused_before_lowering(traced_work, tmp_path, capsys,
+                                                                                monkeypatch):
+    """`--verify-states` over traced modules without a verify module fails before any module is lowered, leaving
+    lowered/ as it was."""
+    from soliton.lower import stage
+    work = tmp_path / "w"
+    shutil.copytree(traced_work / "authored", work / "authored")
+    shutil.copytree(traced_work / "traced", work / "traced")
+    lowered = []
+    monkeypatch.setattr(stage, "lower_module", lambda *a, **k: lowered.append(a) or pytest.fail("lowered a module"))
+    assert run("lower", work, "--verify-states") == 1
+    assert "holds no verify module for --verify-states" in capsys.readouterr().err
+    assert lowered == [] and sorted(p.name for p in work.iterdir()) == ["authored", "traced"]
+
+
 def test_lower_takes_entry_points_at_several_kv_capacities(tmp_path, capsys):
     """Each KV capacity has KV buffers of its own shape; the DeltaNet states, one buffer for all, still agree."""
     (tmp_path / "tiny").mkdir()

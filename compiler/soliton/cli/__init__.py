@@ -135,6 +135,9 @@ def add_lower(subparsers):
     p.add_argument("--head-shards", type=int, default=4,
                    help="vocabulary shards of the LM head (default 4, the fastest of 4, 8 and 16 on M5: EXP-0022)")
     p.add_argument("--periods", type=int, default=1, help="schedule periods per segment function (default 1)")
+    p.add_argument("--verify-states", action="store_true",
+                   help="also lower each verify module as its `states` variant, which returns every row's DeltaNet "
+                        "states for a rollback (verify_states_t<T>; ADR-042's experiment S-3)")
     p.add_argument("--backend", choices=["coreml", "none"], default="coreml",
                    help="the back end whose packages and compiled models lowered/ holds (default coreml; none: the "
                         "IR alone)")
@@ -249,7 +252,8 @@ def lower(args):
         int8 = tuple(dict.fromkeys(args.int8 or ()))
         backend = coreml_backend(args.work, args.checkpoint, statistics, {"mode": args.mode, "int8": list(int8)}) \
             if args.backend == "coreml" else None
-        stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend, int8=int8)
+        stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend, int8=int8,
+                    verify_states=args.verify_states)
     except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton lower: {e}", file=sys.stderr)
         return 1

@@ -40,6 +40,15 @@
             "seq_len": {"type": "integer", "minimum": 1},
             "capacity": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
           }
+        },
+        "lowering": {
+          "description": "How the lower stage made this module from its traced module, when it is a variant of it: `states`, a verify module that also returns each row's DeltaNet states (ADR-042, experiment S-3).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["variant"],
+          "properties": {
+            "variant": {"enum": ["states"]}
+          }
         }
       }
     },

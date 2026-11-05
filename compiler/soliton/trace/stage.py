@@ -171,21 +171,36 @@ def trace_whole(model, family, spec, S, T, weights, types, device="gpu"):
     return module, step
 
 
+def head_rows(spec):
+    """The rows the head is traced at: its own S, and the S of each verify entry point, whose step program gives
+    logits for every row it verifies (ADR-042); [] for a component without a head."""
+    entries = spec.component(COMPONENT).entry_points
+    head = next((e for e in entries if e.name == "head"), None)
+    return [] if head is None else sorted({head.seq_len, *(e.seq_len for e in entries if e.name == "verify")})
+
+
 def shapes_of(spec):
-    """[(entry, S, T)] for every entry point of the spec and each of its buckets (T is None for the head)."""
-    return [(e.name, e.seq_len, T) for e in spec.component(COMPONENT).entry_points for T in e.buckets or [None]]
+    """[(entry, S, T)] for every entry point of the spec and each of its buckets (T is None for the head), and the head
+    at each of its rows (head_rows)."""
+    shapes = [(e.name, e.seq_len, T) for e in spec.component(COMPONENT).entry_points if e.name != "head"
+              for T in e.buckets or [None]]
+    return shapes + [("head", S, None) for S in head_rows(spec)]
 
 
 def check_shapes(spec, shapes):
-    """Each (entry, S, T) names an entry point of the spec at its own S; an entry point with buckets takes a capacity
-    T ≥ S (a bucket of the spec, or another for a test), one without takes none."""
+    """Each (entry, S, T) names an entry point of the spec at its own S (the head at one of head_rows); an entry
+    point with buckets takes a capacity T ≥ S (a bucket of the spec, or another for a test), one without takes
+    none."""
     entries = {e.name: e for e in spec.component(COMPONENT).entry_points}
     for entry, S, T in shapes:
         if entry not in entries:
             raise ValueError(f"{entry} is not an entry point of {spec.family}'s {COMPONENT} component (it has "
                              f"{', '.join(entries)})")
         e = entries[entry]
-        if S != e.seq_len:
+        if entry == "head" and S not in head_rows(spec):
+            raise ValueError(f"the head takes S = {' or '.join(map(str, head_rows(spec)))} rows per call (its own and "
+                             f"each verify entry point's), not {S}")
+        if entry != "head" and S != e.seq_len:
             raise ValueError(f"{entry} takes S = {e.seq_len} new tokens per call, not {S}")
         if e.buckets and (T is None or T < S):
             raise ValueError(f"{entry} needs a KV capacity T of at least S = {S} (the spec's buckets: "

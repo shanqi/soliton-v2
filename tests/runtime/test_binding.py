@@ -8,7 +8,7 @@ import os
 
 import numpy as np
 import pytest
-from test_prototype import PROMPT, tiny, two_segments  # noqa: F401 - the bundles, as fixtures
+from test_prototype import PROMPT, tiny, two_segments, verifying  # noqa: F401 - the bundles, as fixtures
 
 from soliton_runtime import binding, prototype
 
@@ -52,6 +52,16 @@ def test_the_swift_runtime_gives_the_prototypes_tokens_and_logits(lib, tiny, pre
     assert tokens == want_tokens and same(logits, want_logits)
     assert stats["position"] == len(PROMPT) + 5 and stats["decode_steps"] == (6 if prefill else len(PROMPT) + 5)
     assert stats["prefill_tokens"] == (len(PROMPT) - 1 if prefill else 0)
+
+
+def test_a_bundle_with_verify_programs_runs_as_before(lib, verifying):  # noqa: F811
+    """ABI 1 on a bundle that also holds verify, its `states` variant and the head at eight rows (ADR-042), which no
+    ABI 1 call runs: the prototype's tokens and logits, bit for bit, through the chunked prefill and decode."""
+    path, _ = verifying
+    want_tokens, want_logits = prototype_run(path, PROMPT, 6)
+    with binding.open(path, units="cpu_only") as bundle, bundle.session() as session:
+        tokens, logits = session.generate(PROMPT, 6)
+    assert tokens == want_tokens and same(logits, want_logits)
 
 
 @pytest.mark.parametrize("kv_buffers", ["surface", "host"])

@@ -118,14 +118,27 @@ def test_trace_needs_the_authored_spec(checkpoint, tmp_path, capsys):
 
 
 def test_the_spec_s_entry_points_and_buckets_are_the_default_shapes(checkpoint):
+    """The head at its own row and at verify's eight, whose program gives logits for every row (ADR-042)."""
     assert stage.shapes_of(authoring.author(checkpoint)) == [("decode", 1, 8192), ("prefill", 64, 8192),
-                                                             ("head", 1, None)]
+                                                             ("verify", 8, 8192), ("head", 1, None), ("head", 8, None)]
+
+
+def test_a_spec_without_verify_traces_the_head_at_one_row(checkpoint):
+    spec = authoring.author(checkpoint)
+    text = spec.component("text")
+    text.entry_points = [e for e in text.entry_points if e.name != "verify"]
+    assert stage.shapes_of(spec) == [("decode", 1, 8192), ("prefill", 64, 8192), ("head", 1, None)]
+    with pytest.raises(ValueError, match="the head takes S = 1 rows per call"):
+        stage.check_shapes(spec, [("head", 8, None)])
 
 
 @pytest.mark.parametrize("shape, message", [
     ("bogus=1,32", "bogus is not an entry point of qwen3_5's text component"),
     ("prefill=16,32", "prefill takes S = 64 new tokens per call, not 16"),
+    ("verify=4,32", "verify takes S = 8 new tokens per call, not 4"),
+    ("head=4", "the head takes S = 1 or 8 rows per call (its own and each verify entry point's), not 4"),
     ("decode=1", "decode needs a KV capacity T of at least S = 1"),
+    ("verify=8", "verify needs a KV capacity T of at least S = 8"),
     ("prefill=64,32", "prefill needs a KV capacity T of at least S = 64"),
     ("head=1,32", "head has no KV capacity; give it as head=1"),
 ])

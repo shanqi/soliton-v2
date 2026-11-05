@@ -21,18 +21,19 @@ BUDGET = 2e-2      # of each output's largest value, the end-to-end test's fp16 
 @pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/gdn", "prefill/gdn", "decode/hd256",
                                    "prefill/hd256", "prefill/bf16", "decode/deep", "prefill/mixed", "head/mixed"])
 def test_each_called_function_runs_on_the_cpu_in_fp16_as_the_declared_rounding_does(traced, entry, mode):
-    _runs_in_fp16_as_declared(traced, entry, mode)
+    runs_in_fp16_as_declared(traced, entry, mode)
 
 
 @pytest.mark.parametrize("entry", ["head", "head/mixed", "head/bf16"])
 def test_a_mixed_head_runs_on_the_cpu_in_fp16_as_the_declared_rounding_does(traced, entry):
     """lut4-g32 with the LM head int8-pc, as the 27B's mixed build: each shard one int8 kernel. The head module's
     only projection is the head, so it lowers alike in every mode."""
-    _runs_in_fp16_as_declared(traced, entry, "lut4-g32", ("lm_head",))
+    runs_in_fp16_as_declared(traced, entry, "lut4-g32", ("lm_head",))
 
 
-def _runs_in_fp16_as_declared(traced, entry, mode, int8=()):
-    module = stage.lower_module(traced[entry][0], mode, head_shards=4 if entry.startswith("head") else 1, int8=int8)
+def runs_in_fp16_as_declared(traced, entry, mode, int8=(), variant=None):
+    module = stage.lower_module(traced[entry][0], mode, head_shards=4 if entry.startswith("head") else 1, int8=int8,
+                                variant=variant)
     weights = P5.bind(module, store(traced, entry))
     for name, instance, inputs in calls(module, weights, np.random.default_rng(0)):
         f = module.function(name)

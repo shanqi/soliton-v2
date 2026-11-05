@@ -27,6 +27,15 @@ above fp16's smallest normal: a recurrence P4 left unscaled keeps c = 1, as u / 
 Padded rows (right padding, from the length on) take β = 0 and log g = 0 from the host's row mask, so they leave the
 state unchanged, as mlx-lm's mask keeps it.
 
+With `positions` (the `states` variant of a verify module, for the rollback of speculative decoding: ADR-042,
+experiment S-3) a block over S > 1 rows also returns each row's states, as results the host reads: `conv_rows`, the
+(1, C, 1, K − 1 + S) rows its windows come from in BC1S, [the window's last K − 1 ; the rows] (row t's window is the K
+rows from t, moved into the state's (1, K, 1, C)); and `recurrent_rows`, (1, hk, dk, S·r·dv), row t's state
+S_t = γ_t·S + Σ_{s ≤ t} (γ_t/γ_s)·u_s·k_sᵀ in columns [t·r·dv, (t + 1)·r·dv), in the state's own layout, dtype and
+scale. A padded row's recurrent state is the last real row's; its window would hold padded inputs, so a reader takes
+the window of row min(t, length − 1). The variant writes the last row's recurrent state, the same sum as the plain
+chunk's (EXP-0012's rule: every read of the state precedes its write); its conv window is the plain one.
+
 The gates β = sigmoid(b) and g = exp(−exp(A_log)·softplus(a + dt_bias)) are computed in float32, as mlx-lm's recurrence
 is (it takes sigmoid and softplus in the input dtype), with the composed sigmoid, SiLU and softplus of activations.py
 (EXP-0012). EXP-0012's rules hold: a next state is
@@ -57,10 +66,11 @@ def filled(shape, at):
 
 
 class DeltaNet:
-    def __init__(self, f, block=BLOCK, scales=None):
-        self.f, self.g, self.block, self.scales = f, Graph(f), block, scales or {}
+    def __init__(self, f, block=BLOCK, scales=None, positions=False):
+        self.f, self.g, self.block, self.scales, self.positions = f, Graph(f), block, scales or {}, positions
         self.values, self.ops, self.n = dict(self.g.values), [], 0
         self.args, self.results, self.selects, self.masks = {}, {}, {}, {}
+        self.rows = []                                  # (value, role): each row's states, with `positions`
 
     def new(self, shape, dtype, layout, hint):
         self.n += 1
@@ -209,6 +219,8 @@ class DeltaNet:
         kept = self.one("ne.slice", [state], {"begin": [0, 1, 0, 0], "end": [1, taps, 1, c]}, op, TAPS)
         old = self.one("ne.transpose", [kept], {"perm": [0, 3, 2, 1]}, op, ROWS)            # (1, C, 1, K − 1)
         win = self.one("ne.concat", [old, self.bc(x, op)], {"axis": 3}, op, ROWS)          # (1, C, 1, K − 1 + S)
+        if self.positions:
+            self.rows.append((self.as_state(win, state, op, ROWS), "conv_rows"))
         inputs = self.one("ne.concat", [self.one("ne.slice", [win], {"begin": [0, 0, 0, j], "end": [1, c, 1, j + s]},
                                                  op, ROWS) for j in range(taps)], {"axis": 2}, op, ROWS)
         kernel = self.weight_as(w, (1, c, taps, 1), layout=ROWS)                          # the stored (C, K, 1)
@@ -329,10 +341,16 @@ class DeltaNet:
         y = one("ne.add", [one("ne.mul", [read_q, gamma], {}, op, HEADS),
                            one("ne.matmul", [weighed, one("ne.mul", [scores, decays], {}, op, HEADS)],
                                {"transpose_y": True}, op, HEADS)], {}, op, HEADS)
-        grouped = one("ne.reshape", [one("ne.mul", [u, to_end], {}, op, HEADS)], {"shape": [1, hk, r * dv, s]},
-                      op, MMGY)
-        updated = one("ne.add", [one("ne.mul", [st, self.expanded(gamma_s, hk, r, dv, op)], {}, op, MMGY),
-                                 one("ne.matmul", [kh, grouped], {"transpose_y": True}, op, MMGY)], {}, op, MMGY)
+        if self.positions:              # the state written is the last row's, so every read of the state precedes it
+            rows = self.row_states(st, kh, u, gamma, decays, r, op)
+            updated = one("ne.slice", [rows], {"begin": [0, 0, 0, (s - 1) * r * dv], "end": [1, hk, dk, s * r * dv]},
+                          op, MMGY)
+            self.rows.append((self.as_state(rows, state, op, MMGY), "recurrent_rows"))
+        else:
+            grouped = one("ne.reshape", [one("ne.mul", [u, to_end], {}, op, HEADS)], {"shape": [1, hk, r * dv, s]},
+                          op, MMGY)
+            updated = one("ne.add", [one("ne.mul", [st, self.expanded(gamma_s, hk, r, dv, op)], {}, op, MMGY),
+                                     one("ne.matmul", [kh, grouped], {"transpose_y": True}, op, MMGY)], {}, op, MMGY)
         written = self.as_state(updated, state, op, MMGY)
         q_last = one("ne.slice", [qh], {"begin": [0, 0, 0, s - 1], "end": [1, hk, dk, s]}, op, HEADS)
         y_last = one("ne.reduce_sum", [one("ne.mul", [written, q_last], {}, op, MMGY)],
@@ -343,6 +361,26 @@ class DeltaNet:
         self.back(y, op.results[0], op)
         self.results[op.results[1]] = written
         return True
+
+    def row_states(self, st, kh, u, gamma, decays, r, op):
+        """Every row's state, (1, hk, dk, S·r·dv): row t's in columns [t·r·dv, (t + 1)·r·dv), γ_t·S plus
+        Σ_{s ≤ t} (γ_t/γ_s)·u_s·k_sᵀ (the decays γ_t/γ_s are zero for s > t), the written state's sum at t = S − 1.
+        One matmul per key head takes every row's deltas side by side, as the plain chunk's takes the last row's;
+        nothing moves the state."""
+        one = self.one
+        _, hk, dk, width = self.values[st].shape
+        _, hv, dv, s = self.values[u].shape
+        weighed = [one("ne.reshape", [one("ne.mul", [u, one("ne.slice", [decays], {"begin": [0, 0, t, 0],
+                                                                                   "end": [1, hv, t + 1, s]}, op,
+                                                           HEADS)], {}, op, HEADS)], {"shape": [1, hk, width, s]}, op,
+                       MMGY) for t in range(s)]                                   # u_s·(γ_t/γ_s), by key head
+        decay = [self.expanded(one("ne.slice", [gamma], {"begin": [0, 0, 0, t], "end": [1, hv, 1, t + 1]}, op, HEADS),
+                               hk, r, dv, op) for t in range(s)]                  # γ_t, (1, hk, 1, r·dv)
+        kept = one("ne.mul", [one("ne.concat", [st] * s, {"axis": 3}, op, MMGY),
+                              one("ne.concat", decay, {"axis": 3}, op, MMGY)], {}, op, MMGY)
+        added = one("ne.matmul", [kh, one("ne.concat", weighed, {"axis": 2}, op, MMGY)], {"transpose_y": True}, op,
+                    MMGY)                                                         # (1, hk, dk, S·r·dv)
+        return one("ne.add", [kept, added], {}, op, MMGY)
 
     def solve(self, a, rhs, block, origin):
         """U as columns (1, h, dv, S) for (I + A)·U = R in rows, that is Uᵀ = Rᵀ·(I + A)⁻ᵀ: the diagonal blocks'
@@ -402,16 +440,18 @@ class DeltaNet:
         if not self.args:
             return f, {}
         args = [ir.Port(self.args.get(p.value, p.value), p.role, p.state) for p in f.args]
-        results = [ir.Port(self.results.get(p.value, p.value), p.role, p.state) for p in f.results]
+        results = [ir.Port(self.results.get(p.value, p.value), p.role, p.state) for p in f.results] + \
+            [ir.Port(v, role) for v, role in self.rows]
         out = ir.Function(f.name, f.entry, args, results, f.states, list(self.values.values()), self.ops, f.regions)
         states = {q.state: tuple(self.values[self.args[q.value]].shape) for q in f.args if q.value in self.args}
         return substitute(out, out.ops, {}), states
 
 
-def run(module, block=BLOCK):
+def run(module, block=BLOCK, positions=False):
     """P8b over every function of the module but the composites' reference functions, prefill's solve in diagonal
     blocks of up to `block` rows; every block's DeltaNet states take their realized shapes, and reference functions no
-    composite names any more go. Each recurrent state's `scale` (P4's) bounds its chunk's score scale."""
+    composite names any more go. Each recurrent state's `scale` (P4's) bounds its chunk's score scale. With
+    `positions`, a block over S > 1 rows also returns each row's states (`conv_rows`, `recurrent_rows`)."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
     scales = {s.name: s.scale for s in module.states}
     functions, changed = [], {}
@@ -419,7 +459,7 @@ def run(module, block=BLOCK):
         if f.name in references:
             functions.append(f)
             continue
-        g, states = DeltaNet(f, block, scales).run()
+        g, states = DeltaNet(f, block, scales, positions).run()
         functions.append(g)
         if states:
             changed[f.name] = states

@@ -9,6 +9,7 @@ from .guards import effective, quantized_layers
 
 BUCKETS = [8192]           # KV capacity T for M1
 PREFILL = 64               # tokens per prefill chunk (ADR-020)
+VERIFY = 8                 # rows per verify call: the last accepted token and up to 7 drafts (ADR-029, ADR-042)
 
 
 def quantization(config, checkpoint):
@@ -45,7 +46,7 @@ def build_spec(config, checkpoint):
                         "fixed", "overwrite"),
               StateSpec("recurrent", "linear", ["state"], [1, hv, dv, dk], "fp16", "fixed", "overwrite")]
     entry_points = [EntryPoint("decode", 1, list(BUCKETS)), EntryPoint("prefill", PREFILL, list(BUCKETS)),
-                    EntryPoint("head", 1)]
+                    EntryPoint("verify", VERIFY, list(BUCKETS)), EntryPoint("head", 1)]
     q = quantization(config, checkpoint)
     return ModelSpec(family="qwen3_5", quantization=q, fidelity_modes=["exact", "fp16"] if q else ["fp16"],
                      components=[Component("text", "decoder", "mlx_lm.models.qwen3_5", dims, schedule, entry_points,

@@ -3,6 +3,10 @@
     "path": "/functions/0/regions/1",
     "keyword": "required"
   },
+  "lowering-variant-unknown.json": {
+    "path": "/metadata/lowering/variant",
+    "keyword": "enum"
+  },
   "op-kind-without-namespace.json": {
     "path": "/functions/0/ops/0/kind",
     "keyword": "pattern"

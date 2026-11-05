@@ -44,18 +44,20 @@ def tokenizer_files():
     return {"tokenizer.json": tokenizer.to_str(), "tokenizer_config.json": json.dumps(config)}
 
 
-def packaged(root, capacity=128, **text):
-    """The tiny checkpoint (its text config changed by `text`) packaged as a bundle at KV capacity `capacity`, its
-    functions planned on the CPU (so degraded): the bundle, its workspace and the checkpoint."""
+def packaged(root, capacity=128, verify=False, **text):
+    """The tiny checkpoint (its text config changed by `text`) packaged as a bundle at KV capacity `capacity`, with
+    verify (S = 8), its `states` variant and the head at eight rows when `verify`, its functions planned on the CPU (so
+    degraded): the bundle, its workspace and the checkpoint."""
     (root / "tiny").mkdir()
     checkpoint = write_tiny(root / "tiny", mx.bfloat16, **text)
     for name, contents in tokenizer_files().items():
         (checkpoint / name).write_text(contents)
     work = root / "w"
     assert run("author", checkpoint, "-w", work) == 0
-    assert run("trace", checkpoint, "-w", work, "--shape", f"decode=1,{capacity}", "--shape",
-               f"prefill=64,{capacity}", "--shape", "head=1") == 0
-    assert run("lower", work) == 0
+    shapes = [f"decode=1,{capacity}", f"prefill=64,{capacity}", "head=1",
+              *((f"verify=8,{capacity}", "head=8") if verify else ())]
+    assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s))) == 0
+    assert run("lower", work, *(("--verify-states",) if verify else ())) == 0
     coreml = work / "lowered" / "coreml"
     index = json.loads((coreml / "functions.json").read_text())
     plan = {"format": "soliton-residency", "format_version": 1, "packages": {
@@ -74,6 +76,13 @@ def tiny(tmp_path_factory):
     model, _ = load_model(checkpoint)
     model.set_dtype(mx.float32)
     return path, work, model
+
+
+@pytest.fixture(scope="module")
+def verifying(tmp_path_factory):
+    """The tiny checkpoint packaged with verify, its `states` variant and the head at eight rows, and its workspace."""
+    path, work, _ = packaged(tmp_path_factory.mktemp("verify"), verify=True)
+    return path, work
 
 
 @pytest.fixture(scope="module")
@@ -137,6 +146,31 @@ def test_the_step_programs_give_mlxs_logits_when_the_interpreter_runs_each_call(
     session = InterpretedSession(runtime, work)
     session.programs = {k: v for k, v in session.programs.items() if not k.startswith("prefill")}
     assert session.generate(PROMPT, 6)[0] == tokens
+
+
+@pytest.mark.parametrize("program", ["verify_t128", "verify_states_t128"])
+@pytest.mark.parametrize("live", [1, 5, 8])
+def test_a_verify_call_of_decodes_own_continuation_gives_it_back(verifying, program, live):
+    """Greedy decode after the prompt; then, after the same prompt, one verify call of the token decode took first and
+    the tokens it made after it, `live` rows of eight: the call's next tokens on those rows are decode's next ones, its
+    logits decode's within 1e-4 of the largest, and the decode step after the call continues as decode did, from the
+    KV columns and DeltaNet states the call left. Every call run by the interpreter in float32 (ADR-042's verify: a
+    drafter that offers plain decode's own continuation has every draft accepted)."""
+    path, work = verifying
+    runtime = prototype.Runtime(path, "cpu_only")
+    plain = InterpretedSession(runtime, work)
+    tokens, logits = plain.generate(PROMPT, live + 1)
+    session = InterpretedSession(runtime, work)
+    session.prefill(PROMPT[:-1])
+    rows = np.zeros(8, np.int32)
+    rows[:live] = [PROMPT[-1], *tokens[:live - 1]]
+    out = session.run(program, {"tokens": rows, "position": np.array(session.position, np.int32),
+                                "lengths": np.array([live], np.int32)})
+    assert [int(t) for t in np.asarray(out["next_token"])[:live]] == tokens[:live]
+    got = np.asarray(out["logits"], np.float32)[:live]
+    assert max(float(np.abs(a - b).max() / np.abs(b).max()) for a, b in zip(got, logits[:live], strict=True)) < 1e-4
+    session.position += live
+    assert session.decode(tokens[live - 1])[1] == tokens[live]
 
 
 @pytest.mark.parametrize("prefill", [True, False])

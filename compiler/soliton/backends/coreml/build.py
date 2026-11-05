@@ -1,8 +1,9 @@
 """P11's output for a workspace (02-workflow.md, 12-bundle.md): from the lowered modules, `lowered/coreml/` holds one
 multifunction package per segment instance, `sb<NN>.mlpackage`, with that instance's function from every stack module
-(`decode_t8192`, `prefill_t8192`: the entry point and its KV capacity), and one per head shard, `head_<NN>.mlpackage`
-(`head`); each compiled to `compiled/<package>.mlmodelc`, a path that stays put across launches, as Core ML's
-specialization cache, keyed by path, needs; and `functions.json`: each module's calls in its step program's order, and
+(`decode_t8192`, `prefill_t8192`, `verify_t8192`: the entry point and its KV capacity), and one per head shard,
+`head_<NN>.mlpackage` (`head`, and `head_s8` for verify's rows); each compiled to `compiled/<package>.mlmodelc`, a
+path that stays put across launches, as Core ML's specialization cache, keyed by path, needs; and `functions.json`:
+each module's calls in its step program's order, and
 each package's functions with the IR function and instance that run them and the model's port names: its inputs,
 outputs and Core ML states apart, and every argument's and result's name in the function's order; the calibration
 statistics that palettized weights were weighted by; and the lowering's fidelity mode and int8 selectors."""
@@ -16,9 +17,9 @@ FORMAT = "soliton-coreml-functions"
 
 
 def function_name(module):
-    """A module's function name in its packages: its entry point, and its KV capacity when it has one."""
-    trace = module.metadata.get("trace", {})
-    return trace["entry"] + (f"_t{trace['capacity']}" if trace.get("capacity") is not None else "")
+    """A module's function name in its packages (`Module.entry_name`): its entry point, the lowering's variant, a head's
+    rows when it computes more than one, and its KV capacity when it has one."""
+    return module.entry_name
 
 
 def package_name(function, instance):

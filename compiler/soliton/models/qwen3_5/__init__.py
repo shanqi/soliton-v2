@@ -10,10 +10,10 @@ from .spec import build_spec
 
 # The support matrix: checkpoint, entry points, fidelity modes, status.
 SUPPORT = [
-    ("tiny random config (4 layers, 256 hidden)", "decode, prefill, head", "exact, fp16", "authoring tests"),
-    ("Qwen3.5-0.8B 4-bit", "decode, prefill, head", "exact, fp16", "planned: first real weights (step 1.8)"),
-    ("Qwen3.5-9B 4-bit", "decode, prefill, head", "exact, fp16", "planned: the ladder (step 1.11)"),
-    ("Qwen3.8-27B 4-bit", "decode, prefill, head", "exact, fp16", "planned: the target (step 1.12)"),
+    ("tiny random config (4 layers, 256 hidden)", "decode, prefill, verify, head", "exact, fp16", "authoring tests"),
+    ("Qwen3.5-0.8B 4-bit", "decode, prefill, verify, head", "exact, fp16", "planned: first real weights (step 1.8)"),
+    ("Qwen3.5-9B 4-bit", "decode, prefill, verify, head", "exact, fp16", "planned: the ladder (step 1.11)"),
+    ("Qwen3.8-27B 4-bit", "decode, prefill, verify, head", "exact, fp16", "planned: the target (step 1.12)"),
 ]
 
 FAMILY = register(Family("qwen3_5", ("qwen3_5",), "mlx_lm.models.qwen3_5", build_spec, GUARDS, config_levels,

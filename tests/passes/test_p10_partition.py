@@ -178,6 +178,21 @@ def test_arguments_the_partition_cannot_route_are_refused():
         partition.run(block("int32", "position", "mul"))
 
 
+@pytest.mark.parametrize("results", [["rows", "rows"], ["passed"]])
+def test_other_results_need_a_role_each_and_a_device_value(results):
+    """A block's results besides its hidden and its states (each row's states, P8b's `positions`) are named by block in
+    the program, so two of one role in a block, or one the device does not make (an argument passed through), are
+    refused rather than one overwriting the other."""
+    values = [ir.Value("h", (1, 4, 1, 1), "fp32", "bc1s"), ir.Value("out", (1, 4, 1, 1), "fp32", "bc1s"),
+              ir.Value("x", (1, 4, 1, 1), "fp32", "bc1s")]
+    ops = [ir.Op("op0", "ne.add", ["h", "h"], ["out"]), ir.Op("op1", "ne.mul", ["h", "h"], ["x"])]
+    others = [ir.Port("x" if r == "rows" else "h", r) for r in results]
+    f = ir.Function("block_t", "block", [ir.Port("h", "hidden")], [ir.Port("out", "hidden_out"), *others], [], values,
+                    ops)
+    with pytest.raises(ValueError, match="neither the hidden nor a state .* role of its own"):
+        partition.run(_stack(f))
+
+
 @pytest.mark.parametrize("change, message", [(lambda attrs: attrs.pop("instance"), "for no instance"),
                                              (lambda attrs: attrs.update(instance="segment9"), "unknown instance")])
 def test_the_verifier_checks_each_calls_instance(traced, change, message):

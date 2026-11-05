@@ -5,7 +5,8 @@ import numpy as np
 
 from soliton import interp, ir
 
-ENTRIES = ["decode", "prefill", "head", "decode/hd256", "prefill/hd256", "decode/bf16", "prefill/bf16", "head/bf16"]
+ENTRIES = ["decode", "prefill", "head", "decode/hd256", "prefill/hd256", "decode/bf16", "prefill/bf16", "head/bf16",
+           "verify", "verify/bf16", "head_s8"]
 
 
 class Builder:
@@ -43,9 +44,11 @@ class Builder:
 
 
 def random_inputs(f, rng):
-    """Random float arguments; a position and real rows that fit the capacity."""
+    """Random float arguments; a position and real rows that fit the capacity: 13 of a 16-row chunk, 5 of verify's 8
+    (some rows padded in each)."""
     values = f.value_map()
-    fixed = {"position": np.array(5, np.int32), "lengths": np.array([13], np.int32)}
+    rows = next((values[p.value].shape[1] for p in f.args if p.role == "hidden"), 16)
+    fixed = {"position": np.array(5, np.int32), "lengths": np.array([13 if rows >= 16 else max(1, rows - 3)], np.int32)}
     return {p.value: fixed[p.role] if p.role in fixed else
             (rng.standard_normal(values[p.value].shape) * 0.5).astype(np.float32) for p in f.args}
 

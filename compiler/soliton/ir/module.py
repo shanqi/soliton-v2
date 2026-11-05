@@ -132,6 +132,20 @@ class Module:
     def function(self, name):
         return next(f for f in self.functions if f.name == name)
 
+    @property
+    def entry_name(self):
+        """The module's name in packages and step programs, from how it was traced and lowered: the entry point, the
+        lowering's variant (`verify_states`), a head's rows when it computes more than one (`head_s8`), and the KV
+        capacity when there is one (`decode_t8192`). None for a module the trace stage did not make."""
+        trace = self.metadata.get("trace")
+        if trace is None:
+            return None
+        variant = self.metadata.get("lowering", {}).get("variant")
+        name = trace["entry"] + (f"_{variant}" if variant else "")
+        if trace.get("capacity") is None:
+            return name + (f"_s{trace['seq_len']}" if trace.get("seq_len", 1) != 1 else "")
+        return f"{name}_t{trace['capacity']}"
+
     def weight(self, id):
         return next(w for w in self.weights if w.id == id)
 

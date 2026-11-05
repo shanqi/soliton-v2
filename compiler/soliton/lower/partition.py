@@ -18,6 +18,8 @@ periods and the step program that runs them.
 - The step program is a function of the module's entry kind: the stack's arguments (hidden, the position and lengths
   the host reads, every block's states) and results (hidden and every next state), its ops the host work before the
   calls, one `host.predict` call per segment in order, then the host work after them, so the calls are consecutive.
+  A block's results that are neither its hidden nor a state (each row's states, P8b's `positions`) are its segment's
+  results too, and the program's, by block: `<role>_<L>` for block L.
 - A head module's function splits at P6's channel concat of the logits' projection shards: each shard is a function
   computing the head up to its rows (`<head>_shard_<j>`), and the head program calls them all and merges their logits
   on the host (`host.logits_merge`, (S, V) in float32).
@@ -98,6 +100,11 @@ class Block:
                 raise ValueError(f"{where}: device op {op.id} ({op.kind}) reads an integer; the Neural Engine takes "
                                  "float inputs that host ops make")
         written = {p.state for p in self.f.results if p.state is not None and p.value in made}
+        other = Counter(p.role for p in self.f.results if p.state is None and p.role != "hidden_out")
+        if any(n > 1 for n in other.values()) or any(p.value not in made for p in self.f.results
+                                                     if p.state is None and p.role != "hidden_out"):
+            raise ValueError(f"{where}: a result that is neither the hidden nor a state ({', '.join(sorted(other))}) "
+                             "must be a device value with a role of its own, which the program names by block")
         self.on_device = {o for op in self.device for o in op.operands} | \
             {p.value for p in self.f.args if p.state in written}       # the arguments a segment takes
         self.needs = list(dict.fromkeys(o for op in self.device for o in op.operands if o in self.held))
@@ -396,5 +403,9 @@ def _program(module, groups, built, entry):
                 out = state_results.get((b.L, q.role)) or p.local.get((b.L, q.value)) or \
                     p.computed.get(b.keys.get(q.value)) or (state_args[b.L, arg.role] if arg else None)
                 results.append(ir.Port(out, q.role, b.state(q.state)))
+    for b in (b for g in groups for b in g):            # a block's other results (each row's states, P8b): by block
+        for q in b.f.results:
+            if q.state is None and q.role != "hidden_out":
+                results.append(ir.Port(state_results[b.L, q.role], f"{q.role}_{b.L}"))
     states = list(dict.fromkeys(q.state for q in (*args, *results) if q.state is not None))
     return ir.Function(entry, entry, args, results, states, list(p.values.values()), p.ops)

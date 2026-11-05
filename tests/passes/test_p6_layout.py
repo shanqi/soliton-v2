@@ -51,14 +51,15 @@ def from_port(array, value):
 @pytest.mark.parametrize("mode", ["fp16", "exact", "lut4-g32", "int8-pc"])
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry, mode):
-    """Relative to each result's largest value: 5e-6 in float32; in bfloat16 1e-4, since a path through mlx-lm's cast
+    """Relative to each result's largest value: 5e-6 in float32; in bfloat16 5e-4, since a path through mlx-lm's cast
     back to bfloat16 may flip a rounding where the float32 arithmetic differs by an ulp. A bfloat16 reference gets
     RoPE's rounding, which MLX does and P6's cast back to the declared dtype does too (with_rope_rounding). In `exact`
     mode the 4-bit projections take the decomposition, which only reorders the sums; in `lut4-g32` and `int8-pc` they
-    are 1×1 convs over the palettized or scaled kernels, as over dense ones. The bfloat16 prefill's casts magnify the
-    float32 sums' different orders by the mode's weights: measured 2.3e-5 in lut4-g32, 5.2e-5 in exact and fp16, and
-    1.9e-4 in int8-pc (whose weights, a code times an fp16 scale, hold up to 18 significant bits), which takes 5e-4 in
-    bfloat16; in float32 every mode is within 1e-6."""
+    are 1×1 convs over the palettized or scaled kernels, as over dense ones. The bfloat16 casts magnify the float32
+    sums' different orders by the mode's weights, by how many roundings flip, which depends on the inputs: over three
+    seeds and three real lengths each, the multi-row entries measured up to 1.4e-4 for prefill in lut4-g32 and 1.9e-4
+    in int8-pc (whose weights, a code times an fp16 scale, hold up to 18 significant bits), and 1.7e-4 for verify in
+    exact and fp16 (2.2e-5 in lut4-g32, 9.2e-5 in int8-pc); in float32 every mode is within 1e-6."""
     module, _ = traced[entry]
     before = lowered(module, mode)
     after = layout.run(before)
@@ -76,7 +77,7 @@ def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry, mode):
                                           for p, q in zip(f.args, g.args, strict=True)}, weights, instance=instance)
         for p, q in zip(f.results, g.results, strict=True):
             a, b = mine[p.value], from_port(theirs[q.value], gv[q.value])
-            tolerance = (5e-4 if mode == "int8-pc" else 1e-4) if entry.endswith("bf16") else 5e-6
+            tolerance = 5e-4 if entry.endswith("bf16") else 5e-6
             np.testing.assert_allclose(b, a, rtol=0, atol=tolerance * float(np.abs(a).max()),
                                        err_msg=f"{name} {instance} {p.role}")
         assert all(fv[p.value].layout == "std" for p in f.args)

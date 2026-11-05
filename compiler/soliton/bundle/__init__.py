@@ -280,9 +280,7 @@ def _package_bytes(path):
     return sum(p.stat().st_size for p in pathlib.Path(path).rglob("*") if p.is_file() and "weights" in p.parts)
 
 
-def _program_name(module):
-    trace = module.metadata["trace"]
-    return trace["entry"] + (f"_t{trace['capacity']}" if trace.get("capacity") is not None else "")
+LOGITS = frozenset({"decode", "verify"})     # the entry points whose step programs end in the head and sampling
 
 
 def _destination(out):
@@ -373,18 +371,24 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
         encodings = {w.id: {"path": w.path, "source_format": w.source_format, "target_encoding": w.target_encoding,
                             "content_hash": w.content_hash} for m in modules.values() for w in m.weights}
         (reports / "weights.json").write_text(json.dumps(encodings, indent=2, sort_keys=True) + "\n")
-        head = next(((f, m) for f, m in modules.items() if m.metadata["trace"]["entry"] == "head"), None)
+        heads = {m.metadata["trace"]["seq_len"]: (f, m) for f, m in modules.items()
+                 if m.metadata["trace"]["entry"] == "head"}
         programs = {}
         for f, m in sorted(modules.items()):
             entry = m.metadata["trace"]["entry"]
             if entry == "head":
                 continue
-            name = _program_name(m)
+            name = m.entry_name
             if name in programs:
                 raise BundleError(f"two modules make step program {name}")
             steps = [_lookup(m.functions[0], fmt),
                      *_steps(m, entry, index["calls"][f], index, _binder(m.functions[0], name))]
-            if entry == "decode" and head is not None:
+            rows = m.metadata["trace"]["seq_len"]
+            if entry in LOGITS and heads:
+                if rows not in heads:
+                    raise BundleError(f"step program {name} gives logits for {rows} rows, and the workspace has no "
+                                      f"head lowered at S = {rows}: trace the head at it")
+                head = heads[rows]
                 steps += _steps(head[1], "head", index["calls"][head[0]], index,
                                 _binder(head[1].functions[0], f"{name}.head", hidden="h_out"))
                 steps.append({"op": "host.sample", "in": "logits", "out": "next_token"})

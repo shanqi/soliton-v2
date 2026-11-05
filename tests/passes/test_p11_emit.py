@@ -18,10 +18,12 @@ def store(traced, entry):
 
 def calls(module, weights, rng):
     """[(function, instance, {argument value id: array})] for each call of the module's step program, its operands as
-    the program computes them from random hidden rows and states, position 5 and 13 real rows."""
+    the program computes them from random hidden rows and states, position 5 and real rows that leave some padded: 13
+    of a 16-row chunk, 5 of verify's 8."""
     program = module.functions[0]
     values = program.value_map()
-    fixed = {"position": np.array(5, np.int32), "lengths": np.array([13], np.int32)}
+    rows = next((values[p.value].shape[-1] for p in program.args if p.role == "hidden"), 16)
+    fixed = {"position": np.array(5, np.int32), "lengths": np.array([13 if rows >= 16 else max(1, rows - 3)], np.int32)}
     data = {p.value: fixed[p.role] if p.role in fixed else
             (rng.standard_normal(values[p.value].shape) * 0.5).astype(np.float32) for p in program.args}
     predicts = [op for op in program.ops if op.kind == "host.predict"]
@@ -44,18 +46,19 @@ def calls(module, weights, rng):
 def test_each_called_function_runs_on_the_cpu_as_the_interpreter_does(traced, entry, mode):
     """Within 1e-5 of each output's largest value (measured: at most 1.1e-6): Core ML's float32 CPU kernels sum in
     their own order."""
-    _runs_as_the_interpreter_does(traced, entry, mode)
+    runs_as_the_interpreter_does(traced, entry, mode)
 
 
 @pytest.mark.parametrize("entry", ["head", "head/mixed", "head/bf16"])
 def test_a_mixed_head_runs_on_the_cpu_as_the_interpreter_does(traced, entry):
     """lut4-g32 with the LM head int8-pc (its four shards cut anywhere), the 8-bit head of "…/mixed" among them.
     The head module's only projection is the head, so it lowers alike in every mode."""
-    _runs_as_the_interpreter_does(traced, entry, "lut4-g32", ("lm_head",))
+    runs_as_the_interpreter_does(traced, entry, "lut4-g32", ("lm_head",))
 
 
-def _runs_as_the_interpreter_does(traced, entry, mode, int8=()):
-    module = stage.lower_module(traced[entry][0], mode, head_shards=4 if entry.startswith("head") else 1, int8=int8)
+def runs_as_the_interpreter_does(traced, entry, mode, int8=(), variant=None):
+    module = stage.lower_module(traced[entry][0], mode, head_shards=4 if entry.startswith("head") else 1, int8=int8,
+                                variant=variant)
     weights = P5.bind(module, store(traced, entry))
     for name, instance, inputs in calls(module, weights, np.random.default_rng(0)):
         f = module.function(name)

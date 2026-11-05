@@ -139,6 +139,55 @@ def test_step_programs_bind_every_value_before_it_is_read(packaged):
             assert len(predicts) == 1 and ops[-1] == "host.kv_store"
 
 
+@pytest.fixture(scope="module")
+def verifying(tmp_path_factory):
+    """The tiny checkpoint with verify (S = 8) and its `states` variant, the head at one row and at eight, packaged."""
+    root = tmp_path_factory.mktemp("verify")
+    work, _ = workspace(root, "decode=1,128", "prefill=64,128", "verify=8,128", "head=1", "head=8",
+                        lower=("--verify-states",))
+    out = root / "tiny.soliton"
+    assert package(work, out, residency(work)) == 0
+    return out
+
+
+def test_verify_programs_end_in_the_head_at_their_rows(verifying):
+    """verify_t128 and its `states` variant (ADR-042): eight rows through the segment, whose hidden rows are `h_out`
+    (as decode's and prefill's are, for a drafter), then the head at eight rows (`head_s8` in every head package), the
+    shards' logits merged and sampled row by row; the variant's segment also gives each DeltaNet block's rows of
+    states, bound by block. Every verify function loads eagerly; the manifest matches its schema."""
+    manifest = json.loads((verifying / "manifest.json").read_text())
+    jsonschema.validate(manifest, SCHEMA)
+    component = manifest["components"][0]
+    defined_before_read(component)
+    functions = {f"{f['package'].rsplit('/', 1)[1].removesuffix('.mlpackage')}.{f['name']}": f
+                 for f in component["functions"]}
+    assert set(functions) == {"sb00.decode_t128", "sb00.prefill_t128", "sb00.verify_t128", "sb00.verify_states_t128",
+                              *(f"head_0{j}.{n}" for j in range(4) for n in ("head", "head_s8"))}
+    assert set(component["step_programs"]) == {"decode_t128", "prefill_t128", "verify_t128", "verify_states_t128"}
+    assert {functions[k]["load"] for k in functions if "verify" in k or "head" in k} == {"eager"}
+    states = {s["kind"]: s for s in component["states"]}
+    conv, recurrent = states["conv"]["shape_per_layer"], states["recurrent"]["shape_per_layer"]
+    for name in ("verify_t128", "verify_states_t128"):
+        steps = component["step_programs"][name]
+        ops = [s["op"] for s in steps]
+        predicts = [s for s in steps if s["op"] == "predict"]
+        assert ops[0] == "host.embedding_lookup" and steps[0]["attrs"]["shape"][-1] == 8
+        assert ops[-2:] == ["host.logits_merge", "host.sample"]
+        assert [p["function"] for p in predicts] == [f"sb00.{name}", *(f"head_0{j}.head_s8" for j in range(4))]
+        assert predicts[0]["out"]["hidden_out"] == "h_out" and {p["in"]["hidden"] for p in predicts[1:]} == {"h_out"}
+        assert next(s for s in steps if s["op"] == "host.make_mask")["kind"] == "verify"
+        assert {i["name"]: i["shape"] for i in functions[f"sb00.{name}"]["inputs"]}["hidden"][-1] == 8
+    assert component["step_programs"]["prefill_t128"][-1]["op"] == "host.kv_store"
+    outputs = {o["name"]: o["shape"] for o in functions["sb00.verify_states_t128"]["outputs"]}
+    rows = {n: s for n, s in outputs.items() if "rows" in n}
+    assert rows == {**{n: [1, conv[3], 1, conv[1] - 1 + 8] for n in ("conv_rows", "conv_rows_1", "conv_rows_2")},
+                    **{n: [*recurrent[:3], recurrent[3] * 8] for n in ("recurrent_rows", "recurrent_rows_1",
+                                                                        "recurrent_rows_2")}}
+    out = next(s for s in component["step_programs"]["verify_states_t128"] if s["op"] == "predict")["out"]
+    assert sorted(b for n, b in out.items() if "rows" in n) == sorted(f"{k}_rows_{L}" for k in ("conv", "recurrent")
+                                                                      for L in range(3))
+
+
 def test_host_data_is_the_checkpoints(packaged, lowered):
     """The embedding table byte for byte as the checkpoint stores it, its format in the lookup step, and the tokenizer
     files as they are."""

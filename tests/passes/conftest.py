@@ -1,5 +1,5 @@
-"""Fixtures for the pass tests: the tiny qwen3_5 checkpoint traced at decode, prefill and the head, with its weights
-for the interpreter."""
+"""Fixtures for the pass tests: the tiny qwen3_5 checkpoint traced at decode, prefill, verify and the head (at one row
+and at verify's eight), with its weights for the interpreter."""
 import mlx.core as mx
 import pytest
 from mlx_lm.utils import load_model
@@ -10,12 +10,14 @@ from soliton.models.qwen3_5.tests.configs import write_tiny
 from soliton.trace.stage import Weights, trace_head, trace_stack
 
 T = 32
-SHAPES = {"decode": 1, "prefill": 16}
+SHAPES = {"decode": 1, "prefill": 16, "verify": 8}
+VERIFY = SHAPES["verify"]
 
 
 @pytest.fixture(scope="session")
 def traced(tmp_path_factory):
-    """{entry: (module, weights)} for the tiny fp32 checkpoint: "decode", "prefill" and "head"; the same entry points
+    """{entry: (module, weights)} for the tiny fp32 checkpoint: "decode", "prefill", "verify", "head" and the head at
+    verify's rows, "head_s8"; the same entry points
     of a head_dim 256 checkpoint as "decode/hd256", "prefill/hd256" (its prefill attention is decomposed), of a
     bfloat16 one, as the real checkpoints are stored, as "decode/bf16", "prefill/bf16", "head/bf16", of one whose
     DeltaNet has one value head per key head and value heads narrower than key heads (dk 32, dv 16) as "…/gdn", of
@@ -46,8 +48,9 @@ def traced(tmp_path_factory):
         with FAMILY.patched():
             types = FAMILY.tracing.types(model)
             for entry, S in SHAPES.items():
-                module, _ = trace_stack(model, FAMILY, spec, S, T, Weights(store), types)
+                module, _ = trace_stack(model, FAMILY, spec, S, T, Weights(store), types, entry=entry)
                 out[entry + suffix] = (module, store.bind(module))
-            module, _ = trace_head(model, FAMILY, spec, 1, Weights(store), types)
-            out["head" + suffix] = (module, store.bind(module))
+            for name, S in (("head", 1), ("head_s8", VERIFY)):
+                module, _ = trace_head(model, FAMILY, spec, S, Weights(store), types)
+                out[name + suffix] = (module, store.bind(module))
     return out
