@@ -3,23 +3,24 @@
 Soliton runs MLX model definitions on the Apple Neural Engine, with placement proof, measurement and
 evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 
-> Status: milestone M0. The repository skeleton, the repository checks, the shared schemas, the harness
-> core (records, verdict statistics, results store), the first device probes, placement verification, the
-> stock MLX baseline (`soliton bench`) and its fp32 reference mode (`soliton eval refs`) are in place; the
-> compiler and runtime hold no functionality yet. The protected task contract for the first build is in
-> `tasks/m1-qwen38-27b-4bit-exact/`.
+> Status: milestone M1, with M2 beside it. `soliton author`, `trace`, `lower` and `package` turn the MLX
+> 4-bit checkpoint of Qwen3.8-27B into a Core ML bundle; the prototype runtime (`soliton run`) and the Swift
+> runtime behind its C ABI run it; `soliton probe`, `placement`, `bench` and `eval` judge it. Every function
+> of the 27B bundle is planned on the Neural Engine (`ne_planned`). Traced placement and the run against
+> the M1 contract in `tasks/m1-qwen38-27b-4bit-exact/` come next, after the Qwen3.5-9B rung. M2 adds
+> native 4-bit encodings (`lut4-gN`, `int8-pc`) and speculative decoding with the model's MTP head.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `compiler/` | Python package `soliton`: author → trace → lower → package (skeleton) |
-| `runtime/` | Swift package with `SolitonRuntime` and its C ABI `CSoliton`; the Python binding `soliton_runtime` in `runtime/python/` (skeletons) |
-| `harness/` | Python package `soliton_harness`, the judge: strict records, verdict statistics, the results store, device probes (`soliton probe`), placement verification (`soliton placement`), benchmarks of the stock MLX baseline (`soliton bench`), its fp32 reference mode (`soliton eval refs`) and the `soliton` command so far; the Swift bench driver in `harness/driver/` (the machine state and signposted diagnostic runs) |
-| `schemas/` | JSON schemas (v1) for the model spec, IR, bundle manifest, device profile, harness records, evaluation reports and benchmark matrices, with valid and invalid fixtures |
-| `tests/` | cross-tree tests: repository checks and schema conformance |
+| `compiler/` | Python package `soliton`: the stages author → trace → lower → package; Soliton's IR and reference interpreter (`ir/`, `interp/`), the lowering passes (`lower/`), the Core ML back end (`backends/coreml/`), weight encodings (`quant/`), the bundle writer (`bundle/`) and the model packages (`models/qwen3_5/`) |
+| `runtime/` | Swift package `SolitonRuntime`, which runs a bundle's step programs, and its C ABI `CSoliton`; in `runtime/python/`, `soliton_runtime`: the bundle reader, the prototype runtime and the binding to the C ABI |
+| `harness/` | Python package `soliton_harness`, the judge: strict records, verdict statistics and the results store; device probes (`soliton probe`), placement verification (`soliton placement`), benchmarks against `mlx/gpu` (`soliton bench`) and evaluation against MLX references (`soliton eval`); the Swift bench driver in `harness/driver/` (bundle runs through the C ABI, compute-plan reports, signposted diagnostic runs, weight residency) |
+| `schemas/` | JSON schemas (v1) for the model spec, IR, bundle manifest, device profile, harness records, evaluation reports, benchmark matrices and prompt sets, with valid and invalid fixtures |
+| `tests/` | tests for the compiler, the passes, the runtime and the harness; repository checks and schema conformance |
 | `tasks/` | protected task contracts: objective, workload, oracle commands, gates |
-| `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms) |
+| `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms) |
 | `.githooks/` | the pre-commit guard |
 | `Makefile`, `requirements.lock` | developer entry points; the pinned Python environment |
 | `AGENTS.md` | rules for contributors and coding agents (`CLAUDE.md` links to it) |
