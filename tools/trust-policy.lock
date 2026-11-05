@@ -9,7 +9,7 @@
     "harness/soliton_harness/eval/gates.py": "sha256:951043083746f1763ccd3d5898e6e57894964abf48b166cc63841b0d7f04a9f6",
     "harness/soliton_harness/eval/long.py": "sha256:0cfc5c29f5c284f59b66674e028dfd78934cd5234ab7720ceedbd50614d304a0",
     "harness/soliton_harness/eval/metrics.py": "sha256:70df8bbafd16f327fe864c6c6f58bf376471bb7065d1c060190a1da9fd7d57b7",
-    "harness/soliton_harness/eval/oracles.py": "sha256:89e1a03c21c1cc1c3abfc2559347928a71deee95af29f44f31892e7d26d43954",
+    "harness/soliton_harness/eval/oracles.py": "sha256:ea528dfc79dfc336212dc1d17585d8c135c84cc2a8011f44cddde54e7aa0ff56",
     "harness/soliton_harness/eval/parity.py": "sha256:111fb876874f08c12efc16c076ba5bee79b1789fb679600ec40271743e539a21",
     "harness/soliton_harness/eval/prompts.py": "sha256:500cd4f830f4b69625eac219958765143d2c25f85f50fb39ea02fb1a61103fca",
     "harness/soliton_harness/eval/reference.py": "sha256:c6268f41d06ba8abfe83b188a329146acfc435bb8d923f05ff6a7caaeb827132",
