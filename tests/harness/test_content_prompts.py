@@ -175,8 +175,11 @@ def test_unknown_names_splits_and_types_are_refused():
 
 
 def test_the_filters_name_the_schemas_types_and_splits():
-    prompt = schemas.validator("soliton-prompt-set").schema["$defs"]["prompt"]["properties"]
-    assert list(content_prompts.TYPES) == prompt["type"]["enum"]
+    schema = schemas.validator("soliton-prompt-set").schema
+    prompt = schema["$defs"]["prompt"]["properties"]
+    # the content types are a definition shared with the record schema (W8's points)
+    assert prompt["type"] == {"$ref": "#/$defs/content_type"}
+    assert list(content_prompts.TYPES) == schema["$defs"]["content_type"]["enum"]
     assert list(content_prompts.SPLITS) == prompt["split"]["enum"]
     rules = schemas.validator("soliton-prompt-set").schema["$defs"]["prompt"]["allOf"]
     no_source = next(r["if"]["properties"]["type"]["enum"] for r in rules
