@@ -111,13 +111,20 @@ def add_arguments(sub):
     sub.add_argument("--tie-margin", type=tie_margin, metavar="LOGITS",
                      help="the bundle's tie margin in logit units, by the maintainer's rule in the M2 contract: a "
                           "first divergence whose gap is under it passes, logged (with --speculative)")
-    sub.add_argument("--stream-prompts", choices=("content-v1", GIVEN), default="content-v1",
+    # None when not given, so that they are refused without --speculative; ASKED holds their values with it
+    sub.add_argument("--stream-prompts", choices=("content-v1", GIVEN),
                      help="what the streams must hold: the pinned set's main split, each prompt as the bundle's "
-                          "tokenizer renders it, or prompts given as ids (default: content-v1)")
-    sub.add_argument("--stream-tokens", type=stream_tokens, default=MAX_TOKENS, metavar="N",
-                     help=f"the tokens each generation must have been asked for (default: {MAX_TOKENS})")
-    sub.add_argument("--stream-stop-at-eos", action="store_true",
-                     help="the streams stop at the bundle's end-of-text ids (default: they run to --stream-tokens)")
+                          "tokenizer renders it, or prompts given as ids (default: content-v1; with --speculative)")
+    sub.add_argument("--stream-tokens", type=stream_tokens, metavar="N",
+                     help=f"the tokens each generation must have been asked for (default: {MAX_TOKENS}; with "
+                          "--speculative)")
+    sub.add_argument("--stream-stop-at-eos", action="store_true", default=None,
+                     help="the streams stop at the bundle's end-of-text ids (default: they run to --stream-tokens; "
+                          "with --speculative)")
+
+
+# What a bare --speculative judges: the pinned set's main split, every generation asked for MAX_TOKENS, none stopping.
+ASKED = {"stream_prompts": "content-v1", "stream_tokens": MAX_TOKENS, "stream_stop_at_eos": False}
 
 
 def refuse(token):
@@ -185,12 +192,13 @@ def check_format(document):
     return None
 
 
-def load(path):
+def read(path):
     """A token-streams file, read strictly (integers only, no repeated keys) and checked against its format, here
-    (check_format) and by its schema."""
+    (check_format) and by its schema: (the document, the SHA-256 of the bytes it was read from)."""
     try:
-        document = json.loads(pathlib.Path(path).read_text(encoding="utf-8"), parse_float=refuse,
-                              parse_constant=refuse, object_pairs_hook=unique)
+        data = pathlib.Path(path).read_bytes()
+        document = json.loads(data.decode("utf-8"), parse_float=refuse, parse_constant=refuse,
+                              object_pairs_hook=unique)
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise runner.RunError(f"{path}: {exc}") from None
     error = check_format(document)
@@ -198,7 +206,12 @@ def load(path):
         error = schemas.first_error(FORMAT, document)
     if error is not None:
         raise runner.RunError(f"{path}: not a {FORMAT} v1 file: {error}")
-    return document
+    return document, "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def load(path):
+    """A token-streams file's document, as read() checks it."""
+    return read(path)[0]
 
 
 def pinned_entries():
@@ -272,7 +285,7 @@ def prepare(bundle, path, units, margin, prompts="content-v1", tokens=MAX_TOKENS
     if margin is None:
         raise runner.RunError("--speculative needs the bundle's tie margin, --tie-margin (the maintainer's rule in the "
                               "M2 contract gives it)")
-    document = load(path)
+    document, digest = read(path)
     if document["bundle_hash"] != bundle.content_hash:
         raise runner.RunError(f"{path}: the streams ran on bundle {document['bundle_hash']}, not "
                               f"{bundle.content_hash}")
@@ -314,7 +327,7 @@ def prepare(bundle, path, units, margin, prompts="content-v1", tokens=MAX_TOKENS
         what = f"the main split of {document['prompt_set']}"
     else:
         what = "given prompts (no pinned set)"
-    return {"path": str(path), "document": document, "prompts": what}
+    return {"path": str(path), "sha256": digest, "document": document, "prompts": what, "asked": prompts}
 
 
 def runner_up(logits, first):
@@ -403,9 +416,15 @@ def oracle(run, bundle, prepared, margin, log=print):
         detail += "".join(f"; {label}: {r['prompt_id']} {describe(r, margin)}" for r in chosen[:SHOWN])
         if len(chosen) > SHOWN:
             detail += f"; {len(chosen) - SHOWN} more {label} in the samples"
-    samples = {"file": prepared["path"], "prompts": prepared["prompts"], "tie_margin": margin,
+    samples = {"file": prepared["path"], "sha256": prepared["sha256"], "prompts": prepared["prompts"],
+               "tie_margin": margin,
                "generate_tokens": document["generate_tokens"], "stop_at_eos": document["stop_at_eos"],
                "stop_ids": sorted(stop), "units": document["units"], "recorder": document["recorder"],
                "drafter": document.get("drafter"), "streams": rows}
-    found = {"name": NAME, "passed": not failed, "first_divergence": min(firsts, default=None), "detail": detail}
+    # what was judged, in the report beside the verdict, so that a gate is read with the invocation it came from
+    inputs = {"streams_sha256": prepared["sha256"], "prompts": prepared["asked"],
+              "generate_tokens": document["generate_tokens"], "stop_at_eos": document["stop_at_eos"],
+              "streams": len(rows), "tie_margin": margin}
+    found = {"name": NAME, "passed": not failed, "first_divergence": min(firsts, default=None), "detail": detail,
+             "inputs": inputs}
     return found, samples

@@ -58,5 +58,33 @@
   "bad-bundle-hash.json": {
     "path": "/bundle_hash",
     "keyword": "pattern"
+  },
+  "empty-recorder.json": {
+    "path": "/recorder",
+    "keyword": "minLength"
+  },
+  "numeric-drafter.json": {
+    "path": "/drafter",
+    "keyword": "type"
+  },
+  "unknown-stream-key.json": {
+    "path": "/streams/0",
+    "keyword": "additionalProperties"
+  },
+  "bad-prompt-id.json": {
+    "path": "/streams/0/prompt_id",
+    "keyword": "pattern"
+  },
+  "no-units.json": {
+    "path": "",
+    "keyword": "required"
+  },
+  "other-format.json": {
+    "path": "/format",
+    "keyword": "const"
+  },
+  "other-version.json": {
+    "path": "/format_version",
+    "keyword": "const"
   }
 }

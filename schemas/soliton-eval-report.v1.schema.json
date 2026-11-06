@@ -138,8 +138,24 @@
                             "sentinel_echo", "known_answers", "speculative_exactness"]},
           "passed": {"type": "boolean"},
           "first_divergence": {"type": ["integer", "null"], "minimum": 0},
-          "detail": {"type": "string", "minLength": 1}
-        }
+          "detail": {"type": "string", "minLength": 1},
+          "inputs": {
+            "description": "What the speculative exactness oracle judged: the streams file's SHA-256, what the invocation asked the streams to hold, how many streams there were and the tie margin it was given.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["streams_sha256", "prompts", "generate_tokens", "stop_at_eos", "streams", "tie_margin"],
+            "properties": {
+              "streams_sha256": {"$ref": "#/$defs/sha256"},
+              "prompts": {"enum": ["content-v1", "given"]},
+              "generate_tokens": {"type": "integer", "minimum": 1, "maximum": 1024},
+              "stop_at_eos": {"type": "boolean"},
+              "streams": {"type": "integer", "minimum": 1},
+              "tie_margin": {"type": "number", "minimum": 0}
+            }
+          }
+        },
+        "if": {"required": ["name"], "properties": {"name": {"not": {"const": "speculative_exactness"}}}},
+        "then": {"not": {"required": ["inputs"]}}
       }
     },
     "long": {

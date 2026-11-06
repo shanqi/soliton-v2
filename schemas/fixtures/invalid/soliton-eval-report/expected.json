@@ -29,5 +29,13 @@
   "speculative-misspelled.json": {
     "path": "/oracles/0/name",
     "keyword": "enum"
+  },
+  "inputs-on-another-oracle.json": {
+    "path": "/oracles/0",
+    "keyword": "not"
+  },
+  "inputs-of-an-unpinned-set.json": {
+    "path": "/oracles/1/inputs/prompts",
+    "keyword": "enum"
   }
 }

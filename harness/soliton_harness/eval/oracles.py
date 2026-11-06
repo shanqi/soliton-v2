@@ -380,15 +380,18 @@ def check_inputs(bundle, options):
     `--stream-tokens`, `--stream-stop-at-eos`), and kept on `options` as `speculative_streams`; raises
     runner.RunError."""
     path, margin = getattr(options, "speculative", None), getattr(options, "tie_margin", None)
+    asked = {k: getattr(options, k, None) for k in speculative.ASKED}
     if path is None:
-        if margin is not None:
-            raise runner.RunError("--tie-margin is the speculative oracle's: give the streams with --speculative")
+        given = [f"--{k.replace('_', '-')}" for k, v in [("tie_margin", margin), *asked.items()] if v is not None]
+        if given:
+            raise runner.RunError(f"{', '.join(given)} {'is' if len(given) == 1 else 'are'} the speculative oracle's: "
+                                  "give the streams with --speculative")
         options.speculative_streams = None
         return
+    asked = {k: speculative.ASKED[k] if v is None else v for k, v in asked.items()}
     options.speculative_streams = speculative.prepare(
-        bundle, path, options.units, margin, prompts=getattr(options, "stream_prompts", "content-v1"),
-        tokens=getattr(options, "stream_tokens", speculative.MAX_TOKENS),
-        stop=getattr(options, "stream_stop_at_eos", False))
+        bundle, path, options.units, margin, prompts=asked["stream_prompts"], tokens=asked["stream_tokens"],
+        stop=asked["stream_stop_at_eos"])
 
 
 def measure(bundle, entries, run, options, log=print):

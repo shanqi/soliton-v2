@@ -66,7 +66,15 @@
       "name": "speculative_exactness",
       "passed": true,
       "first_divergence": 517,
-      "detail": "48 streams of the main split of soliton-prompts/content-v1@sha256:f61a5db897b8857a, 1024 tokens asked for each, tie margin 0.0625 (given): 47 identical, 1 ties passed, 0 failed; tie: prose-03 diverges at token 517, a tie, passes: plain decode's 279 against the stream's 1802, which lies 0.03125 below it (its top two 0.03125 apart; tie margin 0.0625)"
+      "detail": "48 streams of the main split of soliton-prompts/content-v1@sha256:f61a5db897b8857a, 1024 tokens asked for each, tie margin 0.0625 (given): 47 identical, 1 ties passed, 0 failed; tie: prose-03 diverges at token 517, a tie, passes: plain decode's 279 against the stream's 1802, which lies 0.03125 below it (its top two 0.03125 apart; tie margin 0.0625)",
+      "inputs": {
+        "streams_sha256": "sha256:7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+        "prompts": "content-v1",
+        "generate_tokens": 1024,
+        "stop_at_eos": false,
+        "streams": 48,
+        "tie_margin": 0.0625
+      }
     }
   ]
 }

@@ -255,11 +255,36 @@ def test_a_file_that_does_not_hold_what_it_claims_or_is_asked_for_is_refused_bef
 def test_the_invocation_defaults_to_the_pinned_set_at_1024_tokens_without_stopping(tmp_path):
     """A bare `--speculative S --tie-margin M` judges only content-v1's main split, every generation asked for 1,024
     tokens and running to them, so a file of one short given stream cannot pass its gate."""
-    args = parse("b.soliton", "--speculative", "s.json", "--tie-margin", "0.0625")
-    assert (args.stream_prompts, args.stream_tokens, args.stream_stop_at_eos) == ("content-v1", 1024, False)
+    assert speculative.ASKED == {"stream_prompts": "content-v1", "stream_tokens": 1024, "stream_stop_at_eos": False}
     short = write(tmp_path, document([stream([4, 5, 2, 1, 3, 7])]))
+    args = parse("b.soliton", "--speculative", short, "--tie-margin", "0.0625", "--units", "cpu_only")
+    assert (args.stream_prompts, args.stream_tokens, args.stream_stop_at_eos) == (None, None, None)
     with pytest.raises(runner.RunError, match="asked for 6 tokens, not the 1024"):
-        oracles.check_inputs(Bundle(), options(speculative=short, tie_margin=0.0625))
+        oracles.check_inputs(Bundle(), args)
+    # the given prompts, their length and their stop rule are taken only when the invocation names them
+    args = parse("b.soliton", "--speculative", short, "--tie-margin", "0.0625", "--units", "cpu_only",
+                 "--stream-prompts", "given", "--stream-tokens", "6")
+    oracles.check_inputs(Bundle(), args)
+    assert args.speculative_streams["asked"] == "given"
+
+
+@pytest.mark.parametrize("extra", [["--stream-prompts", "given"], ["--stream-tokens", "6"], ["--stream-stop-at-eos"],
+                                   ["--tie-margin", "0.1", "--stream-tokens", "6"]])
+def test_the_streams_options_are_refused_without_the_streams(extra):
+    with pytest.raises(runner.RunError, match="the speculative oracle's: give the streams with --speculative"):
+        oracles.check_inputs(Bundle(), parse("b.soliton", *extra))
+
+
+def test_the_result_says_what_it_judged(tmp_path):
+    """The oracle's entry in the report carries what was judged (the streams file's SHA-256, what the invocation asked
+    them to hold, how many there were, the tie margin), so that its gate is read with the invocation it came from."""
+    doc = document([stream([4, 5, 2, 1, 3, 7], "a"), stream([4, 6, 0], "b")])
+    path = write(tmp_path, doc)
+    found, samples, _ = judged(tmp_path, doc, 0.0625)
+    digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    assert found["inputs"] == {"streams_sha256": digest, "prompts": "given", "generate_tokens": 6,
+                               "stop_at_eos": False, "streams": 2, "tie_margin": 0.0625}
+    assert samples["sha256"] == digest
 
 
 def test_a_prompt_and_generation_that_fill_the_capacity_exactly_are_taken(tmp_path):
@@ -569,11 +594,44 @@ def test_soliton_eval_refuses_a_bad_file_before_any_reference_is_built(tmp_path,
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "runtime"))
 
 
+TINY_PROMPT = [5, 17, 23, 9, 41, 3, 77]
+
+
 @pytest.fixture(scope="module")
 def tiny(tmp_path_factory):
     from test_prototype import packaged
 
     return runner.Bundle.read(packaged(tmp_path_factory.mktemp("speculative"))[0])
+
+
+@pytest.fixture(scope="module")
+def stopping(tiny, tmp_path_factory):
+    """The tiny model packaged again with an end-of-text id its greedy continuation of TINY_PROMPT emits at step k (its
+    first time, k >= 2), named by the checkpoint's generation_config.json, as a real checkpoint names it; the model's
+    weights are seeded, so both bundles continue the prompt alike: (the bundle, the id, k)."""
+    import test_prototype
+
+    with runner.Runner(tiny, "prototype", "cpu_only") as run:
+        session = run.session()
+        try:
+            plain, _ = runner.generate(session, TINY_PROMPT, 24)
+        finally:
+            session.close()
+    k = next(i for i in range(2, 24) if plain[i] not in plain[:i] and plain[i] not in tiny.stop_ids())
+    original = test_prototype.write_tiny
+
+    def with_end_of_text(directory, *args, **kwargs):
+        path = original(directory, *args, **kwargs)
+        (path / "generation_config.json").write_text(json.dumps({"eos_token_id": [plain[k]]}))
+        return path
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(test_prototype, "write_tiny", with_end_of_text)
+    try:
+        path = test_prototype.packaged(tmp_path_factory.mktemp("stopping"))[0]
+    finally:
+        patch.undo()
+    return runner.Bundle.read(path), plain[k], k
 
 
 @pytest.mark.parametrize("runtime", ["prototype", "swift"])
@@ -622,21 +680,30 @@ def test_streams_from_another_bundle_or_units_are_refused_on_the_tiny_bundle(tin
         given(tiny, write(tmp_path, doc), 0.1, doc, units="cpu_and_ne")
 
 
-def test_the_oracle_stops_at_the_bundles_own_end_of_text_ids(tiny, tmp_path):
+def test_the_oracle_stops_at_the_bundles_own_end_of_text_ids(stopping, tmp_path):
     """With the streams stopping at end of text, plain decode stops at runner.Bundle.stop_ids() (the manifest's
-    end-of-text ids and the tokenizer's, the ids `soliton run` stops at), and a stream recorded with the same stop is
-    identical; the samples name the ids."""
-    prompt, stop = [5, 17, 23, 9, 41, 3, 77], tiny.stop_ids()
-    assert stop
-    with runner.Runner(tiny, "prototype", "cpu_only") as run:
+    end-of-text ids and the tokenizer's, the ids `soliton run` stops at): a stream that stops there with it is
+    identical, one that goes on past it fails; run to their length instead, the same stream ends early."""
+    bundle, end, k = stopping
+    stop = bundle.stop_ids()
+    assert end in stop and bundle.manifest["eos_token_ids"] == [end]
+    with runner.Runner(bundle, "prototype", "cpu_only") as run:
         session = run.session()
         try:
-            plain, _ = runner.generate(session, prompt, 24, stop=stop)
+            plain, _ = runner.generate(session, TINY_PROMPT, 24, stop=stop)
         finally:
             session.close()
-        doc = document([stream(plain, "stops", prompt)], generate=24, stop=True)
-        doc["bundle_hash"] = tiny.content_hash
-        found, samples = speculative.oracle(run, tiny, given(tiny, write(tmp_path, doc), 0.0, doc), 0.0,
+        assert len(plain) == k + 1 and plain[-1] == end          # it stops, at its own end of text
+        doc = document([stream(plain, "stops", TINY_PROMPT), stream(plain + [plain[0]], "goes-on", TINY_PROMPT)],
+                       generate=24, stop=True)
+        doc["bundle_hash"] = bundle.content_hash
+        found, samples = speculative.oracle(run, bundle, given(bundle, write(tmp_path, doc), 0.0, doc), 0.0,
                                             log=lambda line: None)
-    assert found["passed"] and samples["streams"][0]["verdict"] == "identical"
-    assert samples["stop_ids"] == sorted(stop) and samples["stop_at_eos"] is True
+        assert [r["verdict"] for r in samples["streams"]] == ["identical", "ran_past_end"] and not found["passed"]
+        assert samples["streams"][1]["first_divergence"] == k + 1
+        assert samples["stop_ids"] == sorted(stop) and samples["stop_at_eos"] is True
+        running = document([stream(plain, "stops", TINY_PROMPT)], generate=24)
+        running["bundle_hash"] = bundle.content_hash
+        _, samples = speculative.oracle(run, bundle, given(bundle, write(tmp_path, running, "running.json"), 0.0,
+                                                           running), 0.0, log=lambda line: None)
+        assert samples["streams"][0]["verdict"] == "ended_early" and samples["streams"][0]["first_divergence"] == k + 1
