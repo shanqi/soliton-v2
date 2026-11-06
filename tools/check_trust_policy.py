@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Fail when a protected file changed without maintainer approval (standard library only).
 
-Protected: the task contracts (`tasks/**`), the evaluation oracles (`harness/soliton_harness/eval/**`)
-and this check. `tools/trust-policy.lock` records the SHA-256 of every protected file; an added,
-removed or modified file fails the check. A maintainer approves a change by re-recording the hashes
-with --approve, which shows in review as a change to the lock.
+Protected: the task contracts (`tasks/**`), the evaluation oracles (`harness/soliton_harness/eval/**`),
+the speculative exactness oracle's input schema and fixture tests (the streams it judges, and the
+cases that pin its verdicts), and this check. `tools/trust-policy.lock` records the SHA-256 of every
+protected file; an added, removed or modified file fails the check. A maintainer approves a change by
+re-recording the hashes with --approve, which shows in review as a change to the lock.
 
 usage:
   python3 tools/check_trust_policy.py [--root DIR]
@@ -17,8 +18,9 @@ import json
 import pathlib
 import sys
 
-PROTECTED_DIRS = ("tasks", "harness/soliton_harness/eval")
-PROTECTED_FILES = ("tools/check_trust_policy.py",)
+PROTECTED_DIRS = ("tasks", "harness/soliton_harness/eval", "tests/harness/fixtures/speculative")
+PROTECTED_FILES = ("tools/check_trust_policy.py", "schemas/soliton-token-streams.v1.schema.json",
+                   "tests/harness/test_eval_speculative.py")
 LOCK = "tools/trust-policy.lock"
 IGNORED_PARTS = {"__pycache__", ".DS_Store"}
 RULE = "implementers never edit task contracts, oracle code or gate thresholds"

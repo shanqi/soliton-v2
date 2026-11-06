@@ -50,3 +50,23 @@ def test_approval_needs_a_maintainer(tool, tree):
     code, out = tool("check_trust_policy.py", "--root", tree({"tasks/a.md": "x\n"}), "--approve")
     assert code == 2
     assert "--approve needs --maintainer NAME" in out
+
+
+def test_the_speculative_oracles_schema_and_fixture_tests_are_protected(tool, tree):
+    """The speculative exactness oracle's input schema, its fixture tests and their fixtures are locked with the
+    oracle code; the other schemas and tests are not."""
+    protected = ("schemas/soliton-token-streams.v1.schema.json", "tests/harness/test_eval_speculative.py",
+                 "tests/harness/fixtures/speculative/plain-decode.json")
+    others = ("schemas/soliton-record.v1.schema.json", "tests/harness/test_bench.py",
+              "tests/harness/fixtures/placement/calls.json")
+    root = tree({**{path: "{}\n" for path in protected + others}, "tools/.keep": ""})
+    code, out = tool("check_trust_policy.py", "--root", root, "--approve", "--maintainer", "tester")
+    assert code == 0 and "recorded 3 protected files" in out, out
+    for path in protected + others:
+        (root / path).write_text("{\"easier\": true}\n")
+    (root / "tests/harness/fixtures/speculative/another-case.json").write_text("{}\n")
+    code, out = tool("check_trust_policy.py", "--root", root)
+    assert code == 1
+    assert all(f"{path}: protected file modified" in out for path in protected)
+    assert "tests/harness/fixtures/speculative/another-case.json: protected file added" in out
+    assert not any(path in out for path in others)
