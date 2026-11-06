@@ -61,5 +61,25 @@
   "unknown-workload.json": {
     "path": "/workload",
     "keyword": "enum"
+  },
+  "content-entry-without-prompt.json": {
+    "path": "/entries/0",
+    "keyword": "required"
+  },
+  "content-entry-with-seed.json": {
+    "path": "/entries/0",
+    "keyword": "not"
+  },
+  "random-entry-with-prompt.json": {
+    "path": "/entries/0",
+    "keyword": "not"
+  },
+  "prompts-without-prompt-set.json": {
+    "path": "",
+    "keyword": "required"
+  },
+  "no-pairs.json": {
+    "path": "/comparison/pairs",
+    "keyword": "minimum"
   }
 }

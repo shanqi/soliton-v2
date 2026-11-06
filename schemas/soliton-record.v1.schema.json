@@ -38,7 +38,7 @@
           "required": ["prompt_set", "content_type", "generate_tokens"],
           "properties": {
             "prompt_set": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*$"},
-            "content_type": {"enum": ["prose", "code_copy", "chat", "random"]},
+            "content_type": {"$ref": "#/$defs/content_type"},
             "generate_tokens": {"type": "integer", "minimum": 1}
           }
         }
@@ -155,7 +155,10 @@
                 }
               },
               "energy": {"type": "boolean"}
-            }
+            },
+            "if": {"required": ["operating_point"], "properties": {"operating_point": {"required": ["content_type"]}}},
+            "then": {"required": ["prompt"], "not": {"required": ["seed"]}},
+            "else": {"not": {"required": ["prompt"]}}
           }
         },
         "success_bars": {
@@ -179,11 +182,13 @@
           "additionalProperties": false,
           "required": ["revision", "ids_sha256"],
           "properties": {
-            "revision": {"type": "string", "pattern": "^soliton-prompts/[a-z0-9][a-z0-9.-]*@sha256:[0-9a-f]{16}$"},
+            "revision": {"$ref": "#/$defs/prompt_set_revision"},
             "ids_sha256": {"$ref": "#/$defs/sha256"}
           }
         }
-      }
+      },
+      "if": {"required": ["entries"], "properties": {"entries": {"contains": {"required": ["prompt"]}}}},
+      "then": {"required": ["prompt_set"]}
     },
     "sample": {
       "type": "object",
@@ -304,6 +309,11 @@
             "baseline_arm": {"$ref": "#/$defs/arm"},
             "noise": {"type": "number", "minimum": 0},
             "p_value": {"type": "number", "minimum": 0, "maximum": 1},
+            "pairs": {
+              "description": "A content point's comparison (W8): the prompts both arms measured, over which the runs are paired.",
+              "type": "integer",
+              "minimum": 1
+            },
             "success_bar": {
               "type": "object",
               "additionalProperties": false,
@@ -420,6 +430,8 @@
     "engine": {"enum": ["soliton/coreml/ne", "soliton/coreml/cpu", "soliton/coreml/gpu", "mlx/gpu", "coreai-recipe/gpu",
                         "community/gpu"]},
     "workload": {"enum": ["W1", "W1-short", "W2", "W3", "W4", "W5", "W6", "W8"]},
+    "content_type": {"enum": ["prose", "code_copy", "chat", "random"]},
+    "prompt_set_revision": {"type": "string", "pattern": "^soliton-prompts/[a-z0-9][a-z0-9.-]*@sha256:[0-9a-f]{16}$"},
     "thermal_state": {"enum": ["nominal", "fair", "serious", "critical"]}
   }
 }

@@ -127,3 +127,36 @@ def test_summary_fills_a_valid_result_record():
     records.validate(record)
     assert summary["n_runs"] == 5 and summary["mean"] == pytest.approx(10.12)
     assert summary["ci"]["low"] <= summary["mean"] <= summary["ci"]["high"]
+
+
+def test_paired_runs_find_a_shift_the_spread_between_prompts_hides():
+    """Runs paired by prompt: levels spread 4x across twelve prompts, the candidate 8% slower on each. compare (Welch,
+    unpaired) calls it within the noise; compare_paired finds it worse, its ratio the geometric mean of the
+    per-prompt ratios."""
+    levels = np.linspace(10.0, 40.0, 12)
+    rng = np.random.default_rng(3)
+    base = levels * (1 + rng.normal(0, 0.01, 12))
+    cand = levels / 1.08 * (1 + rng.normal(0, 0.01, 12))
+    assert stats.compare(base, cand, direction="maximize", relative_noise_floor=FLOOR).verdict == "within_noise"
+    c = stats.compare_paired(base, cand, direction="maximize", relative_noise_floor=FLOOR)
+    assert c.verdict == "worse" and c.ratio == pytest.approx(np.exp(np.mean(np.log(cand / base)))) and c.df == 11
+    assert c.p_value < 1e-6 and c.se_ratio < 0.01
+
+
+def test_paired_runs_of_one_configuration_land_within_noise():
+    levels = np.linspace(10.0, 40.0, 12)
+    rng = np.random.default_rng(4)
+    a, b = levels * (1 + rng.normal(0, 0.01, 12)), levels * (1 + rng.normal(0, 0.01, 12))
+    assert stats.compare_paired(a, b, direction="maximize", relative_noise_floor=FLOOR).verdict == "within_noise"
+    same = stats.compare_paired(a, a, direction="minimize", relative_noise_floor=FLOOR)
+    assert same.verdict == "within_noise" and same.ratio == 1.0 and same.p_value == 1.0 and same.se_ratio == 0.0
+
+
+def test_paired_runs_need_pairs_and_enough_of_them():
+    assert stats.compare_paired([10.0, 11.0], [9.0, 9.5], direction="maximize",
+                                relative_noise_floor=FLOOR).verdict == "inconclusive"
+    with pytest.raises(ValueError, match="come in pairs"):
+        stats.compare_paired([10.0, 11.0, 12.0], [9.0, 9.5], direction="maximize", relative_noise_floor=FLOOR)
+    exact = stats.compare_paired([10.0, 20.0, 30.0], [11.0, 22.0, 33.0], direction="maximize",
+                                 relative_noise_floor=FLOOR)
+    assert exact.verdict == "better" and exact.ratio == pytest.approx(1.1) and exact.p_value < 0.05

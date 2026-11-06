@@ -58,6 +58,7 @@ WIRED_LIMIT = 22.5e9
 TOOL_TIMEOUT_S = 120  # every tool the bench spawns (the fingerprint's, the driver's env, the guard's) stops after this
 # Each engine's own memory measures; across a bundle engine and mlx/gpu only `memory_gb` compares like with like.
 OWN_MEASURES = ("peak_footprint_gb", "wired_growth_gb")
+PROMPT = "prompt"  # a content run's statistic carries its prompt's id under this key (never a metric's name)
 
 
 class EngineError(RuntimeError):
@@ -611,11 +612,23 @@ def run_statistics(entry, arm, result, wired, trial_energy):
     return out
 
 
+def paired_values(runs, base_runs, metric):
+    """A content point's runs paired by prompt (each run statistic carries its prompt's id under PROMPT): the
+    baseline's and the candidate's values of `metric` on the prompts both sides measured, in the candidate's order."""
+    base = {r[PROMPT]: r[metric] for r in base_runs if metric in r}
+    pairs = [(base[r[PROMPT]], r[metric]) for r in runs if metric in r and r[PROMPT] in base]
+    return [a for a, _ in pairs], [b for _, b in pairs]
+
+
 def write_results(run, arms, cells, bars, metrics, keys=None, skip=None):
     """One result per arm, workload, operating point and metric (for the cells in `keys`, or all; a cell is keyed by
     its operating point's point_key), none already in `skip` (to which each one written is added); a candidate's
     carries the baseline comparison, except for an engine's own memory measures against another engine family, and a
-    declared bar's outcome once each side has stats.MIN_RUNS runs."""
+    declared bar's outcome once each side has stats.MIN_RUNS runs. On a content point (W8) a comparison pairs the two
+    arms' runs by prompt over the prompts both measured, and says how many (`pairs`): its ratio is the geometric mean
+    of the per-prompt ratios and its test Student's t on their logarithms (stats.compare_paired), so that a run lost
+    on one side never compares one set of prompts with another, and the spread between prompts, which both sides
+    share, is not taken for noise."""
     baseline = next((a for a in arms if a.role == "baseline"), None)
     skip = set() if skip is None else skip
     written = []
@@ -627,21 +640,28 @@ def write_results(run, arms, cells, bars, metrics, keys=None, skip=None):
             values = [r[metric] for r in runs if metric in r]
             if not values or any(v <= 0 for v in values) or (label, workload, point, metric) in skip:
                 continue
-            record = {"kind": "result", "engine": arm.engine, "workload": workload, "operating_point": dict(point),
+            op = dict(point)
+            content = "content_type" in op
+            record = {"kind": "result", "engine": arm.engine, "workload": workload, "operating_point": op,
                       "metric": metric, "unit": unit, **stats.summarize(values), "arm": arm.label}
             comparable = baseline is not None and arm is not baseline and (
                 metric not in OWN_MEASURES or family(arm.engine) == family(baseline.engine))
             base_runs = cells.get((baseline.label, workload, point), []) if comparable else []
             base_values = [r[metric] for r in base_runs if metric in r]
+            if content:
+                base_values, values = paired_values(runs, base_runs, metric)
             if base_values and all(v > 0 for v in base_values):
-                c = stats.compare(base_values, values, direction=direction,
-                                  relative_noise_floor=workloads.NOISE_FLOORS[metric])
+                compare = stats.compare_paired if content else stats.compare
+                c = compare(base_values, values, direction=direction,
+                            relative_noise_floor=workloads.NOISE_FLOORS[metric])
                 comparison = {"baseline": baseline.engine, "baseline_arm": baseline.label, "ratio": c.ratio,
                               "verdict": c.verdict}
                 if math.isfinite(c.noise):
                     comparison["noise"] = c.noise
                 if math.isfinite(c.p_value):
                     comparison["p_value"] = min(max(c.p_value, 0.0), 1.0)
+                if content:
+                    comparison["pairs"] = len(values)
                 if (workload, metric) in bars and min(len(values), len(base_values)) >= stats.MIN_RUNS:
                     gain = c.ratio if direction == "maximize" else 1.0 / c.ratio
                     comparison["success_bar"] = {"minimum_ratio": bars[(workload, metric)],
@@ -783,10 +803,12 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
 def one_run(ctx, entry, arm, workload, point, cells, vocab, cooldown_s, thermal_gate, environment, error):
     """One plan entry, start to finish, at `point` = (its prompt's tokens, generated tokens); a failure becomes an
     error record and the bench goes on (the memory guard's stop and an interrupt are the exceptions). Its prompt is
-    its content prompt's ids, or the draw of its round's seed."""
+    its content prompt's ids (prompts/<set>.<id>.json, which no <seed>-<length>.json can name), or the draw of its
+    round's seed."""
     run = ctx.run
     content_id = entry["prompt"]["id"] if "prompt" in entry else None
-    prompt_file = run.path / "prompts" / (f"{content_id}.json" if content_id else f"{entry['seed']}-{point[0]}.json")
+    name = f"{entry['operating_point']['prompt_set']}.{content_id}" if content_id else f"{entry['seed']}-{point[0]}"
+    prompt_file = run.path / "prompts" / f"{name}.json"
     try:
         if not prompt_file.exists():
             ids = ctx.content.ids[content_id] if content_id else workloads.prompt_tokens(entry["seed"], point[0], vocab)
@@ -831,7 +853,8 @@ def one_run(ctx, entry, arm, workload, point, cells, vocab, cooldown_s, thermal_
         statistic = run_statistics(entry, arm, result, wired, trial_energy)
     except (EngineError, ValueError, KeyError) as exc:
         return error(entry, "runtime_error", f"the run's statistics: {exc}")
-    cells.setdefault((arm.label, entry["workload"], point_key(entry["operating_point"])), []).append(statistic)
+    cells.setdefault((arm.label, entry["workload"], point_key(entry["operating_point"])), []).append(
+        {**statistic, PROMPT: content_id} if content_id else statistic)
     ctx.log("    " + ", ".join(f"{m} {v:.4g}" for m, v in statistic.items()))
 
 

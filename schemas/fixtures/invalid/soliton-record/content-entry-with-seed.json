@@ -1,0 +1,110 @@
+{
+ "kind": "plan",
+ "run_id": "7c3e9a0b1d2f4e65",
+ "seq": 1,
+ "matrix_sha256": "sha256:6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e",
+ "arms": [
+  {
+   "label": "mlx/gpu",
+   "engine": "mlx/gpu",
+   "model": "mlx-community/Qwen3.8-27B-4bit",
+   "model_hash": "sha256:1414141414141414141414141414141414141414141414141414141414141414",
+   "role": "baseline"
+  },
+  {
+   "label": "soliton/coreml/ne",
+   "engine": "soliton/coreml/ne",
+   "model": "qwen3.8-27b-4bit-lut4-g32.soliton",
+   "model_hash": "sha256:2828282828282828282828282828282828282828282828282828282828282828",
+   "role": "candidate",
+   "options": {
+    "kv_buffers": "surface",
+    "capacity": 8192
+   }
+  }
+ ],
+ "entries": [
+  {
+   "index": 0,
+   "engine": "mlx/gpu",
+   "model": "mlx-community/Qwen3.8-27B-4bit",
+   "workload": "W8",
+   "operating_point": {
+    "prompt_set": "content-v1",
+    "content_type": "prose",
+    "generate_tokens": 512
+   },
+   "run_kind": "scored",
+   "arm": "mlx/gpu",
+   "prompt": {
+    "id": "prose-01",
+    "tokens": 187
+   },
+   "seed": 3
+  },
+  {
+   "index": 1,
+   "engine": "soliton/coreml/ne",
+   "model": "qwen3.8-27b-4bit-lut4-g32.soliton",
+   "workload": "W8",
+   "operating_point": {
+    "prompt_set": "content-v1",
+    "content_type": "prose",
+    "generate_tokens": 512
+   },
+   "run_kind": "scored",
+   "arm": "soliton/coreml/ne",
+   "prompt": {
+    "id": "prose-01",
+    "tokens": 187
+   }
+  },
+  {
+   "index": 2,
+   "engine": "soliton/coreml/ne",
+   "model": "qwen3.8-27b-4bit-lut4-g32.soliton",
+   "workload": "W8",
+   "operating_point": {
+    "prompt_set": "content-v1",
+    "content_type": "prose",
+    "generate_tokens": 512
+   },
+   "run_kind": "scored",
+   "arm": "soliton/coreml/ne",
+   "prompt": {
+    "id": "prose-02",
+    "tokens": 203
+   }
+  },
+  {
+   "index": 3,
+   "engine": "mlx/gpu",
+   "model": "mlx-community/Qwen3.8-27B-4bit",
+   "workload": "W8",
+   "operating_point": {
+    "prompt_set": "content-v1",
+    "content_type": "prose",
+    "generate_tokens": 512
+   },
+   "run_kind": "scored",
+   "arm": "mlx/gpu",
+   "prompt": {
+    "id": "prose-02",
+    "tokens": 203
+   }
+  }
+ ],
+ "success_bars": [
+  {
+   "workload": "W8",
+   "metric": "decode_tok_s",
+   "minimum_ratio": 1.2
+  }
+ ],
+ "interleave": true,
+ "cooldown_s": 60,
+ "prompt_set": {
+  "revision": "soliton-prompts/content-v1@sha256:f61a5db897b8857a",
+  "ids_sha256": "sha256:3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a"
+ }
+}

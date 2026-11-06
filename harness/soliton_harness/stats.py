@@ -11,6 +11,11 @@ mean decode tok/s). A is the baseline and B the candidate, and ratio = mean(B) /
                    does not confirm (collect more runs)
 
 For a metric to minimize (latency, energy), a ratio below 1 is the gain.
+
+Paired runs (`compare_paired`: run i of each side on the same prompt, as W8's rounds are, ADR-046) are judged on their
+per-prompt log ratios d_i = ln(B_i / A_i): ratio = exp(mean d), the geometric mean of the per-prompt ratios, its
+standard error ratio * sd(d) / sqrt(n), and Student's t on mean d with n - 1 degrees of freedom, with the same noise
+and verdict rule; the spread between prompts, which both sides share, is then not taken for noise.
 """
 import math
 from dataclasses import dataclass
@@ -128,6 +133,48 @@ def compare(baseline, candidate, *, direction, relative_noise_floor, alpha=ALPHA
     else:
         verdict = "inconclusive"
         reason = f"difference beyond 2 x noise but Welch p = {p:.3g} >= {alpha}; collect more runs"
+    return Comparison(verdict, ratio, se, noise, t, df, p, a.size, b.size, reason)
+
+
+def paired_t(d):
+    """Student's t for the mean of paired differences `d`, its n - 1 degrees of freedom and the two-sided p-value."""
+    sd, mean = float(d.std(ddof=1)), float(d.mean())
+    if sd == 0.0:
+        t = 0.0 if mean == 0.0 else math.copysign(math.inf, mean)
+        return t, float(d.size - 1), 1.0 if mean == 0.0 else 0.0
+    t = mean / (sd / math.sqrt(d.size))
+    return float(t), float(d.size - 1), t_two_sided(t, d.size - 1)
+
+
+def compare_paired(baseline, candidate, *, direction, relative_noise_floor, alpha=ALPHA, min_runs=MIN_RUNS):
+    """Judge `candidate` against `baseline` from paired run statistics, pair i of each list measured on the same
+    prompt, on the per-prompt log ratios d = ln(candidate / baseline): ratio = exp(mean d) (the geometric mean of the
+    per-prompt ratios), its standard error ratio * sd(d) / sqrt(n), Student's t on mean d (n - 1 degrees of freedom),
+    and compare's noise and verdict rule."""
+    if direction not in DIRECTIONS:
+        raise ValueError(f"direction must be one of {DIRECTIONS}")
+    if not 0.0 <= relative_noise_floor < 1.0:
+        raise ValueError("relative_noise_floor must be in [0, 1)")
+    a, b = runs(baseline, "baseline"), runs(candidate, "candidate")
+    if a.size != b.size:
+        raise ValueError("paired statistics come in pairs: one baseline and one candidate statistic each")
+    d = np.log(b / a)
+    ratio = float(math.exp(d.mean()))
+    if a.size < max(min_runs, 2):
+        return Comparison("inconclusive", ratio, math.inf, math.inf, math.nan, math.nan, math.nan, a.size, b.size,
+                          f"fewer than {max(min_runs, 2)} pairs")
+    se = ratio * float(d.std(ddof=1)) / math.sqrt(d.size)
+    noise = max(se, relative_noise_floor * ratio)
+    t, df, p = paired_t(d)
+    gain = ratio - 1.0 if direction == "maximize" else 1.0 - ratio
+    if abs(ratio - 1.0) <= 2.0 * noise:
+        verdict, reason = "within_noise", f"|ratio - 1| = {abs(ratio - 1.0):.4g} <= 2 x noise = {2.0 * noise:.4g}"
+    elif p < alpha:
+        verdict = "better" if gain > 0 else "worse"
+        reason = f"|ratio - 1| = {abs(ratio - 1.0):.4g} > 2 x noise = {2.0 * noise:.4g}, paired t p = {p:.3g}"
+    else:
+        verdict = "inconclusive"
+        reason = f"difference beyond 2 x noise but paired t p = {p:.3g} >= {alpha}; collect more runs"
     return Comparison(verdict, ratio, se, noise, t, df, p, a.size, b.size, reason)
 
 

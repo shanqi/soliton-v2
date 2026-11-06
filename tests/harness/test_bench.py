@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-from soliton_harness import bench, content_prompts, energy, hardware, records, store, workloads
+from soliton_harness import bench, content_prompts, energy, hardware, records, stats, store, workloads
 from soliton_harness.engines import soliton_coreml
 
 FINGERPRINT = {"chip": "Apple M5", "machine_model": "Mac17,4", "cpu_cores": {"performance": 4, "efficiency": 6},
@@ -1040,7 +1040,7 @@ def test_w8_rounds_walk_each_types_prompts_and_both_arms_get_the_same_ids(tmp_pa
     for entry, argv in zip(entries, engines.calls, strict=True):
         path = pathlib.Path(arg(argv, "--prompt-file"))
         prompt_id = entry["prompt"]["id"]
-        assert path.name == f"{prompt_id}.json" and json.loads(path.read_text()) == ids[prompt_id]
+        assert path.name == f"content-v1.{prompt_id}.json" and json.loads(path.read_text()) == ids[prompt_id]
         assert arg(argv, "--generate") == "512"
         if "--bundle" in argv:
             assert arg(argv, "--capacity") == "2048"
@@ -1144,7 +1144,8 @@ def test_w8_results_are_indexed_by_content_type(tmp_path):
 
 def test_plans_of_random_prompt_workloads_are_what_they_were():
     """Content points changed how the bench keys its points; the plans of the other workloads are byte for byte those
-    of the code before (main at ab9c60e), so the same inputs still expand to the same plan."""
+    of the code before them (main at 4383658, whose bench last changed in 25379bc), keys in the order they are
+    written, so the same inputs still expand to the same plan."""
     root = pathlib.Path("/x")
     info = soliton_coreml.BundleInfo(path=root / "fake.soliton", content_hash=HASH, vocab=1024, buckets=(2048,),
                                      source="mlx-community/fake", revision="0" * 40,
@@ -1152,12 +1153,12 @@ def test_plans_of_random_prompt_workloads_are_what_they_were():
     arms = [bench.Arm("mlx/gpu", "mlx/gpu", "mlx-community/fake", root / "ckpt", "sha256:" + "cd" * 32, "baseline",
                       1024), bench.bundle_arm("soliton/coreml/ne", info, "fake.soliton", "soliton/coreml/ne",
                                               "candidate")]
-    for names, digest in ((["W1-short"], "63c996a0f4610bc8f053cf9ab81b74826b374774f7a62e4ef85b5f60cb6162c9"),
+    for names, digest in ((["W1-short"], "253ddbf6d953b37beb2ca40e934123a06120c7db0a104aec667134c173a65f98"),
                           (["W1", "W2", "W3", "W6"],
-                           "0e1657935914d3a3d7b57f34a11de3f744f0d6956c532fb45093a7030a58d2d0")):
+                           "24b035cc7665d96cae42564ace441c43eeb1900aadb884b1e15295c41502fc12")):
         p = bench.plan(arms, [workloads.WORKLOADS[n] for n in names], 3, 7, energy_runs=True,
                        success_bars=[(names[0], "decode_tok_s", 1.1)])
-        assert hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest() == digest, names
+        assert hashlib.sha256(json.dumps(p, separators=(",", ":")).encode()).hexdigest() == digest, names
 
 
 def test_the_prompts_are_rendered_in_a_process_of_their_own(tmp_path):
@@ -1181,3 +1182,74 @@ def test_the_prompts_are_rendered_in_a_process_of_their_own(tmp_path):
     assert bench.spawn_render(folder, "content-v1", 1024) == want
     with pytest.raises(bench.BenchError, match="could not be rendered with"):
         bench.spawn_render(tmp_path / "nowhere", "content-v1", 1024)
+
+
+def prompt_step(slower=1.0):
+    """A fake engine's step in ms that grows with its run's prompt (so prompts differ a lot), a bundle engine's
+    `slower` times mlx/gpu's."""
+    def step(argv):
+        prompt = json.loads(open(arg(argv, "--prompt-file")).read())
+        return (10.0 + len(prompt) / 10) * (slower if "--bundle" in argv else 1.0)
+    return step
+
+
+def comparisons(recs, metric):
+    return {r["operating_point"]["content_type"]: r["comparison"] for r in recs
+            if r["kind"] == "result" and r["metric"] == metric and "comparison" in r}
+
+
+def test_a_w8_run_lost_on_one_side_never_compares_one_set_of_prompts_with_another(tmp_path):
+    """An A/A W8 bench whose candidate loses its run on the longest of its four code-copy prompts: the comparison
+    pairs the three prompts both arms measured, so the ratio stays 1 and a bar of 1.01 stays missed; pooled, the lost
+    prompt would have moved the ratio and met the bar. With fewer than three pairs a comparison is inconclusive and
+    judges no bar."""
+    arms = [ne_arm(tmp_path, label="soliton/coreml/ne", role="baseline"),
+            ne_arm(tmp_path, label="soliton/coreml/ne#2", role="candidate")]
+    content = bench.content_prompts_for(arms, "content-v1", Render())
+    def longest_code_copy_run(runs):
+        entries = bench.plan(arms, [workloads.WORKLOADS["W8"]], runs, 0, content=content)["entries"]
+        return max((e for e in entries if e["arm"] == "soliton/coreml/ne#2"
+                    and e["operating_point"]["content_type"] == "code_copy"), key=lambda e: e["prompt"]["tokens"])
+
+    lost = longest_code_copy_run(4)
+    engines = FakeEngines(prompt_step(), noise=0, fail={lost["index"]})
+    run, _ = run_bench(tmp_path, arms, engines, workload="W8", runs=4, render=Render(),
+                       success_bars=[("W8", "decode_tok_s", 1.01)])
+    recs, _ = results_of(run)
+    decode = comparisons(recs, "decode_tok_s")
+    assert decode["code_copy"]["pairs"] == 3 and {decode[t]["pairs"] for t in ("prose", "chat", "random")} == {4}
+    assert all(c["ratio"] == pytest.approx(1.0) and c["verdict"] == "within_noise" for c in decode.values())
+    assert decode["code_copy"]["success_bar"] == {"minimum_ratio": 1.01, "met": False}
+    assert comparisons(recs, "prefill_tok_s")["code_copy"]["ratio"] == pytest.approx(1.0)
+    own = [r for r in recs if r["kind"] == "result" and r["metric"] == "decode_tok_s"
+           and r["operating_point"]["content_type"] == "code_copy"]
+    assert sorted(r["n_runs"] for r in own) == [3, 4]    # each arm's own result keeps all of its runs
+    # pooled over each arm's runs, the lost prompt would have moved the ratio past the bar
+    by_arm = {r["arm"]: r["mean"] for r in own}
+    assert by_arm["soliton/coreml/ne#2"] / by_arm["soliton/coreml/ne"] > 1.01
+    two = FakeEngines(prompt_step(), noise=0, fail={longest_code_copy_run(3)["index"]})
+    run, _ = run_bench(tmp_path / "three", arms, two, workload="W8", runs=3, render=Render(),
+                       success_bars=[("W8", "decode_tok_s", 1.01)])
+    recs, _ = results_of(run)
+    few = comparisons(recs, "decode_tok_s")["code_copy"]
+    assert few["pairs"] == 2 and few["verdict"] == "inconclusive" and "success_bar" not in few
+
+
+def test_a_w8_shift_on_every_prompt_is_found_though_the_prompts_spread_far_more(tmp_path):
+    """A candidate 8% slower on every prompt, prompts whose steps differ by up to 4x: the paired comparison finds it
+    worse on every content type, where an unpaired test of the same runs would call it within the noise."""
+    engines = FakeEngines(prompt_step(slower=1.08), noise=0.01)
+    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], engines, workload="W8", runs=12,
+                       render=Render())
+    recs, _ = results_of(run)
+    decode = comparisons(recs, "decode_tok_s")
+    assert set(decode) == set(content_prompts.TYPES)
+    for t, c in decode.items():
+        assert c["verdict"] == "worse" and c["pairs"] == 12 and c["ratio"] == pytest.approx(1 / 1.08, rel=0.01), t
+    values = {}
+    for r in (r for r in recs if r["kind"] == "sample" and not r["warmup"] and r["workload"] == "W8"
+              and r["operating_point"]["content_type"] == "prose"):
+        values.setdefault(r["arm"], []).append(workloads.trial_metrics(r["token_times_ns"], 1)["decode_tok_s"])
+    unpaired = stats.compare(values["mlx/gpu"], values["soliton/coreml/ne"], direction="maximize",
+                             relative_noise_floor=workloads.NOISE_FLOORS["decode_tok_s"])
+    assert unpaired.verdict == "within_noise"
