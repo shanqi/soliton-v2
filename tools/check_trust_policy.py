@@ -2,10 +2,12 @@
 """Fail when a protected file changed without maintainer approval (standard library only).
 
 Protected: the task contracts (`tasks/**`), the evaluation oracles (`harness/soliton_harness/eval/**`),
-the speculative exactness oracle's input schema and fixture tests (the streams it judges, and the
-cases that pin its verdicts), and this check. `tools/trust-policy.lock` records the SHA-256 of every
-protected file; an added, removed or modified file fails the check. A maintainer approves a change by
-re-recording the hashes with --approve, which shows in review as a change to the lock.
+the speculative exactness oracle's input schema with its fixtures and the oracle's fixture tests (the
+streams it judges, and the cases that pin its verdicts), and this check. `tools/trust-policy.lock`
+records the SHA-256 of every protected file; an added, removed or modified file fails the check. A
+maintainer approves a change by re-recording the hashes with --approve, which shows in review as a
+change to the lock. The lock guards files, not a running process: code outside it that an oracle's
+process imports could still change what runs, so review watches what protected code imports.
 
 usage:
   python3 tools/check_trust_policy.py [--root DIR]
@@ -18,7 +20,8 @@ import json
 import pathlib
 import sys
 
-PROTECTED_DIRS = ("tasks", "harness/soliton_harness/eval", "tests/harness/fixtures/speculative")
+PROTECTED_DIRS = ("tasks", "harness/soliton_harness/eval", "tests/harness/fixtures/speculative",
+                  "schemas/fixtures/valid/soliton-token-streams", "schemas/fixtures/invalid/soliton-token-streams")
 PROTECTED_FILES = ("tools/check_trust_policy.py", "schemas/soliton-token-streams.v1.schema.json",
                    "tests/harness/test_eval_speculative.py")
 LOCK = "tools/trust-policy.lock"

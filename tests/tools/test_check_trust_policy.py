@@ -53,15 +53,17 @@ def test_approval_needs_a_maintainer(tool, tree):
 
 
 def test_the_speculative_oracles_schema_and_fixture_tests_are_protected(tool, tree):
-    """The speculative exactness oracle's input schema, its fixture tests and their fixtures are locked with the
-    oracle code; the other schemas and tests are not."""
+    """The speculative exactness oracle's input schema and its fixtures, the oracle's fixture tests and their
+    fixtures are locked with the oracle code; the other schemas, fixtures and tests are not."""
     protected = ("schemas/soliton-token-streams.v1.schema.json", "tests/harness/test_eval_speculative.py",
-                 "tests/harness/fixtures/speculative/plain-decode.json")
+                 "tests/harness/fixtures/speculative/plain-decode.json",
+                 "schemas/fixtures/valid/soliton-token-streams/given-prompts.json",
+                 "schemas/fixtures/invalid/soliton-token-streams/expected.json")
     others = ("schemas/soliton-record.v1.schema.json", "tests/harness/test_bench.py",
-              "tests/harness/fixtures/placement/calls.json")
+              "tests/harness/fixtures/placement/calls.json", "schemas/fixtures/valid/soliton-record/run.jsonl")
     root = tree({**{path: "{}\n" for path in protected + others}, "tools/.keep": ""})
     code, out = tool("check_trust_policy.py", "--root", root, "--approve", "--maintainer", "tester")
-    assert code == 0 and "recorded 3 protected files" in out, out
+    assert code == 0 and "recorded 5 protected files" in out, out
     for path in protected + others:
         (root / path).write_text("{\"easier\": true}\n")
     (root / "tests/harness/fixtures/speculative/another-case.json").write_text("{}\n")

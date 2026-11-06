@@ -13,12 +13,13 @@
     "prompts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/prompt"}}
   },
   "$defs": {
+    "content_type": {"enum": ["prose", "code_copy", "chat", "random"]},
     "prompt": {
       "type": "object",
       "required": ["id", "type", "split", "mode"],
       "properties": {
         "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
-        "type": {"enum": ["prose", "code_copy", "chat", "random"]},
+        "type": {"$ref": "#/$defs/content_type"},
         "split": {"enum": ["main", "held_out"]},
         "mode": {"enum": ["text", "chat", "random"]}
       },

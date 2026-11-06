@@ -44,7 +44,7 @@
       "required": ["runtime", "units"],
       "properties": {
         "runtime": {"enum": ["swift", "prototype"]},
-        "units": {"enum": ["cpu_and_ne", "cpu_only"]}
+        "units": {"$ref": "#/$defs/units"}
       }
     },
     "gates": {
@@ -218,6 +218,7 @@
     "revision": {"oneOf": [{"type": "string", "pattern": "^[0-9a-f]{40}$"}, {"type": "null"}]},
     "fraction": {"type": "number", "minimum": 0, "maximum": 1},
     "count": {"type": "integer", "minimum": 0},
+    "units": {"enum": ["cpu_and_ne", "cpu_only"]},
     "thermal_state": {"enum": ["nominal", "fair", "serious", "critical"]}
   }
 }
