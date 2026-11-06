@@ -135,7 +135,7 @@
         "required": ["name", "passed", "first_divergence"],
         "properties": {
           "name": {"enum": ["greedy_pins", "teacher_forced_top1", "determinism", "fresh_context", "chunk_seam", "turn_seam",
-                            "sentinel_echo", "known_answers"]},
+                            "sentinel_echo", "known_answers", "speculative_exactness"]},
           "passed": {"type": "boolean"},
           "first_divergence": {"type": ["integer", "null"], "minimum": 0},
           "detail": {"type": "string", "minLength": 1}

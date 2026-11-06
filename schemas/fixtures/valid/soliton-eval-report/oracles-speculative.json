@@ -1,0 +1,72 @@
+{
+  "format": "soliton-eval-report",
+  "format_version": 1,
+  "command": "oracles",
+  "bundle_hash": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+  "harness": "0.0.0",
+  "reference": {
+    "checkpoint": "mlx-community/Qwen3.8-27B-4bit",
+    "revision": "11ffd267add98da2591d7dc680815b9f1f0eb2fb",
+    "mlx": "0.32.4",
+    "mode": "reference",
+    "device": "gpu",
+    "tf32": false,
+    "dataset": {
+      "name": "parity-documents",
+      "revision": "v1"
+    },
+    "protocol_sha256": "sha256:2ea88c7a30351b12a4dcfc06cdce2af6eab18416176466c2500cb6ef74f745bf"
+  },
+  "fingerprint": {
+    "chip": "Apple M5",
+    "machine_model": "Mac17,4",
+    "cpu_cores": {
+      "performance": 4,
+      "efficiency": 6
+    },
+    "memory_bytes": 25769803776,
+    "ne_cores": 16,
+    "gpu_cores": 10,
+    "os_version": "27.0.1",
+    "os_build": "26A434",
+    "xcode": "27.2 (27B52)",
+    "power_source": "ac",
+    "low_power_mode": false,
+    "thermal_state": "nominal"
+  },
+  "run": {
+    "runtime": "swift",
+    "units": "cpu_and_ne"
+  },
+  "gates": [
+    {
+      "name": "oracles.speculative_exactness",
+      "op": "==",
+      "threshold": 1,
+      "value": 1,
+      "passed": true
+    },
+    {
+      "name": "oracles.tokenizer_mismatches",
+      "op": "==",
+      "threshold": 0,
+      "value": 0,
+      "passed": true
+    }
+  ],
+  "passed": true,
+  "oracles": [
+    {
+      "name": "determinism",
+      "passed": true,
+      "first_divergence": null,
+      "detail": "greedy: identical, largest logit difference 0; seeded draw: identical, largest logit difference 0"
+    },
+    {
+      "name": "speculative_exactness",
+      "passed": true,
+      "first_divergence": 517,
+      "detail": "48 streams of the main split of soliton-prompts/content-v1@sha256:f61a5db897b8857a, 1024 tokens asked for each, tie margin 0.0625 (given): 47 identical, 1 ties passed, 0 failed; tie: prose-03 diverges at token 517, a tie, passes: plain decode's 279 against the stream's 1802, which lies 0.03125 below it (its top two 0.03125 apart; tie margin 0.0625)"
+    }
+  ]
+}

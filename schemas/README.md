@@ -13,6 +13,7 @@ JSON Schemas (draft 2020-12) for the files Soliton's components exchange. Each f
 | `soliton-eval-report` | the output of `soliton eval` | harness | harness, reviewers |
 | `soliton-matrix` | `harness/matrices/*.yaml` | maintainers | harness (`soliton bench`) |
 | `soliton-prompt-set` | `harness/soliton_harness/prompt_data/*.json` (content-type prompt sets) | implementers | harness (`content_prompts`) |
+| `soliton-token-streams` | greedy speculative generations recorded for a bundle, prompt by prompt; protected with the oracle that reads it | experiment drivers, the runtime | harness (`soliton eval oracles --speculative`) |
 
 Every document carries `format` and `format_version` (a record stream carries them on its `hello`
 line). The schemas are strict, except the bundle manifest, whose readers ignore unknown fields outside

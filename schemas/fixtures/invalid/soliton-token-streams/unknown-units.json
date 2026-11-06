@@ -1,0 +1,41 @@
+{
+  "format": "soliton-token-streams",
+  "format_version": 1,
+  "bundle_hash": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+  "driver": "speculative",
+  "sampling": "greedy",
+  "units": "cpu_and_gpu",
+  "generate_tokens": 4,
+  "stop_at_eos": false,
+  "prompt_set": null,
+  "recorder": "soliton-bench-driver speculate 0.1 (an experiment driver)",
+  "drafter": "always-miss",
+  "streams": [
+    {
+      "prompt_id": "w-01",
+      "prompt_tokens": [
+        5,
+        9,
+        2
+      ],
+      "tokens": [
+        7,
+        7,
+        3,
+        1
+      ]
+    },
+    {
+      "prompt_id": "w-02",
+      "prompt_tokens": [
+        4
+      ],
+      "tokens": [
+        0,
+        6,
+        6,
+        2
+      ]
+    }
+  ]
+}

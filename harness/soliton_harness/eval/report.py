@@ -110,6 +110,9 @@ def run_command(args, command, fingerprint=None, guard=None, log=print):
     """`soliton eval <command> <bundle>`: the reference entries, the run, the gates and the report."""
     try:
         bundle = runner.Bundle.read(args.target)
+        check_inputs = getattr(COMMANDS.get(command), "check_inputs", None)
+        if check_inputs is not None:          # inputs of the command's own, checked before anything is built or run
+            check_inputs(bundle, args)
         checkpoint, revision = refs.bundle_source(bundle.manifest, args.reference, args.revision)
         log(f"eval {command} {bundle.path}: {bundle.mode} bundle {bundle.content_hash[:19]}…, reference {checkpoint}"
             + (f" at {revision}" if revision else ""))

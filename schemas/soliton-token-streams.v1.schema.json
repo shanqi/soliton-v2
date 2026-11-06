@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soliton:schema:soliton-token-streams:v1",
+  "title": "Soliton token streams v1 (greedy speculative generations, recorded for the speculative exactness oracle)",
+  "description": "The token streams a speculative driver emitted for a set of prompts on one bundle, greedy, as an experiment driver or the runtime recorded them. `soliton eval oracles --speculative` judges each stream against the bundle's own plain decode of the same prompt ids (ADR-042). A file that names a prompt set holds that set's main split in order, each prompt's ids as the bundle's tokenizer renders them; a file that names none gives its prompts as ids. Loaders reject non-finite numbers and repeated keys.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "format_version", "bundle_hash", "driver", "sampling", "units", "generate_tokens",
+               "stop_at_eos", "prompt_set", "recorder", "streams"],
+  "properties": {
+    "format": {"const": "soliton-token-streams"},
+    "format_version": {"const": 1},
+    "bundle_hash": {"$ref": "#/$defs/sha256"},
+    "driver": {"description": "The driver that emitted the tokens.", "const": "speculative"},
+    "sampling": {"description": "Speculation runs only for greedy sessions (ADR-042).", "const": "greedy"},
+    "units": {"description": "Core ML's compute units the streams ran on; plain decode runs on the same.",
+              "enum": ["cpu_and_ne", "cpu_only"]},
+    "generate_tokens": {"description": "The tokens each generation was asked for, at most 1,024.", "type": "integer",
+                        "minimum": 1, "maximum": 1024},
+    "stop_at_eos": {"description": "Whether each generation stopped at the bundle's end-of-text ids (the stop token kept as its last token) or ran to generate_tokens.",
+                    "type": "boolean"},
+    "prompt_set": {"description": "The prompt set's revision, or null for prompts given as ids.",
+                   "oneOf": [{"type": "string", "pattern": "^soliton-prompts/[a-z0-9][a-z0-9.-]*@sha256:[0-9a-f]{16}$"},
+                             {"type": "null"}]},
+    "recorder": {"description": "What recorded the streams: an experiment driver or the runtime, with its version.",
+                 "type": "string", "minLength": 1},
+    "drafter": {"description": "The drafter the driver ran, as its recorder names it.", "type": "string",
+                "minLength": 1},
+    "streams": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["prompt_id", "prompt_tokens", "tokens"],
+        "properties": {
+          "prompt_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+          "prompt_tokens": {"description": "The prompt's token ids, as the driver was given them.", "type": "array",
+                            "minItems": 1, "items": {"$ref": "#/$defs/count"}},
+          "tokens": {"description": "The generated token ids, in order.", "type": "array", "minItems": 1,
+                     "maxItems": 1024, "items": {"$ref": "#/$defs/count"}}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "count": {"type": "integer", "minimum": 0}
+  }
+}

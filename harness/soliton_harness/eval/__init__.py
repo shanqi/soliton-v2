@@ -3,7 +3,9 @@
 - `refs`: reference mode (reference.py) over pinned datasets (prompts.py, documents.py), cached by refs.py: M0's
   form on a checkpoint, or every entry a bundle's evaluation reads.
 - `parity`, `oracles`, `long` (parity.py, oracles.py, long.py): a bundle through the runtime (runner.py) against its
-  references, judged by the gates of its fidelity mode (gates.py, metrics.py), reported by report.py.
+  references, judged by the gates of its fidelity mode (gates.py, metrics.py), reported by report.py; `oracles
+  --speculative` adds the speculative exactness oracle (speculative.py), recorded speculative streams against the
+  bundle's own plain decode.
 """
 import argparse
 import pathlib
@@ -21,7 +23,7 @@ def count(least):
 
 def add_command(subparsers):
     """Register `soliton eval refs|parity|oracles|long`."""
-    from . import long, parity, prompts, refs, report, runner
+    from . import long, parity, prompts, refs, report, runner, speculative
 
     parser = subparsers.add_parser("eval", help="evaluate bundles against MLX references")
     commands = parser.add_subparsers(dest="eval_command", required=True, metavar="command")
@@ -71,12 +73,14 @@ def add_command(subparsers):
              f"teacher-forced positions over all the dataset's texts (default: {parity.POSITIONS}; 32 per prompt "
              "on a prompt set)"),
             ("oracles", "the generation oracles (pins, top-1, determinism, fresh context, seams, sentinels, known "
-                        "answers)", None, "the teacher-forced top-1 oracle's positions over the parity set (default: "
-                                          f"{parity.POSITIONS})"),
+                        "answers; with --speculative, speculative exactness)", None,
+             f"the teacher-forced top-1 oracle's positions over the parity set (default: {parity.POSITIONS})"),
             ("long", "teacher-forced KL and top-1 in position bands up to the largest bucket",
              f"a pinned document set (default: {long.DATASET})",
              f"teacher-forced positions per band over all the documents (default: {long.POSITIONS})")):
         sub = commands.add_parser(name, help=help_text)
         sub.add_argument("target", metavar="bundle", help="the bundle to evaluate")
         bundle_options(sub, dataset_help, positions_help, max_position=name == "long")
+        if name == "oracles":
+            speculative.add_arguments(sub)
         sub.set_defaults(handler=lambda args, name=name: report.run_command(args, name))

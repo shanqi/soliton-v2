@@ -1,0 +1,400 @@
+{
+ "description": "Plain decode of a fixed 8-token model for the speculative exactness oracle's fixture tests: the logits of each decode step from the prompt, in the bundle's logit units (values on the fp16 grid, so every margin and gap is exact); plain decode draws each row's argmax (the first of equal ones). Token 7 is the end of text. Each case is one recorded speculative stream and the oracle's verdict on it at its tie margin.",
+ "vocab": 8,
+ "prompt": [
+  1,
+  2,
+  3
+ ],
+ "stop_ids": [
+  7
+ ],
+ "plain_logits": [
+  [
+   -1.0,
+   -0.5,
+   0.0,
+   0.25,
+   2.0,
+   0.5,
+   -0.25,
+   -2.0
+  ],
+  [
+   0.0,
+   -1.0,
+   0.5,
+   -0.5,
+   1.0,
+   3.0,
+   2.96875,
+   0.5
+  ],
+  [
+   0.0,
+   1.0,
+   4.0,
+   2.5,
+   -1.0,
+   0.25,
+   0.0,
+   -0.5
+  ],
+  [
+   1.984375,
+   2.0,
+   0.0,
+   0.5,
+   -0.5,
+   0.25,
+   1.0,
+   1.96875
+  ],
+  [
+   0.0,
+   0.25,
+   -0.5,
+   1.5,
+   0.5,
+   1.0,
+   1.5,
+   -1.0
+  ],
+  [
+   0.0,
+   0.5,
+   -0.5,
+   0.25,
+   0.0,
+   -1.0,
+   1.0,
+   2.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.5,
+   0.0,
+   0.0,
+   0.0,
+   0.0
+  ]
+ ],
+ "cases": [
+  {
+   "name": "identical",
+   "generate_tokens": 6,
+   "stop_at_eos": false,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    5,
+    2,
+    1,
+    3,
+    7
+   ],
+   "expect": {
+    "passed": true,
+    "verdict": "identical",
+    "first_divergence": null
+   }
+  },
+  {
+   "name": "identical with a margin of 0",
+   "generate_tokens": 6,
+   "stop_at_eos": false,
+   "tie_margin": 0.0,
+   "tokens": [
+    4,
+    5,
+    2,
+    1,
+    3,
+    7
+   ],
+   "expect": {
+    "passed": true,
+    "verdict": "identical",
+    "first_divergence": null
+   }
+  },
+  {
+   "name": "the runner-up at a near tie, under the margin",
+   "generate_tokens": 6,
+   "stop_at_eos": false,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    6,
+    0,
+    0,
+    0,
+    0
+   ],
+   "expect": {
+    "passed": true,
+    "verdict": "tie",
+    "first_divergence": 1,
+    "plain_token": 5,
+    "token": 6,
+    "runner_up": 6,
+    "top_two_margin": 0.03125,
+    "gap": 0.03125
+   }
+  },
+  {
+   "name": "the runner-up at a near tie, its gap equal to the margin",
+   "generate_tokens": 6,
+   "stop_at_eos": false,
+   "tie_margin": 0.03125,
+   "tokens": [
+    4,
+    6,
+    0,
+    0,
+    0,
+    0
+   ],
+   "expect": {
+    "passed": false,
+    "verdict": "above_margin",
+    "first_divergence": 1,
+    "plain_token": 5,
+    "token": 6,
+    "runner_up": 6,
+    "top_two_margin": 0.03125,
+    "gap": 0.03125
+   }
+  },
+  {
+   "name": "the runner-up at a clear margin",
+   "generate_tokens": 6,
+   "stop_at_eos": false,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    5,
+    3,
+    3,
+    3,
+    3
+   ],
+   "expect": {
+    "passed": false,
+    "verdict": "above_margin",
+    "first_divergence": 2,
+    "plain_token": 2,
+    "token": 3,
+    "runner_up": 3,
+    "top_two_margin": 1.5,
+    "gap": 1.5
+   }
+  },
+  {
+   "name": "a token far down at a near tie",
+   "generate_tokens": 6,
+   "stop_at_eos": false,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    7,
+    0,
+    0,
+    0,
+    0
+   ],
+   "expect": {
+    "passed": false,
+    "verdict": "above_margin",
+    "first_divergence": 1,
+    "plain_token": 5,
+    "token": 7,
+    "runner_up": 6,
+    "top_two_margin": 0.03125,
+    "gap": 2.5
+   }
+  },
+  {
+   "name": "the third token of a three-way near tie",
+   "generate_tokens": 6,
+   "stop_at_eos": false,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    5,
+    2,
+    7,
+    7,
+    7
+   ],
+   "expect": {
+    "passed": true,
+    "verdict": "tie",
+    "first_divergence": 3,
+    "plain_token": 1,
+    "token": 7,
+    "runner_up": 0,
+    "top_two_margin": 0.015625,
+    "gap": 0.03125
+   }
+  },
+  {
+   "name": "the other of two equal logits",
+   "generate_tokens": 6,
+   "stop_at_eos": false,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    5,
+    2,
+    1,
+    6,
+    6
+   ],
+   "expect": {
+    "passed": true,
+    "verdict": "tie",
+    "first_divergence": 4,
+    "plain_token": 3,
+    "token": 6,
+    "runner_up": 6,
+    "top_two_margin": 0.0,
+    "gap": 0.0
+   }
+  },
+  {
+   "name": "the other of two equal logits with a margin of 0",
+   "generate_tokens": 6,
+   "stop_at_eos": false,
+   "tie_margin": 0.0,
+   "tokens": [
+    4,
+    5,
+    2,
+    1,
+    6,
+    6
+   ],
+   "expect": {
+    "passed": false,
+    "verdict": "above_margin",
+    "first_divergence": 4,
+    "plain_token": 3,
+    "token": 6,
+    "runner_up": 6,
+    "top_two_margin": 0.0,
+    "gap": 0.0
+   }
+  },
+  {
+   "name": "a stream that ends early",
+   "generate_tokens": 6,
+   "stop_at_eos": false,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    5,
+    2
+   ],
+   "expect": {
+    "passed": false,
+    "verdict": "ended_early",
+    "first_divergence": 3,
+    "plain_token": 1
+   }
+  },
+  {
+   "name": "every token asked for, the end of text not a stop",
+   "generate_tokens": 8,
+   "stop_at_eos": false,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    5,
+    2,
+    1,
+    3,
+    7,
+    2,
+    2
+   ],
+   "expect": {
+    "passed": true,
+    "verdict": "identical",
+    "first_divergence": null
+   }
+  },
+  {
+   "name": "a stream that stops at the end of text with plain decode",
+   "generate_tokens": 8,
+   "stop_at_eos": true,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    5,
+    2,
+    1,
+    3,
+    7
+   ],
+   "expect": {
+    "passed": true,
+    "verdict": "identical",
+    "first_divergence": null
+   }
+  },
+  {
+   "name": "a stream that goes on past the end of text",
+   "generate_tokens": 8,
+   "stop_at_eos": true,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    5,
+    2,
+    1,
+    3,
+    7,
+    2
+   ],
+   "expect": {
+    "passed": false,
+    "verdict": "ran_past_end",
+    "first_divergence": 6,
+    "token": 2
+   }
+  },
+  {
+   "name": "a stream that stops early at the end of text it should not stop at",
+   "generate_tokens": 8,
+   "stop_at_eos": false,
+   "tie_margin": 0.0625,
+   "tokens": [
+    4,
+    5,
+    2,
+    1,
+    3,
+    7
+   ],
+   "expect": {
+    "passed": false,
+    "verdict": "ended_early",
+    "first_divergence": 6,
+    "plain_token": 2
+   }
+  }
+ ]
+}

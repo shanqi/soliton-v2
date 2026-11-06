@@ -1,0 +1,50 @@
+{
+  "too-many-asked.json": {
+    "path": "/generate_tokens",
+    "keyword": "maximum"
+  },
+  "sampled.json": {
+    "path": "/sampling",
+    "keyword": "const"
+  },
+  "plain-driver.json": {
+    "path": "/driver",
+    "keyword": "const"
+  },
+  "no-streams.json": {
+    "path": "/streams",
+    "keyword": "minItems"
+  },
+  "unknown-key.json": {
+    "path": "",
+    "keyword": "additionalProperties"
+  },
+  "unrevisioned-set.json": {
+    "path": "/prompt_set",
+    "keyword": "oneOf"
+  },
+  "fractional-token.json": {
+    "path": "/streams/0/tokens/1",
+    "keyword": "type"
+  },
+  "negative-token.json": {
+    "path": "/streams/1/tokens/0",
+    "keyword": "minimum"
+  },
+  "empty-prompt.json": {
+    "path": "/streams/0/prompt_tokens",
+    "keyword": "minItems"
+  },
+  "stream-past-the-limit.json": {
+    "path": "/streams/0/tokens",
+    "keyword": "maxItems"
+  },
+  "unknown-units.json": {
+    "path": "/units",
+    "keyword": "enum"
+  },
+  "stop-not-a-boolean.json": {
+    "path": "/stop_at_eos",
+    "keyword": "type"
+  }
+}

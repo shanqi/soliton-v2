@@ -1,0 +1,26 @@
+{
+  "format": "soliton-token-streams",
+  "format_version": 1,
+  "bundle_hash": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+  "driver": "speculative",
+  "sampling": "greedy",
+  "units": "cpu_and_ne",
+  "generate_tokens": 1024,
+  "stop_at_eos": true,
+  "prompt_set": "soliton-prompts/content-v1@sha256:f61a5db897b8857a",
+  "recorder": "libsoliton ABI 2",
+  "streams": [
+    {
+      "prompt_id": "prose-01",
+      "prompt_tokens": [
+        785,
+        3491,
+        5426
+      ],
+      "tokens": [
+        11,
+        248046
+      ]
+    }
+  ]
+}

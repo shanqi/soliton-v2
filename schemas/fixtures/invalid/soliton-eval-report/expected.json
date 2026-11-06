@@ -25,5 +25,9 @@
   "long-without-run.json": {
     "path": "",
     "keyword": "required"
+  },
+  "speculative-misspelled.json": {
+    "path": "/oracles/0/name",
+    "keyword": "enum"
   }
 }

@@ -26,14 +26,20 @@ ids, not strings, each run in fresh sessions of the runtime.
 Beside the oracles, every fidelity mode gates the bundle's own tokenizer and chat template: each suite prompt must
 render as the reference rendered it (`oracles.tokenizer_mismatches` = 0).
 
-`first_divergence` is the earliest token index at which two token streams part (pins, determinism, fresh context;
-for the seams the greedy tokens after the seam, reported, not gated), or for teacher-forced top-1 the index of the
-first counted disagreement among the evaluated positions.
+With `--speculative STREAMS --tie-margin M`, a ninth oracle follows the eight: speculative_exactness (speculative.py,
+plan step 2.6), recorded speculative token streams judged against the bundle's own plain decode, a first divergence
+under the bundle's tie margin passing as a tie, logged. It is gated in every fidelity mode, since it compares the
+bundle with itself. Its file is checked against the bundle before anything runs (check_inputs), so a file that does
+not hold what it claims stops the evaluation, which then cannot run.
+
+`first_divergence` is the earliest token index at which two token streams part (pins, determinism, fresh context,
+speculative exactness; for the seams the greedy tokens after the seam, reported, not gated), or for teacher-forced
+top-1 the index of the first counted disagreement among the evaluated positions.
 
 An oracle fails whenever the bundle gave logits with a NaN or Inf while it ran, and an oracle that cannot run (a
 prompt the KV bucket cannot hold, a chat template it cannot use) fails alone, the others still reported; only the
-memory guard stops them all. More oracles join through ORACLES and NAMES (step 2.6 adds the speculative exactness
-oracle), each with its name in the eval report's schema.
+memory guard stops them all. More oracles join through ORACLES and NAMES (or, taking inputs of their own, as
+speculative exactness does), each with its name in the eval report's schema.
 """
 import re
 import secrets
@@ -42,7 +48,7 @@ import traceback
 
 import numpy as np
 
-from . import documents, gates, metrics, parity, prompts, refs, runner
+from . import documents, gates, metrics, parity, prompts, refs, runner, speculative
 
 SUITE = "oracles-v1"
 PIN_TOKENS = 32
@@ -368,17 +374,34 @@ ORACLES = {"greedy_pins": greedy_pins, "teacher_forced_top1": teacher_forced_top
            "sentinel_echo": sentinel_echo, "known_answers": known_answers}
 
 
+def check_inputs(bundle, options):
+    """Before the references and the run: the speculative oracle's streams (`--speculative`, with `--tie-margin`),
+    checked against the bundle and kept on `options` as `speculative_streams`; raises runner.RunError."""
+    path, margin = getattr(options, "speculative", None), getattr(options, "tie_margin", None)
+    if path is None:
+        if margin is not None:
+            raise runner.RunError("--tie-margin is the speculative oracle's: give the streams with --speculative")
+        options.speculative_streams = None
+        return
+    options.speculative_streams = speculative.prepare(bundle, path, options.units, margin)
+
+
 def measure(bundle, entries, run, options, log=print):
-    """Every oracle in turn: the oracles section, a gate per oracle that counts in the bundle's fidelity mode, and
-    every oracle's samples. An oracle that cannot run, or during which the bundle gave non-finite logits, fails; the
-    memory guard's stop ends them all."""
+    """Every oracle in turn, the speculative one last when its streams were given (check_inputs): the oracles section,
+    a gate per oracle that counts in the bundle's fidelity mode, and every oracle's samples. An oracle that cannot run,
+    or during which the bundle gave non-finite logits, fails; the memory guard's stop ends them all."""
     suite, parity_entry = entries
+    streams = getattr(options, "speculative_streams", None)
+    table = dict(ORACLES)
+    if streams is not None:
+        table[speculative.NAME] = lambda run, bundle, entry, log: speculative.oracle(run, bundle, streams,
+                                                                                    options.tie_margin, log)
     results, samples = [], {}
-    for name in NAMES:
+    for name in NAMES + ((speculative.NAME,) if streams is not None else ()):
         before = getattr(run, "nonfinite", 0)
         try:
-            found, samples[name] = ORACLES[name](run, bundle, parity_entry if name == "teacher_forced_top1" else suite,
-                                                 log)
+            found, samples[name] = table[name](run, bundle, parity_entry if name == "teacher_forced_top1" else suite,
+                                               log)
         except runner.GuardStop:
             raise
         except Exception as exc:  # an oracle that cannot run fails, alone; its traceback goes to stderr

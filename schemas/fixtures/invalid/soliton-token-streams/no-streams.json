@@ -1,0 +1,14 @@
+{
+  "format": "soliton-token-streams",
+  "format_version": 1,
+  "bundle_hash": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+  "driver": "speculative",
+  "sampling": "greedy",
+  "units": "cpu_only",
+  "generate_tokens": 4,
+  "stop_at_eos": false,
+  "prompt_set": null,
+  "recorder": "soliton-bench-driver speculate 0.1 (an experiment driver)",
+  "drafter": "always-miss",
+  "streams": []
+}
