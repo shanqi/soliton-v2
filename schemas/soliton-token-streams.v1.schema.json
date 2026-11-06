@@ -14,14 +14,13 @@
     "driver": {"description": "The driver that emitted the tokens.", "const": "speculative"},
     "sampling": {"description": "Speculation runs only for greedy sessions (ADR-042).", "const": "greedy"},
     "units": {"description": "Core ML's compute units the streams ran on; plain decode runs on the same.",
-              "enum": ["cpu_and_ne", "cpu_only"]},
+              "$ref": "#/$defs/units"},
     "generate_tokens": {"description": "The tokens each generation was asked for, at most 1,024.", "type": "integer",
                         "minimum": 1, "maximum": 1024},
-    "stop_at_eos": {"description": "Whether each generation stopped at the bundle's end-of-text ids (the stop token kept as its last token) or ran to generate_tokens.",
+    "stop_at_eos": {"description": "Whether each generation stopped at the bundle's end-of-text ids (its manifest's eos_token_ids and its tokenizer's end-of-text ids, the stop token kept as its last token) or ran to generate_tokens.",
                     "type": "boolean"},
     "prompt_set": {"description": "The prompt set's revision, or null for prompts given as ids.",
-                   "oneOf": [{"type": "string", "pattern": "^soliton-prompts/[a-z0-9][a-z0-9.-]*@sha256:[0-9a-f]{16}$"},
-                             {"type": "null"}]},
+                   "oneOf": [{"$ref": "#/$defs/prompt_set_revision"}, {"type": "null"}]},
     "recorder": {"description": "What recorded the streams: an experiment driver or the runtime, with its version.",
                  "type": "string", "minLength": 1},
     "drafter": {"description": "The drafter the driver ran, as its recorder names it.", "type": "string",
@@ -45,6 +44,8 @@
   },
   "$defs": {
     "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-    "count": {"type": "integer", "minimum": 0}
+    "count": {"type": "integer", "minimum": 0},
+    "units": {"enum": ["cpu_and_ne", "cpu_only"]},
+    "prompt_set_revision": {"type": "string", "pattern": "^soliton-prompts/[a-z0-9][a-z0-9.-]*@sha256:[0-9a-f]{16}$"}
   }
 }

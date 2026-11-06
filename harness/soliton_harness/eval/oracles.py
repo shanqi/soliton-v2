@@ -376,14 +376,19 @@ ORACLES = {"greedy_pins": greedy_pins, "teacher_forced_top1": teacher_forced_top
 
 def check_inputs(bundle, options):
     """Before the references and the run: the speculative oracle's streams (`--speculative`, with `--tie-margin`),
-    checked against the bundle and kept on `options` as `speculative_streams`; raises runner.RunError."""
+    checked against the bundle and against what the invocation asks them to hold (`--stream-prompts`,
+    `--stream-tokens`, `--stream-stop-at-eos`), and kept on `options` as `speculative_streams`; raises
+    runner.RunError."""
     path, margin = getattr(options, "speculative", None), getattr(options, "tie_margin", None)
     if path is None:
         if margin is not None:
             raise runner.RunError("--tie-margin is the speculative oracle's: give the streams with --speculative")
         options.speculative_streams = None
         return
-    options.speculative_streams = speculative.prepare(bundle, path, options.units, margin)
+    options.speculative_streams = speculative.prepare(
+        bundle, path, options.units, margin, prompts=getattr(options, "stream_prompts", "content-v1"),
+        tokens=getattr(options, "stream_tokens", speculative.MAX_TOKENS),
+        stop=getattr(options, "stream_stop_at_eos", False))
 
 
 def measure(bundle, entries, run, options, log=print):

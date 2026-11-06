@@ -98,9 +98,15 @@ def stream(tokens, prompt_id="case", prompt=PROMPT):
     return {"prompt_id": prompt_id, "prompt_tokens": list(prompt), "tokens": list(tokens)}
 
 
+def given(bundle, path, margin, doc, units="cpu_only"):
+    """prepare() asked for what `doc` holds: given prompts, its tokens and its stop rule."""
+    return speculative.prepare(bundle, path, units, margin, prompts=speculative.GIVEN, tokens=doc["generate_tokens"],
+                               stop=doc["stop_at_eos"])
+
+
 def judged(tmp_path, doc, margin, bundle=None, fake=None):
     bundle = bundle or Bundle()
-    prepared = speculative.prepare(bundle, write(tmp_path, doc), "cpu_only", margin)
+    prepared = given(bundle, write(tmp_path, doc), margin, doc)
     lines = []
     found, samples = speculative.oracle(fake or Plain(), bundle, prepared, margin, log=lines.append)
     return found, samples, lines
@@ -207,31 +213,112 @@ def broken(change):
     return doc
 
 
-@pytest.mark.parametrize("doc, units, margin, message", [
-    (broken(lambda d: None), "cpu_only", None, "--speculative needs the bundle's tie margin"),
-    (broken(lambda d: d.update(bundle_hash="sha256:" + "0" * 64)), "cpu_only", 0.0625, "the streams ran on bundle"),
-    (broken(lambda d: None), "cpu_and_ne", 0.0625, "the streams ran on cpu_only, so plain decode must too"),
-    (broken(lambda d: d["streams"][1].update(prompt_id="a")), "cpu_only", 0.0625, "prompt ids repeat"),
-    (broken(lambda d: d["streams"][0]["tokens"].append(2)), "cpu_only", 0.0625, "holds 7 tokens, more than the 6"),
-    (broken(lambda d: d["streams"][1].update(tokens=[4, 8])), "cpu_only", 0.0625, "token 8, outside the bundle's"),
-    (broken(lambda d: d["streams"][1].update(prompt_tokens=[8])), "cpu_only", 0.0625, "token 8, outside the bundle's"),
-    (broken(lambda d: d["streams"][1].update(prompt_tokens=[1] * 60)), "cpu_only", 0.0625,
+ASKED = {"units": "cpu_only", "margin": 0.0625, "prompts": speculative.GIVEN, "tokens": 6, "stop": False}
+NEXT = "soliton-prompts/content-v2@sha256:" + "0" * 16
+
+
+@pytest.mark.parametrize("doc, asked, message", [
+    (broken(lambda d: None), {"margin": None}, "--speculative needs the bundle's tie margin"),
+    (broken(lambda d: d.update(bundle_hash="sha256:" + "0" * 64)), {}, "the streams ran on bundle"),
+    (broken(lambda d: None), {"units": "cpu_and_ne"}, "the streams ran on cpu_only, so plain decode must too"),
+    (broken(lambda d: d["streams"][1].update(prompt_id="a")), {}, "prompt ids repeat"),
+    (broken(lambda d: d["streams"][0]["tokens"].append(2)), {}, "holds 7 tokens, more than the 6"),
+    (broken(lambda d: d["streams"][1].update(tokens=[4, 8])), {}, "token 8, outside the bundle's"),
+    (broken(lambda d: d["streams"][1].update(prompt_tokens=[8])), {}, "token 8, outside the bundle's"),
+    (broken(lambda d: d["streams"][1].update(prompt_tokens=[1] * 60)), {},
      "60 prompt tokens and 6 generated pass the bundle's KV capacity of 64"),
-    (broken(lambda d: d.update(sampling="top_p")), "cpu_only", 0.0625, "not a soliton-token-streams v1 file"),
-    (broken(lambda d: d.update(generate_tokens=1025)), "cpu_only", 0.0625, "not a soliton-token-streams v1 file"),
-    (broken(lambda d: d.update(prompt_set="soliton-prompts/content-v2@sha256:" + "0" * 16)), "cpu_only", 0.0625,
+    (broken(lambda d: d.update(sampling="top_p")), {}, "not a soliton-token-streams v1 file: /sampling: is greedy"),
+    (broken(lambda d: d.update(generate_tokens=1025)), {"tokens": 1025}, "/generate_tokens: is a whole number"),
+    (broken(lambda d: d.update(prompt_set=NEXT)), {"prompts": "content-v1"},
      "the oracle pins soliton-prompts/content-v1@sha256:f61a5db897b8857a only"),
+    # what the invocation asks the file to hold, so that a gate passed on another file cannot stand for it
+    (broken(lambda d: None), {"tokens": 1024}, "each generation was asked for 6 tokens, not the 1024 this evaluation "
+                                               "judges (--stream-tokens)"),
+    (broken(lambda d: None), {"stop": True}, "the streams run to the tokens asked for, which this evaluation does not "
+                                             "judge (--stream-stop-at-eos is given)"),
+    (broken(lambda d: d.update(stop_at_eos=True)), {}, "the streams stop at end of text, which this evaluation does "
+                                                       "not judge (--stream-stop-at-eos is not given)"),
+    (broken(lambda d: d.update(prompt_set=speculative.PINNED["revision"])), {},
+     "hold the prompt set soliton-prompts/content-v1@sha256:f61a5db897b8857a, not prompts given as ids"),
+    (broken(lambda d: None), {"prompts": "content-v1"},
+     "the streams give their prompts as ids, but this evaluation judges content-v1's main split (--stream-prompts)"),
 ], ids=["no margin", "another bundle", "other units", "repeated ids", "more than asked", "token past the vocabulary",
-        "prompt past the vocabulary", "past the capacity", "sampled", "past 1,024 tokens", "an unpinned set"])
-def test_a_file_that_does_not_hold_what_it_claims_is_refused_before_anything_runs(tmp_path, doc, units, margin,
-                                                                                    message):
+        "prompt past the vocabulary", "past the capacity", "sampled", "past 1,024 tokens", "an unpinned set",
+        "other lengths", "not stopping", "stopping", "a set for given prompts", "given prompts for the set"])
+def test_a_file_that_does_not_hold_what_it_claims_or_is_asked_for_is_refused_before_anything_runs(tmp_path, doc,
+                                                                                                  asked, message):
+    asked = {**ASKED, **asked}
     with pytest.raises(runner.RunError, match=message.replace("(", r"\(").replace(")", r"\)")):
-        speculative.prepare(Bundle(), write(tmp_path, doc), units, margin)
+        speculative.prepare(Bundle(), write(tmp_path, doc), asked.pop("units"), asked.pop("margin"), **asked)
+
+
+def test_the_invocation_defaults_to_the_pinned_set_at_1024_tokens_without_stopping(tmp_path):
+    """A bare `--speculative S --tie-margin M` judges only content-v1's main split, every generation asked for 1,024
+    tokens and running to them, so a file of one short given stream cannot pass its gate."""
+    args = parse("b.soliton", "--speculative", "s.json", "--tie-margin", "0.0625")
+    assert (args.stream_prompts, args.stream_tokens, args.stream_stop_at_eos) == ("content-v1", 1024, False)
+    short = write(tmp_path, document([stream([4, 5, 2, 1, 3, 7])]))
+    with pytest.raises(runner.RunError, match="asked for 6 tokens, not the 1024"):
+        oracles.check_inputs(Bundle(), options(speculative=short, tie_margin=0.0625))
 
 
 def test_a_prompt_and_generation_that_fill_the_capacity_exactly_are_taken(tmp_path):
     doc = document([stream([4, 5, 2, 1, 3, 7], prompt=[1] * 59)])     # 59 + 6 - 1 = 64 positions
-    assert speculative.prepare(Bundle(), write(tmp_path, doc), "cpu_only", 0.0)["document"] == doc
+    assert given(Bundle(), write(tmp_path, doc), 0.0, doc)["document"] == doc
+
+
+def lax(document):
+    """A schema check that accepts anything, as a redirected $SOLITON_SCHEMAS or an edited schemas.py would."""
+    return None
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda d: d["streams"][0].update(tokens=[-4, 0, 0, 0, 0, 0]), "/streams/0/tokens: holds token ids"),
+    (lambda d: d["streams"][1].update(prompt_tokens=[-1]), "/streams/1/prompt_tokens: holds token ids"),
+    (lambda d: d.update(streams=[]), "/streams: is a non-empty list"),
+    (lambda d: d["streams"][1].update(tokens=[]), "/streams/1/tokens: is a non-empty list"),
+    (lambda d: d["streams"][0].update(tokens=[4] * 1025), "/streams/0/tokens: is a non-empty list of at most 1024"),
+    (lambda d: d.update(generate_tokens=0), "/generate_tokens: is a whole number from 1 to 1024"),
+    (lambda d: d.update(generate_tokens=True), "/generate_tokens: is a whole number"),
+    (lambda d: d.update(stop_at_eos=0), "/stop_at_eos: is true or false"),
+    (lambda d: d.update(driver="autoregressive"), "/driver: is speculative"),
+    (lambda d: d.update(units="cpu_and_gpu"), "/units: is one of cpu_and_ne, cpu_only"),
+    (lambda d: d.update(format_version=2), "/format_version: is 1"),
+    (lambda d: d.update(bundle_hash="sha256:" + "5E" * 32), "/bundle_hash: is sha256: and 64 hex digits"),
+    (lambda d: d.update(prompt_set="content-v1"), "/prompt_set: is null or a prompt set's revision"),
+    (lambda d: d.update(recorder=""), "/recorder: is a non-empty string"),
+    (lambda d: d.update(drafter=3), "/drafter: is a non-empty string"),
+    (lambda d: d.update(tie_margin=1), "/: holds unknown keys tie_margin"),
+    (lambda d: d.pop("units"), "/: lacks units"),
+    (lambda d: d["streams"][0].update(cycles=[]), "/streams/0: holds exactly prompt_id, prompt_tokens, tokens"),
+    (lambda d: d["streams"][0].update(prompt_id="no spaces"), "/streams/0/prompt_id: is an id"),
+], ids=["a negative token", "a negative prompt id", "no streams", "an empty stream", "past 1,024 tokens",
+        "nothing asked for", "a boolean length", "a number for a boolean", "the plain driver", "unknown units",
+        "another version", "a capital hash", "an unrevisioned set", "an empty recorder", "a numeric drafter",
+        "an unknown key", "a missing key", "an unknown stream key", "a bad prompt id"])
+def test_the_format_is_checked_in_the_oracle_even_where_the_schema_lets_it_by(tmp_path, monkeypatch, change, message):
+    monkeypatch.setattr(speculative.schemas, "first_error", lambda name, document: lax(document))
+    doc = broken(change)
+    with pytest.raises(runner.RunError, match=message):
+        speculative.load(write(tmp_path, doc))
+
+
+@pytest.mark.parametrize("kind", ["valid", "invalid"])
+def test_the_oracles_format_check_and_the_schema_agree_on_every_fixture(kind):
+    """check_format accepts the schema's valid token-stream fixtures and refuses every invalid one."""
+    folder = pathlib.Path(__file__).resolve().parents[2] / "schemas" / "fixtures" / kind / "soliton-token-streams"
+    files = sorted(p for p in folder.glob("*.json") if p.name != "expected.json")
+    assert files
+    for path in files:
+        found = speculative.check_format(json.loads(path.read_text()))
+        assert (found is None) == (kind == "valid"), (path.name, found)
+
+
+def test_a_stream_token_past_plain_decodes_logits_stops_the_oracle(tmp_path):
+    """A token inside the bundle's vocabulary but outside the logits plain decode gives cannot be judged."""
+    doc = document([stream([4, 12])])
+    with pytest.raises(runner.RunError, match="the stream's token 12 at token 1 lies outside plain decode's 8 logits"):
+        judged(tmp_path, doc, 0.0625, bundle=Bundle(vocab=16))
 
 
 @pytest.mark.parametrize("text, message", [
@@ -293,7 +380,7 @@ def big():
 
 
 def test_a_file_of_the_pinned_set_rendered_by_the_bundles_tokenizer_is_taken(tmp_path):
-    prepared = speculative.prepare(big(), write(tmp_path, pinned_document()), "cpu_only", 0.0625)
+    prepared = speculative.prepare(big(), write(tmp_path, pinned_document()), "cpu_only", 0.0625, tokens=1)
     assert prepared["prompts"] == "the main split of soliton-prompts/content-v1@sha256:f61a5db897b8857a"
 
 
@@ -329,12 +416,13 @@ def _held_out(doc):
 ], ids=["a prompt missing", "reordered", "a held-out prompt", "rendered otherwise"])
 def test_a_file_of_the_pinned_set_must_hold_its_main_split_as_rendered(tmp_path, change, message):
     with pytest.raises(runner.RunError, match=message.replace("(", r"\(")):
-        speculative.prepare(big(), write(tmp_path, edited(change)), "cpu_only", 0.0625)
+        speculative.prepare(big(), write(tmp_path, edited(change)), "cpu_only", 0.0625, tokens=1)
 
 
 def test_the_pinned_set_must_be_rendered_by_a_working_tokenizer(tmp_path):
     with pytest.raises(runner.RunError, match="the bundle's tokenizer cannot render the pinned set"):
-        speculative.prepare(Bundle(vocab=VOCAB, capacity=None), write(tmp_path, pinned_document()), "cpu_only", 0.1)
+        speculative.prepare(Bundle(vocab=VOCAB, capacity=None), write(tmp_path, pinned_document()), "cpu_only", 0.1,
+                            tokens=1)
 
 
 def test_a_changed_set_file_is_refused(tmp_path, monkeypatch):
@@ -342,7 +430,7 @@ def test_a_changed_set_file_is_refused(tmp_path, monkeypatch):
     copied.write_bytes(speculative.SET_FILE.read_bytes().replace(b"night train", b"night ferry"))
     monkeypatch.setattr(speculative, "SET_FILE", copied)
     with pytest.raises(runner.RunError, match="not the pinned sha256:e7f3cefba05a"):
-        speculative.prepare(big(), write(tmp_path, pinned_document()), "cpu_only", 0.0625)
+        speculative.prepare(big(), write(tmp_path, pinned_document()), "cpu_only", 0.0625, tokens=1)
 
 
 # ------------------------------------------------------------------------------------- inside soliton eval oracles
@@ -353,6 +441,12 @@ def options(**kw):
     return argparse.Namespace(**kw)
 
 
+def given_options(path, **kw):
+    """Options asking for the fixture documents' given prompts of 6 tokens, running to them."""
+    return options(speculative=path, stream_prompts=speculative.GIVEN, stream_tokens=6, stream_stop_at_eos=False,
+                   **kw)
+
+
 def test_check_inputs_keeps_the_prepared_streams_and_refuses_a_margin_alone(tmp_path):
     none = options(speculative=None, tie_margin=None)
     oracles.check_inputs(Bundle(), none)
@@ -361,10 +455,10 @@ def test_check_inputs_keeps_the_prepared_streams_and_refuses_a_margin_alone(tmp_
         oracles.check_inputs(Bundle(), options(speculative=None, tie_margin=0.1))
     path = write(tmp_path, document([stream([4, 5, 2, 1, 3, 7])]))
     with pytest.raises(runner.RunError, match="needs the bundle's tie margin"):
-        oracles.check_inputs(Bundle(), options(speculative=path, tie_margin=None))
-    given = options(speculative=path, tie_margin=0.0625)
-    oracles.check_inputs(Bundle(), given)
-    assert given.speculative_streams["path"] == str(path)
+        oracles.check_inputs(Bundle(), given_options(path, tie_margin=None))
+    taken = given_options(path, tie_margin=0.0625)
+    oracles.check_inputs(Bundle(), taken)
+    assert taken.speculative_streams["path"] == str(path)
 
 
 @pytest.fixture
@@ -374,11 +468,28 @@ def only_speculative(monkeypatch):
     monkeypatch.setattr(oracles, "tokenizer_mismatches", lambda bundle, entry: [])
 
 
+def test_measure_runs_the_oracle_after_the_eight(tmp_path, monkeypatch):
+    """The speculative oracle follows the bundle-run ones (two of them stand in for the eight here)."""
+    def stub(name):
+        return lambda run, bundle, entry, log: (oracles.result(name, True, None, "stub"), None)
+
+    monkeypatch.setattr(oracles, "NAMES", ("determinism", "known_answers"))
+    monkeypatch.setitem(oracles.ORACLES, "determinism", stub("determinism"))
+    monkeypatch.setitem(oracles.ORACLES, "known_answers", stub("known_answers"))
+    monkeypatch.setattr(oracles, "tokenizer_mismatches", lambda bundle, entry: [])
+    opts = given_options(write(tmp_path, document([stream([4, 5, 2, 1, 3, 7])])), tie_margin=0.0625)
+    oracles.check_inputs(Bundle(), opts)
+    results, gate_list, _ = oracles.measure(Bundle(), (None, None), Plain(), opts, log=lambda line: None)
+    assert [r["name"] for r in results] == ["determinism", "known_answers", "speculative_exactness"]
+    assert [g["name"] for g in gate_list] == ["oracles.determinism", "oracles.known_answers",
+                                              "oracles.speculative_exactness", "oracles.tokenizer_mismatches"]
+
+
 @pytest.mark.parametrize("mode", ["exact", "lut4-g32"])
 @pytest.mark.parametrize("tokens, passed", [([4, 6, 0, 0, 0, 0], True), ([4, 5, 3, 3, 3, 3], False)])
-def test_measure_runs_the_oracle_last_and_gates_it_in_every_mode(tmp_path, only_speculative, mode, tokens, passed):
+def test_measure_gates_the_oracle_in_every_mode(tmp_path, only_speculative, mode, tokens, passed):
     bundle = Bundle(mode=mode)
-    opts = options(speculative=write(tmp_path, document([stream(tokens)])), tie_margin=0.0625)
+    opts = given_options(write(tmp_path, document([stream(tokens)])), tie_margin=0.0625)
     oracles.check_inputs(bundle, opts)
     lines = []
     results, gate_list, samples = oracles.measure(bundle, (None, None), Plain(), opts, log=lines.append)
@@ -400,7 +511,7 @@ def test_measure_leaves_the_oracle_out_without_streams(only_speculative):
 
 
 def test_the_oracle_fails_alone_when_plain_decode_cannot_judge(tmp_path, only_speculative, capsys):
-    opts = options(speculative=write(tmp_path, document([stream([4, 5, 2, 1, 3, 7])])), tie_margin=0.0625)
+    opts = given_options(write(tmp_path, document([stream([4, 5, 2, 1, 3, 7])])), tie_margin=0.0625)
     oracles.check_inputs(Bundle(), opts)
     fake = Plain(lambda step, logits: (np.full(8, np.inf, np.float32), 0) if step == 3 else
                  (logits, int(np.argmax(logits))))
@@ -419,18 +530,23 @@ def parse(*argv):
     return parser.parse_args(["eval", "oracles", *map(str, argv)])
 
 
-def test_the_command_line_takes_the_streams_and_the_margin(tmp_path):
-    args = parse("b.soliton", "--speculative", tmp_path / "s.json", "--tie-margin", "0.0625")
+def test_the_command_line_takes_the_streams_the_margin_and_what_they_must_hold(tmp_path):
+    args = parse("b.soliton", "--speculative", tmp_path / "s.json", "--tie-margin", "0.0625", "--stream-prompts",
+                 "given", "--stream-tokens", "12", "--stream-stop-at-eos")
     assert args.speculative == tmp_path / "s.json" and args.tie_margin == 0.0625
+    assert (args.stream_prompts, args.stream_tokens, args.stream_stop_at_eos) == ("given", 12, True)
     plain = parse("b.soliton")
     assert plain.speculative is None and plain.tie_margin is None
 
 
-@pytest.mark.parametrize("margin", ["-0.01", "nan", "inf", "wide"])
-def test_the_command_line_refuses_a_margin_that_is_not_a_finite_number_of_at_least_0(margin, capsys):
+@pytest.mark.parametrize("option, value", [("--tie-margin", "-0.01"), ("--tie-margin", "nan"), ("--tie-margin", "inf"),
+                                           ("--tie-margin", "wide"), ("--stream-tokens", "0"),
+                                           ("--stream-tokens", "1025"), ("--stream-tokens", "8.5"),
+                                           ("--stream-prompts", "content-v2")])
+def test_the_command_line_refuses_values_the_oracle_cannot_take(option, value, capsys):
     with pytest.raises(SystemExit):
-        parse("b.soliton", "--speculative", "s.json", "--tie-margin", margin)
-    assert "--tie-margin" in capsys.readouterr().err
+        parse("b.soliton", "--speculative", "s.json", "--tie-margin", "0.1", option, value)
+    assert option in capsys.readouterr().err
 
 
 def test_soliton_eval_refuses_a_bad_file_before_any_reference_is_built(tmp_path, monkeypatch, capsys):
@@ -486,13 +602,13 @@ def test_the_oracle_on_the_tiny_bundle_through_a_runtime(tiny, tmp_path, runtime
         doc = document([stream(plain, "same", prompt), stream(diverged, "runner-up", prompt)], generate=12)
         doc["bundle_hash"] = tiny.content_hash
         bigger = np.nextafter(gap, np.inf)
-        found, samples = speculative.oracle(run, tiny, speculative.prepare(tiny, write(tmp_path, doc), "cpu_only",
-                                                                            bigger), bigger, log=lambda line: None)
+        found, samples = speculative.oracle(run, tiny, given(tiny, write(tmp_path, doc), bigger, doc), bigger,
+                                            log=lambda line: None)
         assert found["passed"], found["detail"]
         assert [r["verdict"] for r in samples["streams"]] == ["identical", "tie"]
         assert samples["streams"][1]["gap"] == gap == samples["streams"][1]["top_two_margin"]
-        found, samples = speculative.oracle(run, tiny, speculative.prepare(tiny, write(tmp_path, doc), "cpu_only", gap),
-                                            gap, log=lambda line: None)
+        found, samples = speculative.oracle(run, tiny, given(tiny, write(tmp_path, doc), gap, doc), gap,
+                                            log=lambda line: None)
         assert not found["passed"] and found["first_divergence"] == 5
         assert samples["streams"][1]["verdict"] == "above_margin"
 
@@ -500,7 +616,27 @@ def test_the_oracle_on_the_tiny_bundle_through_a_runtime(tiny, tmp_path, runtime
 def test_streams_from_another_bundle_or_units_are_refused_on_the_tiny_bundle(tiny, tmp_path):
     doc = document([stream([4, 5, 2], prompt=[5, 17])], generate=3)
     with pytest.raises(runner.RunError, match="the streams ran on bundle"):
-        speculative.prepare(tiny, write(tmp_path, doc), "cpu_only", 0.1)
+        given(tiny, write(tmp_path, doc), 0.1, doc)
     doc = copy.deepcopy(doc) | {"bundle_hash": tiny.content_hash}
     with pytest.raises(runner.RunError, match="so plain decode must too"):
-        speculative.prepare(tiny, write(tmp_path, doc), "cpu_and_ne", 0.1)
+        given(tiny, write(tmp_path, doc), 0.1, doc, units="cpu_and_ne")
+
+
+def test_the_oracle_stops_at_the_bundles_own_end_of_text_ids(tiny, tmp_path):
+    """With the streams stopping at end of text, plain decode stops at runner.Bundle.stop_ids() (the manifest's
+    end-of-text ids and the tokenizer's, the ids `soliton run` stops at), and a stream recorded with the same stop is
+    identical; the samples name the ids."""
+    prompt, stop = [5, 17, 23, 9, 41, 3, 77], tiny.stop_ids()
+    assert stop
+    with runner.Runner(tiny, "prototype", "cpu_only") as run:
+        session = run.session()
+        try:
+            plain, _ = runner.generate(session, prompt, 24, stop=stop)
+        finally:
+            session.close()
+        doc = document([stream(plain, "stops", prompt)], generate=24, stop=True)
+        doc["bundle_hash"] = tiny.content_hash
+        found, samples = speculative.oracle(run, tiny, given(tiny, write(tmp_path, doc), 0.0, doc), 0.0,
+                                            log=lambda line: None)
+    assert found["passed"] and samples["streams"][0]["verdict"] == "identical"
+    assert samples["stop_ids"] == sorted(stop) and samples["stop_at_eos"] is True

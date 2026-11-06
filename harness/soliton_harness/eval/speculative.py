@@ -7,11 +7,19 @@ driver, later the runtime) records its streams as a soliton-token-streams v1 fil
 tokens each generation was asked for (at most MAX_TOKENS), whether generation stopped at end of text, and per prompt its
 token ids and the generated ids. Plain decode is run here, through the runtime (runner.py), greedy, on each stream's own
 prompt ids and the file's units, so that the stream the speculative one is judged against comes from this protected
-code and never from a recorder. For each stream:
+code and never from a recorder.
 
-- plain decode runs from the prompt step by step, for the file's `generate_tokens` or, when the streams stop at end of
-  text, until one of the bundle's end-of-text ids; every draw must be its logits' argmax (plain decode that is not
-  greedy, or that gives a NaN or Inf, cannot judge anything, and the oracle fails);
+The invocation, not the file, says what is judged: the streams must hold the prompts `--stream-prompts` names (the
+pinned set's main split, by default, or prompts given as ids), each generation asked for `--stream-tokens` tokens (by
+default MAX_TOKENS), stopping at end of text only with `--stream-stop-at-eos`; a file that holds anything else is
+refused, so that a gate passed on a file of one short stream cannot stand for the pinned set. The file's format is
+checked here, rule by rule (check_format), as well as by its schema: the schema reaches this process through modules
+outside the trust lock (and $SOLITON_SCHEMAS), so no rule that decides the verdict rests on it alone. For each stream:
+
+- plain decode runs from the prompt step by step, for the tokens asked for or, when the streams stop at end of text,
+  until one of the bundle's end-of-text ids (its manifest's `eos_token_ids` and its tokenizer's, runner.Bundle.stop_ids,
+  the ids `soliton run` stops at); every draw must be its logits' argmax (plain decode that is not greedy, or that gives
+  a NaN or Inf, cannot judge anything, and the oracle fails);
 - the first divergence is the first token index at which the two streams part. Its margin is plain decoding's top-two
   margin there (its top-1 logit minus its runner-up's), and its gap is plain decoding's top-1 logit minus its logit for
   the token the stream emitted: the top-two margin when the stream emitted plain decoding's runner-up, more otherwise;
@@ -25,13 +33,13 @@ The tie margin is a gate threshold (ADR-023): the M2 contract's rule, the mainta
 from its verify-against-decode logit differences on content-v1's held-out split, and the oracle takes it as an input
 and never chooses it. Margins and gaps are in the bundle's logit units, as the runtime returns its logits.
 
-A file that names a prompt set names the one pinned here: content_prompts sits outside the trust lock, so its set's
-file (by SHA-256), the ids of its main split in order (every prompt outside the held-out split) and the rendering of a
-prompt into ids are pinned and repeated here, and each stream's prompt ids must be the bundle tokenizer's rendering of
-its prompt. A file that names no set gives its prompts as ids (an experiment's, a tiny bundle's), and the oracle's
-detail says that it judged given prompts. A file that does not hold what it claims (another bundle, other units, a
-token outside the vocabulary, more tokens than asked for, a prompt and generation the KV capacity cannot hold, the
-pinned set incomplete, reordered or rendered otherwise) is refused before anything runs: the evaluation cannot run.
+The pinned set is content-v1: content_prompts sits outside the trust lock, so the set's file (by SHA-256), the ids of
+its main split in order (every prompt outside the held-out split) and the rendering of a prompt into ids are pinned and
+repeated here, and each stream's prompt ids must be the bundle tokenizer's rendering of its prompt. Given prompts (an
+experiment's, a tiny bundle's) are judged as given, and the detail says so. A file that does not hold what it claims
+or what the invocation asks for (another bundle, other units, a token outside the vocabulary, more tokens than asked
+for, a prompt and generation the KV capacity cannot hold, the pinned set incomplete, reordered or rendered otherwise) is
+refused before anything runs: the evaluation cannot run.
 """
 import argparse
 import hashlib
@@ -39,6 +47,7 @@ import json
 import math
 import pathlib
 import random
+import re
 
 import numpy as np
 
@@ -49,6 +58,15 @@ NAME = "speculative_exactness"
 FORMAT = "soliton-token-streams"
 MAX_TOKENS = 1024
 SHOWN = 3                       # ties and failures named in the oracle's detail; the samples keep every stream
+GIVEN = "given"                 # --stream-prompts for prompts given as ids, judged as given
+UNITS = ("cpu_and_ne", "cpu_only")
+KEYS = frozenset({"format", "format_version", "bundle_hash", "driver", "sampling", "units", "generate_tokens",
+                  "stop_at_eos", "prompt_set", "recorder", "streams"})
+OPTIONAL_KEYS = frozenset({"drafter"})
+STREAM_KEYS = frozenset({"prompt_id", "prompt_tokens", "tokens"})
+SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
+REVISION = re.compile(r"soliton-prompts/[a-z0-9][a-z0-9.-]*@sha256:[0-9a-f]{16}")
+PROMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 # content-v1 (plan step 2.5, EXP-0051) as this oracle judges it: the definition file's SHA-256, its revision as
 # content_prompts names it, and the ids of its main split in the file's order.
@@ -74,6 +92,17 @@ def tie_margin(text):
     return value
 
 
+def stream_tokens(text):
+    """An argparse type: the tokens each generation was asked for, 1 to MAX_TOKENS."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if not 1 <= value <= MAX_TOKENS:
+        raise argparse.ArgumentTypeError(f"{value} is not between 1 and {MAX_TOKENS}")
+    return value
+
+
 def add_arguments(sub):
     """`soliton eval oracles`'s options for this oracle."""
     sub.add_argument("--speculative", type=pathlib.Path, metavar="STREAMS",
@@ -82,6 +111,13 @@ def add_arguments(sub):
     sub.add_argument("--tie-margin", type=tie_margin, metavar="LOGITS",
                      help="the bundle's tie margin in logit units, by the maintainer's rule in the M2 contract: a "
                           "first divergence whose gap is under it passes, logged (with --speculative)")
+    sub.add_argument("--stream-prompts", choices=("content-v1", GIVEN), default="content-v1",
+                     help="what the streams must hold: the pinned set's main split, each prompt as the bundle's "
+                          "tokenizer renders it, or prompts given as ids (default: content-v1)")
+    sub.add_argument("--stream-tokens", type=stream_tokens, default=MAX_TOKENS, metavar="N",
+                     help=f"the tokens each generation must have been asked for (default: {MAX_TOKENS})")
+    sub.add_argument("--stream-stop-at-eos", action="store_true",
+                     help="the streams stop at the bundle's end-of-text ids (default: they run to --stream-tokens)")
 
 
 def refuse(token):
@@ -97,14 +133,69 @@ def unique(pairs):
     return found
 
 
+def is_count(value):
+    return type(value) is int and value >= 0
+
+
+def check_format(document):
+    """The first rule of the soliton-token-streams v1 format that `document` breaks ("<pointer>: <rule>"), or None.
+
+    Every rule of the schema is checked here too: the schema reaches this process through schemas.py and
+    $SOLITON_SCHEMAS, outside the trust lock, and each of its rules decides what the oracle judges."""
+    if not isinstance(document, dict):
+        return "/: not an object"
+    if missing := sorted(KEYS - set(document)):
+        return f"/: lacks {', '.join(missing)}"
+    if extra := sorted(set(document) - KEYS - OPTIONAL_KEYS):
+        return f"/: holds unknown keys {', '.join(extra)}"
+    rules = (
+        ("/format", document["format"] == FORMAT, f"is {FORMAT}"),
+        ("/format_version", type(document["format_version"]) is int and document["format_version"] == 1, "is 1"),
+        ("/bundle_hash", isinstance(document["bundle_hash"], str) and SHA256.fullmatch(document["bundle_hash"]),
+         "is sha256: and 64 hex digits"),
+        ("/driver", document["driver"] == "speculative", "is speculative"),
+        ("/sampling", document["sampling"] == "greedy", "is greedy"),
+        ("/units", document["units"] in UNITS, f"is one of {', '.join(UNITS)}"),
+        ("/generate_tokens", is_count(document["generate_tokens"]) and 1 <= document["generate_tokens"] <= MAX_TOKENS,
+         f"is a whole number from 1 to {MAX_TOKENS}"),
+        ("/stop_at_eos", type(document["stop_at_eos"]) is bool, "is true or false"),
+        ("/prompt_set", document["prompt_set"] is None or (isinstance(document["prompt_set"], str)
+                                                         and REVISION.fullmatch(document["prompt_set"])),
+         "is null or a prompt set's revision"),
+        ("/recorder", isinstance(document["recorder"], str) and document["recorder"], "is a non-empty string"),
+        ("/drafter", "drafter" not in document or (isinstance(document["drafter"], str) and document["drafter"]),
+         "is a non-empty string"),
+        ("/streams", isinstance(document["streams"], list) and document["streams"], "is a non-empty list"),
+    )
+    for pointer, held, rule in rules:
+        if not held:
+            return f"{pointer}: {rule}"
+    for i, stream in enumerate(document["streams"]):
+        where = f"/streams/{i}"
+        if not isinstance(stream, dict) or set(stream) != STREAM_KEYS:
+            return f"{where}: holds exactly {', '.join(sorted(STREAM_KEYS))}"
+        if not (isinstance(stream["prompt_id"], str) and PROMPT_ID.fullmatch(stream["prompt_id"])):
+            return f"{where}/prompt_id: is an id of letters, digits, dots, dashes and underscores"
+        for key, most in (("prompt_tokens", None), ("tokens", MAX_TOKENS)):
+            ids = stream[key]
+            if not (isinstance(ids, list) and ids and (most is None or len(ids) <= most)):
+                return f"{where}/{key}: is a non-empty list" + (f" of at most {most} ids" if most else "")
+            if not all(is_count(t) for t in ids):
+                return f"{where}/{key}: holds token ids, whole numbers of at least 0"
+    return None
+
+
 def load(path):
-    """A token-streams file, read strictly (integers only, no repeated keys) and checked against its schema."""
+    """A token-streams file, read strictly (integers only, no repeated keys) and checked against its format, here
+    (check_format) and by its schema."""
     try:
         document = json.loads(pathlib.Path(path).read_text(encoding="utf-8"), parse_float=refuse,
                               parse_constant=refuse, object_pairs_hook=unique)
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise runner.RunError(f"{path}: {exc}") from None
-    error = schemas.first_error(FORMAT, document) if isinstance(document, dict) else "/: not an object"
+    error = check_format(document)
+    if error is None:
+        error = schemas.first_error(FORMAT, document)
     if error is not None:
         raise runner.RunError(f"{path}: not a {FORMAT} v1 file: {error}")
     return document
@@ -174,8 +265,10 @@ def check_pinned(document, bundle):
                                   f"{len(stream['prompt_tokens'])} ids against {len(want)})")
 
 
-def prepare(bundle, path, units, margin):
-    """The streams of `path`, checked against what they claim before anything runs; raises runner.RunError."""
+def prepare(bundle, path, units, margin, prompts="content-v1", tokens=MAX_TOKENS, stop=False):
+    """The streams of `path`, checked against what they claim and against what the invocation asks for (`prompts`:
+    the pinned set's name or GIVEN; `tokens` asked for each; `stop` at end of text) before anything runs; raises
+    runner.RunError."""
     if margin is None:
         raise runner.RunError("--speculative needs the bundle's tie margin, --tie-margin (the maintainer's rule in the "
                               "M2 contract gives it)")
@@ -186,6 +279,21 @@ def prepare(bundle, path, units, margin):
     if document["units"] != units:
         raise runner.RunError(f"{path}: the streams ran on {document['units']}, so plain decode must too (--units "
                               f"{document['units']}), not on {units}")
+    if document["generate_tokens"] != tokens:
+        raise runner.RunError(f"{path}: each generation was asked for {document['generate_tokens']} tokens, not the "
+                              f"{tokens} this evaluation judges (--stream-tokens)")
+    if document["stop_at_eos"] != stop:
+        said = "stop at end of text" if document["stop_at_eos"] else "run to the tokens asked for"
+        raise runner.RunError(f"{path}: the streams {said}, which this evaluation does not judge "
+                              f"(--stream-stop-at-eos {'is not' if document['stop_at_eos'] else 'is'} given)")
+    if prompts == GIVEN and document["prompt_set"] is not None:
+        raise runner.RunError(f"{path}: the streams hold the prompt set {document['prompt_set']}, not prompts given as "
+                              f"ids (--stream-prompts {GIVEN})")
+    if prompts != GIVEN and document["prompt_set"] is None:
+        raise runner.RunError(f"{path}: the streams give their prompts as ids, but this evaluation judges {prompts}'s "
+                              f"main split (--stream-prompts)")
+    if prompts not in (GIVEN, "content-v1"):
+        raise runner.RunError(f"the oracle pins content-v1 only, not {prompts}")
     generate, streams = document["generate_tokens"], document["streams"]
     ids = [s["prompt_id"] for s in streams]
     if len(set(ids)) != len(ids):
@@ -203,10 +311,10 @@ def prepare(bundle, path, units, margin):
                                   f"generated pass the bundle's KV capacity of {bundle.capacity}")
     if document["prompt_set"] is not None:
         check_pinned(document, bundle)
-        prompts = f"the main split of {document['prompt_set']}"
+        what = f"the main split of {document['prompt_set']}"
     else:
-        prompts = "given prompts (no pinned set)"
-    return {"path": str(path), "document": document, "prompts": prompts}
+        what = "given prompts (no pinned set)"
+    return {"path": str(path), "document": document, "prompts": what}
 
 
 def runner_up(logits, first):
@@ -242,6 +350,9 @@ def judge(run, stream, generate, stop, margin):
                 row.update(first_divergence=i, verdict="ended_early", passed=False, plain_token=token)
                 break
             if ours[i] != token:
+                if not 0 <= ours[i] < values.size:
+                    raise runner.RunError(f"{stream['prompt_id']}: the stream's token {ours[i]} at token {i} lies "
+                                          f"outside plain decode's {values.size} logits")
                 second = runner_up(values, token)
                 gap = float(values[token] - values[ours[i]])
                 row.update(first_divergence=i, verdict="tie" if gap < margin else "above_margin", passed=gap < margin,
@@ -294,7 +405,7 @@ def oracle(run, bundle, prepared, margin, log=print):
             detail += f"; {len(chosen) - SHOWN} more {label} in the samples"
     samples = {"file": prepared["path"], "prompts": prepared["prompts"], "tie_margin": margin,
                "generate_tokens": document["generate_tokens"], "stop_at_eos": document["stop_at_eos"],
-               "units": document["units"], "recorder": document["recorder"], "drafter": document.get("drafter"),
-               "streams": rows}
+               "stop_ids": sorted(stop), "units": document["units"], "recorder": document["recorder"],
+               "drafter": document.get("drafter"), "streams": rows}
     found = {"name": NAME, "passed": not failed, "first_divergence": min(firsts, default=None), "detail": detail}
     return found, samples

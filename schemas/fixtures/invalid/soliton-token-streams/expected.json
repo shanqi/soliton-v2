@@ -46,5 +46,17 @@
   "stop-not-a-boolean.json": {
     "path": "/stop_at_eos",
     "keyword": "type"
+  },
+  "empty-stream.json": {
+    "path": "/streams/0/tokens",
+    "keyword": "minItems"
+  },
+  "nothing-asked.json": {
+    "path": "/generate_tokens",
+    "keyword": "minimum"
+  },
+  "bad-bundle-hash.json": {
+    "path": "/bundle_hash",
+    "keyword": "pattern"
   }
 }
