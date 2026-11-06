@@ -1,0 +1,6 @@
+format: soliton-matrix
+format_version: 1
+models: [fixture.soliton]
+engines: [soliton/coreml/ne]
+workloads: [W8, W7]
+runs: 3

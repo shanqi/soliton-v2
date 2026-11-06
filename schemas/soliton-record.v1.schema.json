@@ -21,13 +21,28 @@
     "arm": {"type": "string", "pattern": "^[a-z][a-z0-9_./-]*(#[0-9]+)?$"},
     "level": {"enum": ["L0", "L1", "L2", "L3", "L4"]},
     "operating_point": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["prompt_tokens", "generate_tokens"],
-      "properties": {
-        "prompt_tokens": {"type": "integer", "minimum": 1},
-        "generate_tokens": {"type": "integer", "minimum": 1}
-      }
+      "description": "A random-prompt point (prompt and generated tokens) or a content point (W8, ADR-046: a content prompt set, a content type of it, generated tokens).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["prompt_tokens", "generate_tokens"],
+          "properties": {
+            "prompt_tokens": {"type": "integer", "minimum": 1},
+            "generate_tokens": {"type": "integer", "minimum": 1}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["prompt_set", "content_type", "generate_tokens"],
+          "properties": {
+            "prompt_set": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*$"},
+            "content_type": {"enum": ["prose", "code_copy", "chat", "random"]},
+            "generate_tokens": {"type": "integer", "minimum": 1}
+          }
+        }
+      ]
     },
     "hello": {
       "type": "object",
@@ -129,6 +144,16 @@
               "run_kind": {"$ref": "#/$defs/run_kind"},
               "arm": {"$ref": "#/$defs/arm"},
               "seed": {"$ref": "#/$defs/count"},
+              "prompt": {
+                "description": "A content point's prompt for this run: its id in the plan's prompt set and its length in tokens.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "tokens"],
+                "properties": {
+                  "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+                  "tokens": {"type": "integer", "minimum": 1}
+                }
+              },
               "energy": {"type": "boolean"}
             }
           }
@@ -147,7 +172,17 @@
           }
         },
         "interleave": {"type": "boolean"},
-        "cooldown_s": {"type": "number", "minimum": 0}
+        "cooldown_s": {"type": "number", "minimum": 0},
+        "prompt_set": {
+          "description": "The content prompt set the plan's content points take their prompts from: its revision and the SHA-256 of every prompt's ids, as the arms' tokenizers rendered them.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["revision", "ids_sha256"],
+          "properties": {
+            "revision": {"type": "string", "pattern": "^soliton-prompts/[a-z0-9][a-z0-9.-]*@sha256:[0-9a-f]{16}$"},
+            "ids_sha256": {"$ref": "#/$defs/sha256"}
+          }
+        }
       }
     },
     "sample": {
@@ -384,7 +419,7 @@
     "count": {"type": "integer", "minimum": 0},
     "engine": {"enum": ["soliton/coreml/ne", "soliton/coreml/cpu", "soliton/coreml/gpu", "mlx/gpu", "coreai-recipe/gpu",
                         "community/gpu"]},
-    "workload": {"enum": ["W1", "W1-short", "W2", "W3", "W4", "W5", "W6"]},
+    "workload": {"enum": ["W1", "W1-short", "W2", "W3", "W4", "W5", "W6", "W8"]},
     "thermal_state": {"enum": ["nominal", "fair", "serious", "critical"]}
   }
 }

@@ -21,5 +21,9 @@
   "unknown-engine.yaml": {
     "path": "/engines/1",
     "keyword": "enum"
+  },
+  "unknown-workload.yaml": {
+    "path": "/workloads/1",
+    "keyword": "enum"
   }
 }

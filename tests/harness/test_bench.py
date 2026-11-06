@@ -2,15 +2,19 @@
 
 The fake engines return what the real ones print: a TTFT, then one token per step, each run's step scaled by noise
 drawn from a seeded generator, so an A/A comparison and a 10% shift give fixed verdicts."""
+import hashlib
 import json
 import os
+import pathlib
 import random
+import sqlite3
+import statistics
 import subprocess
 import sys
 
 import pytest
 
-from soliton_harness import bench, energy, hardware, records, store, workloads
+from soliton_harness import bench, content_prompts, energy, hardware, records, store, workloads
 from soliton_harness.engines import soliton_coreml
 
 FINGERPRINT = {"chip": "Apple M5", "machine_model": "Mac17,4", "cpu_cores": {"performance": 4, "efficiency": 6},
@@ -982,3 +986,198 @@ def test_a_tool_that_outlives_sigkill_is_given_up(monkeypatch):
 def test_a_tool_that_prints_invalid_utf8_still_gives_text():
     out = hardware.command(sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\xff')")
     assert out == "ok�"
+
+
+# --- W8: a workload on a content prompt set (ADR-046)
+
+
+def rendered(vocab=1024, lengths=None):
+    """content-v1's main split as ids a fake tokenizer gives: lengths from each prompt's place, ids from its id."""
+    out = {}
+    for i, e in enumerate(content_prompts.prompts("content-v1", split="main")):
+        start = int(hashlib.sha256(e["id"].encode()).hexdigest()[:8], 16)
+        out[e["id"]] = [(start + k) % vocab for k in range((lengths or {}).get(e["id"], 20 + 7 * i))]
+    return out
+
+
+class Render:
+    """A fake renderer: records each call (folder, set, vocabulary); gives `by_folder`'s rendering or `rendered()`."""
+
+    def __init__(self, by_folder=None):
+        self.calls, self.by_folder = [], by_folder or {}
+
+    def __call__(self, folder, name, vocab):
+        self.calls.append((folder, name, vocab))
+        return self.by_folder.get(folder, rendered(vocab))
+
+
+def by_type():
+    main = content_prompts.prompts("content-v1", split="main")
+    return {t: [e["id"] for e in main if e["type"] == t] for t in content_prompts.TYPES}
+
+
+def test_w8_rounds_walk_each_types_prompts_and_both_arms_get_the_same_ids(tmp_path):
+    engines, render = FakeEngines(lambda argv: 10.0, noise=0), Render()
+    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], engines, workload="W8", runs=3, render=render)
+    recs, _ = results_of(run)
+    plan, ids, types = recs[1], rendered(), by_type()
+    # rendered once by each tokenizer the arms read: the checkpoint's folder, the bundle's own
+    assert sorted(c[0] for c in render.calls) == sorted([tmp_path / "ckpt", tmp_path / "fake.soliton" / "tokenizer"])
+    assert {c[1:] for c in render.calls} == {("content-v1", 1024)}
+    entries = plan["entries"]
+    assert len(entries) == 4 * 3 * 2 and all("seed" not in e for e in entries)
+    assert [(e["operating_point"]["content_type"], e["prompt"]["id"]) for e in entries] == [
+        (t, types[t][r]) for t in content_prompts.TYPES for r in range(3) for _ in range(2)]
+    assert all(e["operating_point"] == {"prompt_set": "content-v1",
+                                        "content_type": e["operating_point"]["content_type"], "generate_tokens": 512}
+               for e in entries)
+    assert all(e["prompt"]["tokens"] == len(ids[e["prompt"]["id"]]) for e in entries)
+    assert [e["arm"] for e in entries[:4]] == ["mlx/gpu", "soliton/coreml/ne", "soliton/coreml/ne", "mlx/gpu"]
+    canonical = json.dumps(ids, sort_keys=True, separators=(",", ":")).encode()
+    assert plan["prompt_set"] == {"revision": content_prompts.revision("content-v1"),
+                                  "ids_sha256": "sha256:" + hashlib.sha256(canonical).hexdigest()}
+    # each run's prompt is its entry's content prompt, one file for both arms of a round
+    for entry, argv in zip(entries, engines.calls, strict=True):
+        path = pathlib.Path(arg(argv, "--prompt-file"))
+        prompt_id = entry["prompt"]["id"]
+        assert path.name == f"{prompt_id}.json" and json.loads(path.read_text()) == ids[prompt_id]
+        assert arg(argv, "--generate") == "512"
+        if "--bundle" in argv:
+            assert arg(argv, "--capacity") == "2048"
+    # a result per arm, content type and metric, prefill throughput from each run's own prompt
+    results = [r for r in recs if r["kind"] == "result"]
+    assert {(r["arm"], r["operating_point"]["content_type"]) for r in results} == {
+        (a, t) for a in ("mlx/gpu", "soliton/coreml/ne") for t in content_prompts.TYPES}
+    prefill = {(r["arm"], r["operating_point"]["content_type"]): r["mean"] for r in results
+               if r["metric"] == "prefill_tok_s"}
+    for t in content_prompts.TYPES:
+        assert prefill[("mlx/gpu", t)] == pytest.approx(statistics.fmean(len(ids[p]) / 0.1 for p in types[t][:3]))
+    assert all(r["comparison"]["baseline_arm"] == "mlx/gpu" for r in results
+               if r["arm"] == "soliton/coreml/ne" and r["metric"] == "decode_tok_s")
+    summary = bench.summary([mlx_arm(tmp_path), ne_arm(tmp_path)], results)
+    assert "soliton/coreml/ne W8 prose/512: decode_tok_s" in summary
+
+
+def test_w8_takes_every_prompt_of_a_type_by_default(tmp_path):
+    arms = [ne_arm(tmp_path)]
+    content = bench.content_prompts_for(arms, "content-v1", Render())
+    w8 = workloads.WORKLOADS["W8"]
+    assert w8.runs == len(by_type()["prose"]) == 12
+    entries = bench.plan(arms, [w8], w8.runs, 0, content=content)["entries"]
+    assert [e["prompt"]["id"] for e in entries if e["operating_point"]["content_type"] == "chat"] == by_type()["chat"]
+    assert workloads.CONTENT_TYPES == content_prompts.TYPES
+
+
+def test_a_w8_plan_is_reproducible_and_names_the_ids_it_gives(tmp_path):
+    arms = [mlx_arm(tmp_path), ne_arm(tmp_path)]
+    content = bench.content_prompts_for(arms, "content-v1", Render())
+    w = [workloads.WORKLOADS["W8"]]
+    a = bench.plan(arms, w, 12, 0, content=content)
+    assert a == bench.plan(arms, w, 12, 0, content=content) and len(a["entries"]) == 4 * 12 * 2
+    records.validate({**a, "run_id": "0" * 16, "seq": 1})
+    other = bench.ContentPrompts(content.revision, {**content.ids, "chat-05": content.ids["chat-05"][1:]},
+                                 content.order)
+    b = bench.plan(arms, w, 12, 0, content=other)
+    assert b["matrix_sha256"] != a["matrix_sha256"] and b["prompt_set"]["ids_sha256"] != a["prompt_set"]["ids_sha256"]
+    # the seed draws nothing on a content workload
+    assert bench.plan(arms, w, 12, 5, content=content)["entries"] == a["entries"]
+
+
+def test_w8_refuses_more_runs_than_a_type_has_prompts(tmp_path):
+    with pytest.raises(bench.BenchError, match="has 12 prompts in content-v1's main split, fewer than the 13 runs"):
+        run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), workload="W8", runs=13,
+                  render=Render())
+    assert not (tmp_path / "results").exists()
+
+
+def other_rendering(change):
+    found = rendered()
+    change(found)
+    return found
+
+
+@pytest.mark.parametrize("change, error", [
+    (lambda r: r.update({"chat-03": r["chat-03"][:-1]}), "renders chat-03 of content-v1 otherwise than"),
+    (lambda r: r.update({"prose-01": [1024]}), "renders prose-01 of content-v1 as no ids, or as ids outside the "
+                                               "vocabulary of 1024"),
+    (lambda r: r.update({"prose-02": []}), "renders prose-02 of content-v1 as no ids"),
+    (lambda r: r.pop("random-15"), "did not render every prompt of content-v1's main split"),
+    (lambda r: r.update({"prose-04": [1]}), "did not render every prompt of content-v1's main split"),
+], ids=["another rendering", "outside the vocabulary", "no ids", "a prompt missing", "a held-out prompt"])
+def test_w8_refuses_renderings_the_arms_could_not_share(tmp_path, change, error):
+    render = Render({tmp_path / "ckpt": other_rendering(change)})
+    engines = FakeEngines(lambda argv: 10.0)
+    with pytest.raises(bench.BenchError, match=error):
+        run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], engines, workload="W8", runs=3, render=render)
+    assert engines.calls == [] and not (tmp_path / "results").exists()
+
+
+def test_w8_refuses_a_prompt_the_kv_capacity_cannot_hold_before_anything_runs(tmp_path):
+    render = Render({tmp_path / "fake.soliton" / "tokenizer": rendered(lengths={"code-copy-02": 1600})})
+    engines = FakeEngines(lambda argv: 10.0)
+    with pytest.raises(bench.BenchError, match="W8 code-copy-02 on fake.soliton: 2111 positions pass the bundle's "
+                                               "largest KV bucket 2048"):
+        run_bench(tmp_path, [ne_arm(tmp_path)], engines, workload="W8", runs=3, render=render)
+    assert engines.calls == []
+
+
+def test_a_bench_takes_one_content_prompt_set(tmp_path, monkeypatch):
+    monkeypatch.setitem(workloads.WORKLOADS, "W8b", workloads.Workload("W8b", (("prose", 8),), runs=3, trials=1,
+                                                                       warmup=1, purpose="test", prompts="content-v2"))
+    with pytest.raises(bench.BenchError, match="one content prompt set, not content-v1, content-v2"):
+        bench.benchmark([ne_arm(tmp_path)], ["W8", "W8b"], root=tmp_path / "results", render=Render())
+
+
+def test_w8_results_are_indexed_by_content_type(tmp_path):
+    run, _ = run_bench(tmp_path, [ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), workload="W8", runs=3,
+                       render=Render())
+    results_store = store.Store(tmp_path / "results")
+    assert results_store.rebuild_index() == 1
+    con = sqlite3.connect(results_store.index_path)
+    try:
+        rows = con.execute("SELECT workload, prompt_tokens, generate_tokens, prompt_set, content_type FROM results "
+                           "WHERE metric = 'decode_tok_s' ORDER BY content_type").fetchall()
+    finally:
+        con.close()
+    assert rows == [("W8", None, 512, "content-v1", t) for t in sorted(content_prompts.TYPES)]
+
+
+def test_plans_of_random_prompt_workloads_are_what_they_were():
+    """Content points changed how the bench keys its points; the plans of the other workloads are byte for byte those
+    of the code before (main at ab9c60e), so the same inputs still expand to the same plan."""
+    root = pathlib.Path("/x")
+    info = soliton_coreml.BundleInfo(path=root / "fake.soliton", content_hash=HASH, vocab=1024, buckets=(2048,),
+                                     source="mlx-community/fake", revision="0" * 40,
+                                     placement={"verdict": "ne_planned", "levels": ["L0", "L1"]})
+    arms = [bench.Arm("mlx/gpu", "mlx/gpu", "mlx-community/fake", root / "ckpt", "sha256:" + "cd" * 32, "baseline",
+                      1024), bench.bundle_arm("soliton/coreml/ne", info, "fake.soliton", "soliton/coreml/ne",
+                                              "candidate")]
+    for names, digest in ((["W1-short"], "63c996a0f4610bc8f053cf9ab81b74826b374774f7a62e4ef85b5f60cb6162c9"),
+                          (["W1", "W2", "W3", "W6"],
+                           "0e1657935914d3a3d7b57f34a11de3f744f0d6956c532fb45093a7030a58d2d0")):
+        p = bench.plan(arms, [workloads.WORKLOADS[n] for n in names], 3, 7, energy_runs=True,
+                       success_bars=[(names[0], "decode_tok_s", 1.1)])
+        assert hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest() == digest, names
+
+
+def test_the_prompts_are_rendered_in_a_process_of_their_own(tmp_path):
+    """engines.tokens, spawned by the bench, renders the set as content_prompts does in this process, with a tokenizer
+    on disk (the tiny model's word-level tokenizer, given a chat template); a folder without one is refused."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "runtime"))
+    from mlx_lm.tokenizer_utils import load
+    from test_prototype import tokenizer_files
+
+    folder = tmp_path / "tokenizer"
+    folder.mkdir()
+    for name, text in tokenizer_files().items():
+        (folder / name).write_text(text)
+    config = json.loads((folder / "tokenizer_config.json").read_text())
+    config["chat_template"] = ("{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}"
+                               "{% if add_generation_prompt %}assistant:{% endif %}")
+    (folder / "tokenizer_config.json").write_text(json.dumps(config))
+    tokenizer = load(folder)
+    want = {e["id"]: content_prompts.tokens(e, tokenizer, 1024) for e in content_prompts.prompts("content-v1",
+                                                                                                   split="main")}
+    assert bench.spawn_render(folder, "content-v1", 1024) == want
+    with pytest.raises(bench.BenchError, match="could not be rendered with"):
+        bench.spawn_render(tmp_path / "nowhere", "content-v1", 1024)

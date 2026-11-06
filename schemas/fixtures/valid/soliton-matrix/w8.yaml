@@ -1,0 +1,8 @@
+format: soliton-matrix
+format_version: 1
+models: [qwen3.8-27b-4bit-lut4-g32.soliton]
+engines: [soliton/coreml/ne, mlx/gpu]
+workloads: [W1, W8]
+runs: 12
+success_bars:
+  W8: {metric: decode_tok_s, minimum_ratio: 0.6}

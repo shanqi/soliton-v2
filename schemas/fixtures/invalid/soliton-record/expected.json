@@ -41,5 +41,25 @@
   "unknown-kind.json": {
     "path": "/kind",
     "keyword": "enum"
+  },
+  "content-point-unknown-type.json": {
+    "path": "/operating_point/content_type",
+    "keyword": "enum"
+  },
+  "point-of-both-forms.json": {
+    "path": "/operating_point",
+    "keyword": "oneOf"
+  },
+  "prompt-without-length.json": {
+    "path": "/entries/0/prompt",
+    "keyword": "required"
+  },
+  "prompt-set-without-revision.json": {
+    "path": "/prompt_set/revision",
+    "keyword": "pattern"
+  },
+  "unknown-workload.json": {
+    "path": "/workload",
+    "keyword": "enum"
   }
 }

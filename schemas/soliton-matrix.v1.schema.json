@@ -37,7 +37,7 @@
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
     "engine": {"enum": ["soliton/coreml/ne", "soliton/coreml/cpu", "soliton/coreml/gpu", "mlx/gpu", "coreai-recipe/gpu",
                         "community/gpu"]},
-    "workload": {"enum": ["W1", "W1-short", "W2", "W3", "W4", "W5", "W6"]},
+    "workload": {"enum": ["W1", "W1-short", "W2", "W3", "W4", "W5", "W6", "W8"]},
     "thermal_state": {"enum": ["nominal", "fair", "serious", "critical"]}
   }
 }

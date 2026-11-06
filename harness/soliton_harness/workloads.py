@@ -3,20 +3,28 @@
 A run is one process with one model loaded. Each run executes `warmup` trials, kept as samples but
 excluded from results, then `trials` measured ones; the run's statistic is the mean over its measured
 trials, and verdicts compare runs (stats.compare).
+
+A workload's prompts are random ids, drawn afresh for each round (ADR-040), or, for a workload that names a content
+prompt set (`prompts`, W8), that set's prompts (ADR-046): an operating point is then a content type and a generation
+length, and round r of a point runs the r-th prompt of its type in the set's main split, so that its rounds walk the
+type's prompts and a run's prompt is a set's prompt, never a draw.
 """
 import random
 import statistics
 from dataclasses import dataclass
 
+CONTENT_TYPES = ("prose", "code_copy", "chat", "random")   # content_prompts.TYPES, which imports this module
+
 
 @dataclass(frozen=True)
 class Workload:
     name: str
-    points: tuple  # (prompt tokens, generated tokens) per operating point
+    points: tuple  # (prompt tokens, generated tokens) per operating point; with `prompts`, (content type, generated)
     runs: int
     trials: int
     warmup: int
     purpose: str
+    prompts: str | None = None  # a content prompt set (content_prompts) whose main split the rounds walk
 
 
 WORKLOADS = {w.name: w for w in [
@@ -26,7 +34,17 @@ WORKLOADS = {w.name: w for w in [
     Workload("W3", tuple((p, g) for p in (64, 512, 2048) for g in (128, 512)), runs=3, trials=1, warmup=1,
              purpose="chunked prefill and partial chunks"),
     Workload("W6", ((8000, 128),), runs=3, trials=1, warmup=1, purpose="context near the largest bucket"),
+    Workload("W8", tuple((t, 512) for t in CONTENT_TYPES), runs=12, trials=1, warmup=1,
+             purpose="speculative decoding's text: each content type's 12 prompts", prompts="content-v1"),
 ]}
+
+
+def operating_point(workload, point):
+    """A point's record form: prompt and generated tokens, or a content workload's set, content type and generated
+    tokens."""
+    if workload.prompts is None:
+        return {"prompt_tokens": point[0], "generate_tokens": point[1]}
+    return {"prompt_set": workload.prompts, "content_type": point[0], "generate_tokens": point[1]}
 
 # name, unit, direction: the metrics of each trial, from its token timestamps
 METRICS = [("decode_tok_s", "tok/s", "maximize"), ("ttft_ms", "ms", "minimize"),

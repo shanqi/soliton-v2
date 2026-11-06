@@ -14,6 +14,11 @@ one `result` over the runs as soon as the operating point's runs are done, and a
 verdict against the baseline (stats.compare) and, where one was declared, whether the success bar was met. A
 `mlx/gpu` arm on a bundle runs the checkpoint the bundle was converted from.
 
+A workload on a content prompt set (W8, ADR-046) takes its prompts from the set instead of drawing them: before the
+plan, the set's main split is rendered once by every tokenizer the arms read (a bundle's own, a checkpoint's), each in
+a process of its own, and the renderings must agree; round r of a content type's point runs that type's r-th prompt on
+every arm. The plan records the set's revision and a hash of the ids, and each entry its prompt's id and length.
+
 Nothing is attached to a scored run: the harness waits on the engine process and, every few seconds, reads the
 machine's memory (EXP-0036's guard: critical pressure at three readings in a row, swap growth over 6 GB, wired
 memory over 22.5 GB stop the bench) by spawning `sysctl` and `vm_stat` from this process, never the engine's. With
@@ -37,7 +42,7 @@ import subprocess
 import sys
 import time
 
-from . import checkpoints, energy, hardware, matrix, records, stats, store, workloads
+from . import checkpoints, content_prompts, energy, hardware, matrix, records, stats, store, workloads
 from .engines import BUNDLE_ENGINES, CHECKPOINT_ENGINES, RESULT_PREFIX, soliton_coreml
 
 ENGINES = CHECKPOINT_ENGINES + BUNDLE_ENGINES
@@ -93,6 +98,103 @@ class Arm:
 
 def family(engine):
     return "bundle" if engine in BUNDLE_ENGINES else "checkpoint"
+
+
+def point_key(op):
+    """An operating point's record form as a key; equal points give equal keys, since every record of a point is made
+    by workloads.operating_point."""
+    return tuple(op.items())
+
+
+def point_label(op):
+    return f"{op['prompt_tokens'] if 'prompt_tokens' in op else op['content_type']}/{op['generate_tokens']}"
+
+
+def prompt_length(entry):
+    """The tokens of a plan entry's prompt: its content prompt's, else its operating point's."""
+    return entry["prompt"]["tokens"] if "prompt" in entry else entry["operating_point"]["prompt_tokens"]
+
+
+# ------------------------------------------------------------------------------------------------ content prompts
+
+
+@dataclasses.dataclass(frozen=True)
+class ContentPrompts:
+    """A content prompt set's main split as every arm gets it (ADR-046): each prompt's token ids, and each content
+    type's prompts in the set's order (round r of a type's point takes the r-th)."""
+    revision: str
+    ids: dict       # prompt id -> token ids
+    order: dict     # content type -> prompt ids
+
+    def record(self):
+        """The plan's `prompt_set`: the set's revision and the SHA-256 of every prompt's ids."""
+        canonical = json.dumps(self.ids, sort_keys=True, separators=(",", ":")).encode()
+        return {"revision": self.revision, "ids_sha256": "sha256:" + hashlib.sha256(canonical).hexdigest()}
+
+
+def tokenizer_folder(arm):
+    """The tokenizer an arm's engine reads: a bundle's own (its tokenizer/ folder), else its checkpoint's folder."""
+    return arm.path / "tokenizer" if arm.bundle is not None else arm.path
+
+
+def spawn_render(folder, name, vocab):
+    """Content set `name`'s main split rendered with the tokenizer in `folder`, by engines.tokens in its own process
+    (posix_spawn: an absolute interpreter, close_fds=False)."""
+    argv = [sys.executable, "-m", "soliton_harness.engines.tokens", "--tokenizer", str(pathlib.Path(folder).absolute()),
+            "--set", name, "--vocab", str(vocab)]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, close_fds=False, stdin=subprocess.DEVNULL,
+                              timeout=TOOL_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BenchError(f"the prompts of {name} could not be rendered with {folder}: {exc}") from None
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith(RESULT_PREFIX):
+            return json.loads(line[len(RESULT_PREFIX):])
+    raise BenchError(f"the prompts of {name} could not be rendered with {folder}: "
+                     f"{(proc.stderr or proc.stdout).strip()[-400:]}")
+
+
+def content_prompts_for(arms, name, render=spawn_render):
+    """Content set `name`'s main split rendered by every tokenizer the arms read (each once), at the smallest of their
+    vocabularies; the renderings must agree, so that every arm gets the same ids, and each id must lie in the
+    vocabulary."""
+    vocab = min(a.vocab for a in arms)
+    try:
+        main = content_prompts.prompts(name, split="main")
+        revision = content_prompts.revision(name)
+    except content_prompts.PromptSetError as exc:
+        raise BenchError(str(exc)) from None
+    renderings = {}
+    for arm in arms:
+        folder = tokenizer_folder(arm)
+        if folder not in renderings:
+            renderings[folder] = (arm.label, render(folder, name, vocab))
+    (first_label, first), *others = renderings.values()
+    wanted = [e["id"] for e in main]
+    for label, rendered in [(first_label, first)] + others:
+        if not isinstance(rendered, dict) or sorted(rendered) != sorted(wanted):
+            raise BenchError(f"{label}'s tokenizer did not render every prompt of {name}'s main split")
+        for prompt_id in wanted:
+            ids = rendered[prompt_id]
+            if not (isinstance(ids, list) and ids and all(type(t) is int and 0 <= t < vocab for t in ids)):
+                raise BenchError(f"{label}'s tokenizer renders {prompt_id} of {name} as no ids, or as ids outside the "
+                                 f"vocabulary of {vocab}")
+            if ids != first[prompt_id]:
+                raise BenchError(f"{label}'s tokenizer renders {prompt_id} of {name} otherwise than {first_label}'s, "
+                                 "so the arms would not get the same ids")
+    order = {}
+    for e in main:
+        order.setdefault(e["type"], []).append(e["id"])
+    return ContentPrompts(revision, {k: first[k] for k in wanted}, order)
+
+
+def round_prompts(workload, point, runs, content):
+    """The content prompt ids of a content workload's point, one per round."""
+    found = content.order.get(point[0], [])
+    if runs > len(found):
+        raise BenchError(f"{workload.name} at {point[0]} has {len(found)} prompts in {workload.prompts}'s main split, "
+                         f"fewer than the {runs} runs asked for (one prompt per round)")
+    return found[:runs]
 
 
 # --------------------------------------------------------------------------------------------------------- arms
@@ -155,15 +257,17 @@ def arms_for_checkpoint(checkpoint, revision=None, baseline=None, resolve=checkp
 
 
 def plan(arms, workload_list, runs, seed, *, run_kind="scored", energy_runs=False, cooldown_s=0.0, success_bars=(),
-         source=None, interleave=True):
+         source=None, interleave=True, content=None):
     """The run plan: per workload and operating point, `runs` rounds; in each, one run of each arm in turn, the
     baseline first in even rounds and last in odd ones, and with `energy_runs` one energy run of each (labeled
     diagnostic). Without `interleave`, every run of an arm comes before the next arm's. Round r draws its prompt with
-    seed + r."""
+    seed + r, or on a content workload takes the r-th prompt of its point's type in `content` (ContentPrompts), which
+    the plan then names with its ids' hash."""
     entries = []
     kinds = (False, True) if energy_runs else (False,)
     for workload in workload_list:
-        for prompt_tokens, generate in workload.points:
+        for point in workload.points:
+            prompts = round_prompts(workload, point, runs, content) if workload.prompts is not None else None
             if interleave:
                 order = [(r, e, arm) for r in range(runs) for e in kinds
                          for arm in (arms if r % 2 == 0 else arms[::-1])]
@@ -171,8 +275,12 @@ def plan(arms, workload_list, runs, seed, *, run_kind="scored", energy_runs=Fals
                 order = [(r, e, arm) for arm in arms for e in kinds for r in range(runs)]
             for r, energy_run, arm in order:
                 entry = {"index": len(entries), "engine": arm.engine, "model": arm.model, "workload": workload.name,
-                         "operating_point": {"prompt_tokens": prompt_tokens, "generate_tokens": generate},
-                         "run_kind": "diagnostic" if energy_run else run_kind, "arm": arm.label, "seed": seed + r}
+                         "operating_point": workloads.operating_point(workload, point),
+                         "run_kind": "diagnostic" if energy_run else run_kind, "arm": arm.label}
+                if prompts is None:
+                    entry["seed"] = seed + r
+                else:
+                    entry["prompt"] = {"id": prompts[r], "tokens": len(content.ids[prompts[r]])}
                 if energy_run:
                     entry["energy"] = True
                 entries.append(entry)
@@ -180,10 +288,15 @@ def plan(arms, workload_list, runs, seed, *, run_kind="scored", energy_runs=Fals
     identity = {"arms": [a.record() for a in arms], "workloads": [w.name for w in workload_list], "runs": runs,
                 "seed": seed, "run_kind": run_kind, "energy": energy_runs, "success_bars": bars,
                 "cooldown_s": cooldown_s, "interleave": interleave, "source": source}
+    if content is not None:
+        identity["prompt_set"] = content.record()
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return {"kind": "plan", "matrix_sha256": "sha256:" + digest, "arms": [a.record() for a in arms],
-            "entries": entries, "success_bars": bars, "interleave": interleave and len(arms) > 1,
-            "cooldown_s": cooldown_s}
+    out = {"kind": "plan", "matrix_sha256": "sha256:" + digest, "arms": [a.record() for a in arms],
+           "entries": entries, "success_bars": bars, "interleave": interleave and len(arms) > 1,
+           "cooldown_s": cooldown_s}
+    if content is not None:
+        out["prompt_set"] = content.record()
+    return out
 
 
 def check_bars(success_bars, workload_names, arms=()):
@@ -405,6 +518,7 @@ class Context:
     interval_ms: int
     driver: pathlib.Path | None
     capture_stuck: bool = False  # a powermetrics capture outlived every signal: the bench must stop
+    content: ContentPrompts | None = None  # a content workload's prompts, rendered before the plan
 
 
 def measured_run(ctx, entry, arm, workload, point, prompt_file, error):
@@ -475,7 +589,7 @@ def run_statistics(entry, arm, result, wired, trial_energy):
     only statistic is its energy per token. `memory_gb` is the measure that compares engines (ADR-031): a bundle
     engine's peak footprint plus its wired growth (the Neural Engine's copies of the weights are wired, outside the
     footprint), mlx/gpu's peak footprint (which holds its GPU buffers)."""
-    prompt_tokens = entry["operating_point"]["prompt_tokens"]
+    prompt_tokens = prompt_length(entry)
     measured = [i for i, t in enumerate(result["trials"]) if not t["warmup"]]
     if not measured:
         raise EngineError("the run has no measured trial")
@@ -498,10 +612,10 @@ def run_statistics(entry, arm, result, wired, trial_energy):
 
 
 def write_results(run, arms, cells, bars, metrics, keys=None, skip=None):
-    """One result per arm, workload, operating point and metric (for the cells in `keys`, or all), none already in
-    `skip` (to which each one written is added); a candidate's carries the baseline comparison, except for an
-    engine's own memory measures against another engine family, and a declared bar's outcome once each side has
-    stats.MIN_RUNS runs."""
+    """One result per arm, workload, operating point and metric (for the cells in `keys`, or all; a cell is keyed by
+    its operating point's point_key), none already in `skip` (to which each one written is added); a candidate's
+    carries the baseline comparison, except for an engine's own memory measures against another engine family, and a
+    declared bar's outcome once each side has stats.MIN_RUNS runs."""
     baseline = next((a for a in arms if a.role == "baseline"), None)
     skip = set() if skip is None else skip
     written = []
@@ -513,9 +627,8 @@ def write_results(run, arms, cells, bars, metrics, keys=None, skip=None):
             values = [r[metric] for r in runs if metric in r]
             if not values or any(v <= 0 for v in values) or (label, workload, point, metric) in skip:
                 continue
-            record = {"kind": "result", "engine": arm.engine, "workload": workload,
-                      "operating_point": {"prompt_tokens": point[0], "generate_tokens": point[1]}, "metric": metric,
-                      "unit": unit, **stats.summarize(values), "arm": arm.label}
+            record = {"kind": "result", "engine": arm.engine, "workload": workload, "operating_point": dict(point),
+                      "metric": metric, "unit": unit, **stats.summarize(values), "arm": arm.label}
             comparable = baseline is not None and arm is not baseline and (
                 metric not in OWN_MEASURES or family(arm.engine) == family(baseline.engine))
             base_runs = cells.get((baseline.label, workload, point), []) if comparable else []
@@ -542,27 +655,37 @@ def write_results(run, arms, cells, bars, metrics, keys=None, skip=None):
 def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results", log=print, runner=run_engine,
               fingerprint=None, environment=None, guard=None, energy_runs=False, energy_prefix=None, cooldown_s=0.0,
               thermal_gate=None, success_bars=(), run_kind="scored", timeout_s=TIMEOUT_S, idle_s=ENERGY_IDLE_S,
-              interval_ms=200, sleep=None, source=None, interleave=True, driver=None):
+              interval_ms=200, sleep=None, source=None, interleave=True, driver=None, render=spawn_render):
     """Plan and run a bench over `arms`; returns (the run, the result records written).
 
     The bench driver is found once (`driver`, else hardware.driver_path()) and serves every run and every thermal
     reading (`environment`, by default the driver's `env`). `energy_runs` asks for energy runs; without a way to run
     powermetrics as root (`energy_prefix`, by default energy.command_prefix()) the plan has none and an error record
-    says why."""
+    says why. A workload on a content prompt set has the set rendered by the arms' tokenizers first (`render`, by
+    default engines.tokens in a process of its own per tokenizer)."""
     workload_list = [workloads.WORKLOADS[name] for name in workload_names]
     runs = runs or max(w.runs for w in workload_list)
     if runs < 1 or seed < 0 or cooldown_s < 0 or not timeout_s > 0:
         raise BenchError("a bench needs at least one run per arm, a seed and cooldown of at least 0 and a timeout")
     check_bars(success_bars, workload_names, arms)
+    sets = sorted({w.prompts for w in workload_list if w.prompts is not None})
+    if len(sets) > 1:
+        raise BenchError(f"a bench takes one content prompt set, not {', '.join(sets)}")
+    content = content_prompts_for(arms, sets[0], render) if sets else None
     for workload in workload_list:
-        for prompt_tokens, generate in workload.points:
+        for point in workload.points:
+            if workload.prompts is None:
+                prompts = [(None, point[0])]
+            else:
+                prompts = [(p, len(content.ids[p])) for p in round_prompts(workload, point, runs, content)]
             for arm in arms:
-                if arm.bundle is not None:
+                for prompt_id, prompt_tokens in prompts if arm.bundle is not None else ():
                     try:
-                        soliton_coreml.capacity_for(arm.bundle, prompt_tokens + generate - 1,
+                        soliton_coreml.capacity_for(arm.bundle, prompt_tokens + point[1] - 1,
                                                     dict(arm.options).get("capacity"))
                     except soliton_coreml.BundleRefused as exc:
-                        raise BenchError(f"{workload.name} on {arm.model}: {exc}") from None
+                        what = f"{workload.name}" + (f" {prompt_id}" if prompt_id else "")
+                        raise BenchError(f"{what} on {arm.model}: {exc}") from None
     sleep = sleep or interruptible_sleep
     log = quiet_failures(log)
     driver = pathlib.Path(driver) if driver is not None else hardware.driver_path()
@@ -580,12 +703,14 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
         if energy_prefix is None:
             energy_runs, unavailable = False, energy.UNAVAILABLE
     run_plan = plan(arms, workload_list, runs, seed, run_kind=run_kind, energy_runs=energy_runs,
-                    cooldown_s=cooldown_s, success_bars=success_bars, source=source, interleave=interleave)
+                    cooldown_s=cooldown_s, success_bars=success_bars, source=source, interleave=interleave,
+                    content=content)
     fingerprint = fingerprint or hardware.fingerprint(driver, timeout_s=TOOL_TIMEOUT_S)
     run = store.Store(root).create_run(hello(arms, fingerprint, run_kind, energy_runs), run_plan)
     for folder in ("engine", "prompts") + (("energy",) if energy_runs else ()):
         (run.path / folder).mkdir()
-    ctx = Context(run, log, runner, guard, energy_prefix, sleep, timeout_s, idle_s, interval_ms, driver)
+    ctx = Context(run, log, runner, guard, energy_prefix, sleep, timeout_s, idle_s, interval_ms, driver,
+                  content=content)
     by_label = {a.label: a for a in arms}
     vocab = min(a.vocab for a in arms)
     bars = {(w, m): r for w, m, r in success_bars}
@@ -594,8 +719,7 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
     entries = run_plan["entries"]
     last_of_cell = {}
     for entry in entries:
-        op = entry["operating_point"]
-        last_of_cell[(entry["workload"], (op["prompt_tokens"], op["generate_tokens"]))] = entry["index"]
+        last_of_cell[(entry["workload"], point_key(entry["operating_point"]))] = entry["index"]
 
     def error(entry, kind, message):
         run.write({"kind": "error", **({"plan_index": entry["index"]} if entry else {}), "error": kind,
@@ -621,16 +745,16 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
             for entry in entries:
                 check_termination()
                 arm, workload = by_label[entry["arm"]], workloads.WORKLOADS[entry["workload"]]
-                op = entry["operating_point"]
-                point = (op["prompt_tokens"], op["generate_tokens"])
+                key = point_key(entry["operating_point"])
+                point = (prompt_length(entry), entry["operating_point"]["generate_tokens"])
                 one_run(ctx, entry, arm, workload, point, cells, vocab,
                         max(cooldown_s, SETTLE_S) if completed else 0, thermal_gate, environment, error)
                 completed += 1
                 if ctx.capture_stuck:
                     raise energy.CaptureStuck("powermetrics outlived SIGINT, SIGTERM and SIGKILL, and would run beside "
                                               "every later run")
-                if last_of_cell[(entry["workload"], point)] == entry["index"]:
-                    finish([(entry["workload"], point)])
+                if last_of_cell[(entry["workload"], key)] == entry["index"]:
+                    finish([(entry["workload"], key)])
         except (GuardStop, EngineStuck, energy.CaptureStuck) as exc:
             # the results of what ran, then the partial record, which ends the stream
             guard_stop = not isinstance(exc, energy.CaptureStuck)
@@ -657,13 +781,16 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
 
 
 def one_run(ctx, entry, arm, workload, point, cells, vocab, cooldown_s, thermal_gate, environment, error):
-    """One plan entry, start to finish; a failure becomes an error record and the bench goes on (the memory guard's
-    stop and an interrupt are the exceptions)."""
+    """One plan entry, start to finish, at `point` = (its prompt's tokens, generated tokens); a failure becomes an
+    error record and the bench goes on (the memory guard's stop and an interrupt are the exceptions). Its prompt is
+    its content prompt's ids, or the draw of its round's seed."""
     run = ctx.run
-    prompt_file = run.path / "prompts" / f"{entry['seed']}-{point[0]}.json"
+    content_id = entry["prompt"]["id"] if "prompt" in entry else None
+    prompt_file = run.path / "prompts" / (f"{content_id}.json" if content_id else f"{entry['seed']}-{point[0]}.json")
     try:
         if not prompt_file.exists():
-            prompt_file.write_text(json.dumps(workloads.prompt_tokens(entry["seed"], point[0], vocab)) + "\n")
+            ids = ctx.content.ids[content_id] if content_id else workloads.prompt_tokens(entry["seed"], point[0], vocab)
+            prompt_file.write_text(json.dumps(ids) + "\n")
     except OSError as exc:
         return error(entry, "runtime_error", f"the prompt could not be written: {exc}")
     if cooldown_s:
@@ -673,7 +800,8 @@ def one_run(ctx, entry, arm, workload, point, cells, vocab, cooldown_s, thermal_
     except BenchError as exc:
         return error(entry, "runtime_error", f"before the run: {exc}")
     ctx.log(f"  run {entry['index']}: {arm.label}{' (energy)' if entry.get('energy') else ''}, "
-            f"{entry['workload']} {point[0]}/{point[1]}")
+            f"{entry['workload']} " + (f"{content_id} ({point[0]} tokens)/{point[1]}" if content_id else
+                                       f"{point[0]}/{point[1]}"))
     try:
         result, wired, capture, started_ns = measured_run(ctx, entry, arm, workload, point, prompt_file, error)
     except (EngineError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, energy.EnergyError) as exc:
@@ -703,7 +831,7 @@ def one_run(ctx, entry, arm, workload, point, cells, vocab, cooldown_s, thermal_
         statistic = run_statistics(entry, arm, result, wired, trial_energy)
     except (EngineError, ValueError, KeyError) as exc:
         return error(entry, "runtime_error", f"the run's statistics: {exc}")
-    cells.setdefault((arm.label, entry["workload"], point), []).append(statistic)
+    cells.setdefault((arm.label, entry["workload"], point_key(entry["operating_point"])), []).append(statistic)
     ctx.log("    " + ", ".join(f"{m} {v:.4g}" for m, v in statistic.items()))
 
 
@@ -918,8 +1046,7 @@ def summary(arms, results):
     for r in results:
         if r["metric"] not in shown:
             continue
-        op = r["operating_point"]
-        line = (f"{r['arm']} {r['workload']} {op['prompt_tokens']}/{op['generate_tokens']}: {r['metric']} "
+        line = (f"{r['arm']} {r['workload']} {point_label(r['operating_point'])}: {r['metric']} "
                 f"{r['mean']:.4g} {r['unit']} (95% CI {r['ci']['low']:.4g}–{r['ci']['high']:.4g}, {r['n_runs']} runs)")
         c = r.get("comparison")
         if c:
