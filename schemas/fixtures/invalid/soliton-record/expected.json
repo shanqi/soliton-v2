@@ -81,5 +81,13 @@
   "no-pairs.json": {
     "path": "/comparison/pairs",
     "keyword": "minimum"
+  },
+  "content-comparison-without-pairs.json": {
+    "path": "/comparison",
+    "keyword": "required"
+  },
+  "random-comparison-with-pairs.json": {
+    "path": "/comparison",
+    "keyword": "not"
   }
 }

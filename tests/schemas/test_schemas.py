@@ -13,7 +13,7 @@ FIXTURES = SCHEMAS / "fixtures"
 # $defs that several schemas carry; each copy must stay identical.
 SHARED = {"sha256", "name", "version", "revision", "dtype", "dim", "shape", "fraction", "count", "state_kind",
           "layers", "fidelity_mode", "engine", "workload", "thermal_state", "fingerprint", "units", "content_type",
-          "prompt_set_revision"}
+          "prompt_set_revision", "prompt_set_name", "content_prompt_id"}
 
 
 class NonFinite(ValueError):

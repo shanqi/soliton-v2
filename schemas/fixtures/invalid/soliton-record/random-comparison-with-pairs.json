@@ -1,0 +1,37 @@
+{
+ "kind": "result",
+ "run_id": "7c3e9a0b1d2f4e65",
+ "seq": 3,
+ "engine": "soliton/coreml/ne",
+ "workload": "W1",
+ "operating_point": {
+  "prompt_tokens": 512,
+  "generate_tokens": 1024
+ },
+ "metric": "decode_tok_s",
+ "unit": "tok/s",
+ "n_runs": 12,
+ "mean": 4.52,
+ "p50": 4.52,
+ "p90": 4.55,
+ "p99": 4.56,
+ "ci": {
+  "low": 4.5,
+  "high": 4.54,
+  "level": 0.95
+ },
+ "arm": "soliton/coreml/ne",
+ "comparison": {
+  "baseline": "mlx/gpu",
+  "ratio": 0.68,
+  "verdict": "worse",
+  "baseline_arm": "mlx/gpu",
+  "noise": 0.004,
+  "p_value": 0.0001,
+  "success_bar": {
+   "minimum_ratio": 1.2,
+   "met": false
+  },
+  "pairs": 12
+ }
+}

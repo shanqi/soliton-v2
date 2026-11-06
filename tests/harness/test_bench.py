@@ -774,8 +774,9 @@ def test_results_are_never_written_twice(tmp_path):
     run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], FakeEngines(lambda argv: 10.0), runs=1)
     recs, _ = results_of(run)
     count = len([r for r in recs if r["kind"] == "result"])
-    cells = {("mlx/gpu", "W1-short", (512, 128)): [{"decode_tok_s": 99.0}]}
-    skip = {("mlx/gpu", "W1-short", (512, 128), "decode_tok_s")}
+    point = bench.point_key({"prompt_tokens": 512, "generate_tokens": 128})
+    cells = {("mlx/gpu", "W1-short", point): [{"decode_tok_s": 99.0}]}
+    skip = {("mlx/gpu", "W1-short", point, "decode_tok_s")}
     with store.Store(tmp_path / "other").create_run(
             bench.hello([mlx_arm(tmp_path)], FINGERPRINT, "scored", False),
             bench.plan([mlx_arm(tmp_path)], [workloads.WORKLOADS["W1-short"]], 1, 0)) as other:
@@ -1056,6 +1057,7 @@ def test_w8_rounds_walk_each_types_prompts_and_both_arms_get_the_same_ids(tmp_pa
                if r["arm"] == "soliton/coreml/ne" and r["metric"] == "decode_tok_s")
     summary = bench.summary([mlx_arm(tmp_path), ne_arm(tmp_path)], results)
     assert "soliton/coreml/ne W8 prose/512: decode_tok_s" in summary
+    assert "(the geometric mean over 3 prompts both ran)" in summary
 
 
 def test_w8_takes_every_prompt_of_a_type_by_default(tmp_path):

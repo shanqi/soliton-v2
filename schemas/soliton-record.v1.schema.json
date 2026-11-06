@@ -37,7 +37,7 @@
           "additionalProperties": false,
           "required": ["prompt_set", "content_type", "generate_tokens"],
           "properties": {
-            "prompt_set": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*$"},
+            "prompt_set": {"$ref": "#/$defs/prompt_set_name"},
             "content_type": {"$ref": "#/$defs/content_type"},
             "generate_tokens": {"type": "integer", "minimum": 1}
           }
@@ -150,7 +150,7 @@
                 "additionalProperties": false,
                 "required": ["id", "tokens"],
                 "properties": {
-                  "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+                  "id": {"$ref": "#/$defs/content_prompt_id"},
                   "tokens": {"type": "integer", "minimum": 1}
                 }
               },
@@ -325,7 +325,10 @@
             }
           }
         }
-      }
+      },
+      "if": {"required": ["operating_point"], "properties": {"operating_point": {"required": ["content_type"]}}},
+      "then": {"properties": {"comparison": {"required": ["pairs"]}}},
+      "else": {"properties": {"comparison": {"not": {"required": ["pairs"]}}}}
     },
     "evidence": {
       "type": "object",
@@ -431,6 +434,8 @@
                         "community/gpu"]},
     "workload": {"enum": ["W1", "W1-short", "W2", "W3", "W4", "W5", "W6", "W8"]},
     "content_type": {"enum": ["prose", "code_copy", "chat", "random"]},
+    "prompt_set_name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*$"},
+    "content_prompt_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
     "prompt_set_revision": {"type": "string", "pattern": "^soliton-prompts/[a-z0-9][a-z0-9.-]*@sha256:[0-9a-f]{16}$"},
     "thermal_state": {"enum": ["nominal", "fair", "serious", "critical"]}
   }

@@ -11,8 +11,9 @@ the same ids for every arm. The arms take turns in each round, and the round's f
 ...), so that drift and a first run's effects fall on both. Every trial, warm-ups included, becomes a `sample`
 record; a run's statistic is the mean over its measured trials; each arm, workload, operating point and metric gets
 one `result` over the runs as soon as the operating point's runs are done, and a candidate's results carry the
-verdict against the baseline (stats.compare) and, where one was declared, whether the success bar was met. A
-`mlx/gpu` arm on a bundle runs the checkpoint the bundle was converted from.
+verdict against the baseline (stats.compare; on a content point, the runs paired by prompt, stats.compare_paired)
+and, where one was declared, whether the success bar was met (on 3 runs a side, or 3 pairs). A `mlx/gpu` arm on a
+bundle runs the checkpoint the bundle was converted from.
 
 A workload on a content prompt set (W8, ADR-046) takes its prompts from the set instead of drawing them: before the
 plan, the set's main split is rendered once by every tokenizer the arms read (a bundle's own, a checkpoint's), each in
@@ -1073,7 +1074,10 @@ def summary(arms, results):
                 f"{r['mean']:.4g} {r['unit']} (95% CI {r['ci']['low']:.4g}–{r['ci']['high']:.4g}, {r['n_runs']} runs)")
         c = r.get("comparison")
         if c:
-            line += f"; vs {c['baseline_arm']}: ratio {c['ratio']:.3f}, {c['verdict']}"
+            line += f"; vs {c['baseline_arm']}: ratio {c['ratio']:.3f}"
+            if "pairs" in c:
+                line += f" (the geometric mean over {c['pairs']} prompts both ran)"
+            line += f", {c['verdict']}"
             if "success_bar" in c:
                 line += f", bar {c['success_bar']['minimum_ratio']} {'met' if c['success_bar']['met'] else 'missed'}"
         lines.append(line)
