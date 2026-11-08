@@ -8,7 +8,7 @@ import os
 
 import numpy as np
 import pytest
-from test_prototype import PROMPT, drafted, tiny, two_segments, verifying  # noqa: F401 - the bundles, as fixtures
+from test_prototype import PROMPT, drafted, speculating, tiny, two_segments, verifying  # noqa: F401 - fixtures
 
 from soliton_runtime import binding, prototype
 
@@ -223,11 +223,13 @@ def test_the_stats_hold_only_the_fields_the_library_wrote():
     reports only those."""
     out = binding.StepStats(ctypes.sizeof(binding.StepStats))
     out.loads, out.kv_handovers, out.load_wait_ns = 3, 4, 5
-    assert binding.written(out)["load_wait_ns"] == 5 and len(binding.written(out)) == 12
+    assert binding.written(out)["load_wait_ns"] == 5 and len(binding.written(out)) == 21
     out.size = binding.StepStats.load_wait_ns.offset              # as the library at d2babc0 writes it
     fields = binding.written(out)
     assert fields["loads"] == 3 and fields["kv_handovers"] == 4
     assert "load_wait_ns" not in fields and "prefill_decode_tokens" not in fields
+    out.size = binding.StepStats.speculative_steps.offset         # an ABI 2 library before its speculative fields
+    assert "prefill_decode_tokens" in binding.written(out) and "speculative_steps" not in binding.written(out)
 
 
 def test_verifying_a_bundle_holds_a_chunk_at_a_time_not_the_bundle(lib, tiny, tmp_path):  # noqa: F811
@@ -255,3 +257,113 @@ def test_verifying_a_bundle_holds_a_chunk_at_a_time_not_the_bundle(lib, tiny, tm
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert int(out.stdout.split()[-1]) < 160 * 2**20, out.stdout     # bytes on macOS; the file alone is 256 MB
+
+
+# ------------------------------------------------------------------------------- the speculative driver (ABI 2)
+
+def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(lib, speculating):  # noqa: F811
+    """With the bundle's MTP drafter, with plain decode's own continuation as the caller's drafts, and with none: each
+    step emits the drafts the verifier accepted and its token after them, each the argmax of the logits row it was
+    chosen from; the stats count them; a reset, or a second session, repeats the stream bit for bit."""
+    path, _ = speculating
+    with binding.open(path, units="cpu_only") as bundle:
+        with bundle.session() as session:
+            plain, _ = session.generate(PROMPT, 40)
+        for drafter, drafts in (("bundle", None), ("caller", lambda t: plain[len(t):len(t) + 3]),
+                                ("caller", lambda t: [])):
+            with bundle.session(driver="speculative", drafter=drafter) as session:
+                runs = []
+                for _ in range(2):
+                    session.prefill(PROMPT[:-1])
+                    token, tokens, rows, steps = PROMPT[-1], [], [], 0
+                    while len(tokens) < 24:
+                        given = drafts(tokens) if drafts else None
+                        emitted, logits = session.speculate(token, given, logits=True)
+                        if given is not None:
+                            assert emitted[:-1] == given[:len(emitted) - 1]
+                        assert [int(np.argmax(r)) for r in logits] == emitted
+                        tokens, rows, token, steps = tokens + emitted, rows + list(logits), emitted[-1], steps + 1
+                    stats = session.stats()
+                    assert stats["speculative_steps"] == steps and stats["emitted_tokens"] == len(tokens)
+                    assert stats["accepted_tokens"] == len(tokens) - steps
+                    assert stats["position"] == len(PROMPT) - 1 + len(tokens)
+                    runs.append((tokens, rows))
+                    session.reset()
+                assert runs[0][0] == runs[1][0] and same(runs[0][1], runs[1][1])
+            with bundle.session(driver="speculative", drafter=drafter) as other:
+                assert other.generate(PROMPT, 24, drafts=drafts)[0] == runs[0][0][:24]
+
+
+def test_rows_a_step_rejected_leave_nothing_behind(lib, speculating):  # noqa: F811
+    """Rollback (iii) with the KV masks: a step whose last draft is rejected leaves the next step, which replays the
+    accepted rows from the snapshot, bit for bit the same whatever the rejected token was. The rejected rows' KV
+    columns lie past that step's position, and its DeltaNet states come back from the snapshot."""
+    path, _ = speculating
+    prompt = PROMPT[:30]
+    with binding.open(path, units="cpu_only") as bundle:
+        with bundle.session(driver="speculative", drafter="caller") as probe:
+            probe.prefill(prompt[:-1])
+            seen = probe.speculate(prompt[-1], [7])            # the verifier's token after 7 (or after the prompt)
+        runs = []
+        for wrong in ((seen[-1] + 1) % 1024, (seen[-1] + 513) % 1024):
+            with bundle.session(driver="speculative", drafter="caller") as session:
+                session.prefill(prompt[:-1])
+                first = session.speculate(prompt[-1], [7, wrong])
+                stats = session.stats()
+                assert stats["accepted_tokens"] < 2 and stats["snapshots"] == 1
+                second, logits = session.speculate(first[-1], [11, 12], logits=True)
+                assert session.stats()["restores"] == 1 and session.stats()["replayed_rows"] == len(first)
+                runs.append((first, second, logits))
+    assert runs[0][0] == runs[1][0] == seen and runs[0][1] == runs[1][1]
+    assert np.array_equal(runs[0][2], runs[1][2])
+
+
+def test_a_speculative_session_stops_at_the_kv_capacity_where_plain_decoding_does(lib, speculating):  # noqa: F811
+    """At capacity 128 a prompt of 100 tokens leaves room for 29 tokens: the drafts a step verifies shrink to fit, and
+    the step after the 29th is SOLITON_E_CAPACITY."""
+    path, _ = speculating
+    prompt = (PROMPT * 2)[:100]
+    with binding.open(path, units="cpu_only") as bundle:
+        with bundle.session(driver="speculative", drafter="caller", depth=7) as session:
+            session.prefill(prompt[:-1])
+            token, tokens = prompt[-1], []
+            while True:
+                try:
+                    emitted = session.speculate(token, [token] * 7)
+                except binding.SolitonError as e:
+                    assert e.status == 7 and "overflow" in str(e)
+                    break
+                tokens, token = tokens + emitted, emitted[-1]
+            assert len(tokens) == 29 and session.position == 128
+
+
+def test_the_c_abi_refuses_a_driver_what_it_cannot_run(lib, speculating, verifying, drafted, tiny):  # noqa: F811
+    """speculate on an autoregressive session, decode on a speculative one, the caller's drafts to the bundle's drafter
+    and a sampling speculative session are SOLITON_E_INVALID; so are a bundle drafter where no speculative pipeline
+    names one and a component without a verify program. A bundle with verify and no drafter speculates on the
+    caller's drafts."""
+    path, _ = speculating
+    with binding.open(path, units="cpu_only") as bundle:
+        with bundle.session() as plain, pytest.raises(binding.SolitonError, match="driver is autoregressive") as e:
+            plain.speculate(5, [6])
+        assert e.value.status == 1
+        with bundle.session(driver="speculative") as session:
+            with pytest.raises(binding.SolitonError, match="steps by soliton_speculate") as e:
+                session.decode(5)
+            with pytest.raises(binding.SolitonError, match="its bundle drafter's"):
+                session.speculate(5, [6])
+            with pytest.raises(binding.SolitonError, match="no speculative step yet"):
+                session.logits()
+        with pytest.raises(binding.SolitonError, match="greedy sessions only") as e:
+            bundle.session(driver="speculative", sampling_params=binding.sampling(temperature=1.0))
+        assert e.value.status == 1
+        with pytest.raises(binding.SolitonError, match="prefills by the prefill program"):
+            bundle.session(driver="speculative", prefill="auto")
+    with binding.open(verifying[0], units="cpu_only") as bundle:
+        with pytest.raises(binding.SolitonError, match="no speculative pipeline"):
+            bundle.session(driver="speculative")
+        with bundle.session(driver="speculative", drafter="caller") as session:
+            assert len(session.generate(PROMPT, 5, drafts=lambda t: [3, 4])[0]) == 5
+    for path in (drafted[0], tiny[0]):
+        with binding.open(path, units="cpu_only") as bundle, pytest.raises(binding.SolitonError, match="no verify"):
+            bundle.session(driver="speculative", drafter="caller")

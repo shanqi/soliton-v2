@@ -472,6 +472,21 @@ def test_the_drafter_is_a_component_of_its_own_that_no_pipeline_runs(drafted, ca
     assert run("verify", drafted) == 0
 
 
+def test_a_speculative_pipeline_names_the_text_and_its_drafter_where_the_text_verifies():
+    """ABI 2's `speculative` pipeline (ADR-047) lists the text first and its drafter after it, and is written only
+    when the text has a verify program and the bundle a drafter component; `chat` runs the text alone as before."""
+    rope = {"dims": 64, "base": 1e7}
+    chat = {"name": "chat", "driver": "autoregressive", "components": ["text"],
+            "host": {"embedding": "host/embedding", "rope": {"partial_dims": 64, "theta": 1e7}}}
+    assert bundle._pipelines(rope, {"decode_t128": [], "prefill_t128": []}, ["mtp"]) == [chat]
+    assert bundle._pipelines(rope, {"decode_t128": [], "verify_t128": []}, []) == [chat]
+    assert bundle._pipelines(rope, {"decode_t128": [], "verify_t128": [], "verify_states_t128": []}, ["mtp"]) == [
+        chat, {**chat, "name": "speculative", "driver": "speculative", "components": ["text", "mtp"]}]
+    assert [p["name"] for p in bundle._pipelines(None, {"verify_t128": []}, ["a", "b"])] == [
+        "chat", "speculative-a", "speculative-b"]
+    assert bundle._pipelines(None, {"verify_t128": []}, [])[0]["host"] == {"embedding": "host/embedding"}
+
+
 def drafted_workspace(drafted, root):
     """A copy of the drafted bundle's workspace (authored, traced and lowered), and its checkpoint and drafter."""
     work = root / "w"

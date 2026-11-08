@@ -1,24 +1,30 @@
 """The Swift runtime's C ABI (`runtime/Sources/CSoliton/include/soliton.h`) through ctypes, for the harness and its
-checks (11-runtime.md): `open` a bundle, then its sessions prefill and decode token ids.
+checks (11-runtime.md): `open` a bundle, then its sessions prefill and decode token ids; a speculative session (ABI 2,
+ADR-047) steps by `speculate`, which emits the drafts it accepts and the token after them.
 
 The library is $SOLITON_RUNTIME_LIB, else the most recently built of runtime/.build's release and debug
 `libsoliton.dylib` (`swift build --package-path runtime --product soliton [-c release]`).
 
     with open(bundle) as b, b.session() as s:
-        tokens, logits = s.generate(prompt, max_tokens=32)"""
+        tokens, logits = s.generate(prompt, max_tokens=32)
+    with open(bundle) as b, b.session(driver="speculative") as s:
+        tokens = s.generate(prompt, max_tokens=32)[0]"""
 import ctypes
 import os
 import pathlib
 
 import numpy as np
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 STATUS = {1: "SOLITON_E_INVALID", 2: "SOLITON_E_IO", 3: "SOLITON_E_FORMAT", 4: "SOLITON_E_UNSUPPORTED_OS",
           5: "SOLITON_E_RESIDENCY", 6: "SOLITON_E_RUNTIME", 7: "SOLITON_E_CAPACITY", 8: "SOLITON_E_MEMORY"}
 UNITS = {"cpu_and_ne": 0, "cpu_only": 1}
 KV_BUFFERS = {"surface": 0, "host": 1}
 LOADING = {"ahead": 0, "on_call": 1}
 PREFILL = {"program": 0, "auto": 1, "decode": 2}
+DRIVERS = {"autoregressive": 0, "speculative": 1}
+DRAFTERS = {"bundle": 0, "caller": 1}
+RESIDENT = {"verify": 0, "verify_decode": 1}
 RUNTIME = pathlib.Path(__file__).resolve().parents[2]
 
 
@@ -34,7 +40,7 @@ class OpenOpts(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("compute_units", ctypes.c_uint32),
                 ("verify_content_hash", ctypes.c_uint32), ("kv_buffers", ctypes.c_uint32),
                 ("component", ctypes.c_char_p), ("loading", ctypes.c_uint32), ("load_window", ctypes.c_uint32),
-                ("load_threads", ctypes.c_uint32)]
+                ("load_threads", ctypes.c_uint32), ("reserved", ctypes.c_uint32), ("resident", ctypes.c_uint32)]
 
 
 class Sampling(ctypes.Structure):
@@ -44,7 +50,8 @@ class Sampling(ctypes.Structure):
 
 class SessionOpts(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("capacity", ctypes.c_uint32), ("sampling", ctypes.POINTER(Sampling)),
-                ("prefill", ctypes.c_uint32)]
+                ("prefill", ctypes.c_uint32), ("reserved", ctypes.c_uint32), ("driver", ctypes.c_uint32),
+                ("drafter", ctypes.c_uint32), ("depth", ctypes.c_uint32)]
 
 
 class StepStats(ctypes.Structure):
@@ -52,7 +59,9 @@ class StepStats(ctypes.Structure):
         (name, ctypes.c_uint64) for name in ("position", "decode_steps", "prefill_tokens", "predictions", "loads",
                                              "load_ns", "last_decode_ns", "last_decode_predict_ns",
                                              "last_prefill_ns", "kv_handovers", "load_wait_ns",
-                                             "prefill_decode_tokens")]
+                                             "prefill_decode_tokens", "speculative_steps", "drafted_tokens",
+                                             "accepted_tokens", "emitted_tokens", "snapshots", "restores",
+                                             "replayed_rows", "last_speculate_ns", "draft_ns")]
 
 
 def written(stats):
@@ -93,6 +102,8 @@ def library(path=None):
         "soliton_prepare": (status, [handle]),
         "soliton_prefill": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t]),
         "soliton_decode": (status, [handle, i32]),
+        "soliton_speculate": (status, [handle, i32, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(i32),
+                                       ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]),
         "soliton_logits": (status, [handle, ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
                                     ctypes.POINTER(ctypes.c_size_t)]),
         "soliton_sample": (status, [handle, ctypes.POINTER(Sampling), ctypes.POINTER(i32)]),
@@ -123,18 +134,22 @@ class Bundle:
     def __init__(self, lib, handle, path):
         self.lib, self.handle, self.path = lib, handle, path
 
-    def session(self, capacity=None, sampling_params=None, prefill="program"):
+    def session(self, capacity=None, sampling_params=None, prefill="program", driver="autoregressive",
+                drafter="bundle", depth=0):
         """A session at KV capacity `capacity` (the largest bucket by default), its programs sampling with
         `sampling_params` (a `sampling(...)`; greedy by default), prefilling by the prefill program ("program", the
         default), by decode steps ("decode") or by whichever the runtime's measured costs make faster for the prompt
         ("auto": faster for short prompts, but the route and so the logits depend on what the runtime measured
-        before)."""
+        before). `driver` is asked for by name: "autoregressive" (the default, one token a `decode`) or "speculative"
+        (ABI 2: greedy steps by `speculate`, with the bundle's drafter or, `drafter="caller"`, the caller's drafts, at
+        most `depth` a step, 0 for the runtime's default of 3)."""
         params = sampling_params
         opts = SessionOpts(ctypes.sizeof(SessionOpts), capacity or 0,
-                           ctypes.pointer(params) if params is not None else None, PREFILL[prefill])
+                           ctypes.pointer(params) if params is not None else None, PREFILL[prefill], 0,
+                           DRIVERS[driver], DRAFTERS[drafter], depth)
         handle = ctypes.c_void_p()
         _check(self.lib, self.lib.soliton_session_create(self.handle, ctypes.byref(opts), ctypes.byref(handle)))
-        return Session(self.lib, handle)
+        return Session(self.lib, handle, driver)
 
     def close(self):
         if self.handle:
@@ -149,10 +164,11 @@ class Bundle:
 
 
 class Session:
-    """A session on an open bundle, as the prototype's `Session`: `prefill`, `decode`, `generate`."""
+    """A session on an open bundle, as the prototype's `Session`: `prefill`, `decode` (or, speculative, `speculate`),
+    `generate`."""
 
-    def __init__(self, lib, handle):
-        self.lib, self.handle = lib, handle
+    def __init__(self, lib, handle, driver="autoregressive"):
+        self.lib, self.handle, self.driver = lib, handle, driver
 
     def prepare(self):
         _check(self.lib, self.lib.soliton_prepare(self.handle))
@@ -167,7 +183,23 @@ class Session:
         _check(self.lib, self.lib.soliton_decode(self.handle, int(token)))
         return self.logits(), self.sample()
 
+    def speculate(self, token, drafts=None, logits=False):
+        """One speculative step from `token`, the token at the session's position, with `drafts` (the caller's, for a
+        session whose drafter is the caller's; None with the bundle's drafter): the drafts the verifier accepted and
+        its token after them; with `logits`, also the rows (n, V) float32 they were chosen from, a copy."""
+        given = np.ascontiguousarray(drafts if drafts is not None else [], np.int32)
+        out = np.zeros(max(8, len(given) + 1), np.int32)
+        n = ctypes.c_size_t()
+        p32 = ctypes.POINTER(ctypes.c_int32)
+        _check(self.lib, self.lib.soliton_speculate(self.handle, int(token),
+                                                    given.ctypes.data_as(p32) if len(given) else None, len(given),
+                                                    out.ctypes.data_as(p32), len(out), ctypes.byref(n)))
+        tokens = [int(t) for t in out[:n.value]]
+        return (tokens, self.logits().reshape(len(tokens), -1)) if logits else tokens
+
     def logits(self):
+        """The last step's logits, a copy: (V,) after a decode step, the speculative rows one after another after a
+        speculative step."""
         pointer, n = ctypes.POINTER(ctypes.c_float)(), ctypes.c_size_t()
         _check(self.lib, self.lib.soliton_logits(self.handle, ctypes.byref(pointer), ctypes.byref(n)))
         return np.ctypeslib.as_array(pointer, (n.value,)).copy()
@@ -192,18 +224,27 @@ class Session:
     def position(self):
         return self.stats()["position"]
 
-    def generate(self, prompt, max_tokens, stop=()):
-        """The prompt prefilled but its last token, which decode takes and continues from: ([tokens], [logits])."""
+    def generate(self, prompt, max_tokens, stop=(), drafts=None):
+        """The prompt prefilled but its last token, which decode (or, speculative, each step) takes and continues
+        from: ([tokens], [logits]), up to `max_tokens` tokens or a token of `stop`, kept last. A speculative session's
+        drafts are its bundle drafter's or, for a caller's drafter, `drafts(tokens so far)`'s; its last step's tokens
+        past the end are dropped."""
         if not prompt:
             raise SolitonError(1, "an empty prompt")
         self.prefill(list(prompt[:-1]))
         token, tokens, logits = prompt[-1], [], []
-        for _ in range(max_tokens):
-            row, token = self.decode(token)
-            tokens.append(token)
-            logits.append(row)
-            if token in stop:
-                break
+        while len(tokens) < max_tokens:
+            if self.driver == "speculative":
+                emitted, rows = self.speculate(token, drafts(tokens) if drafts else None, logits=True)
+            else:
+                row, emitted = self.decode(token)
+                emitted, rows = [emitted], [row]
+            for t, row in zip(emitted, rows, strict=True):
+                tokens.append(t)
+                logits.append(row)
+                if t in stop or len(tokens) == max_tokens:
+                    return tokens, logits
+            token = emitted[-1]
         return tokens, logits
 
     def close(self):
@@ -219,15 +260,17 @@ class Session:
 
 
 def open(path, units="cpu_and_ne", verify_hash=False, component="text", kv_buffers="surface",  # noqa: A001
-         loading="ahead", load_window=0, load_threads=0, lib=None):
+         loading="ahead", load_window=0, load_threads=0, resident="verify", lib=None):
     """The bundle at `path` on `units` ("cpu_and_ne" or "cpu_only"), its sessions' KV caches on IOSurface-backed
     buffers ("surface", the default) or page-aligned host memory ("host"), its functions loaded ahead of a run's calls
     on background threads ("ahead", the default: at most `load_window` on-demand functions held at once and
-    `load_threads` loads in flight, 0 for the library's defaults of 2 and 4) or as a run calls them ("on_call").
-    A library older than an option ignores it (the C ABI's appended fields)."""
+    `load_threads` loads in flight, 0 for the library's defaults of 2 and 4) or as a run calls them ("on_call"); its
+    speculative sessions holding the verify program's functions and their drafter's between steps ("verify", the
+    default) or the decode program's too ("verify_decode", a prompt's last token then going through decode). A
+    library older than an option ignores it (the C ABI's appended fields)."""
     lib = library(lib)
     opts = OpenOpts(ctypes.sizeof(OpenOpts), UNITS[units], int(verify_hash), KV_BUFFERS[kv_buffers], component.encode(),
-                    LOADING[loading], load_window, load_threads)
+                    LOADING[loading], load_window, load_threads, 0, RESIDENT[resident])
     handle = ctypes.c_void_p()
     _check(lib, lib.soliton_bundle_open(str(path).encode(), ctypes.byref(opts), ctypes.byref(handle)))
     return Bundle(lib, handle, path)

@@ -99,6 +99,14 @@ def verifying(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
+def speculating(tmp_path_factory):
+    """The tiny checkpoint packaged with verify, its `states` variant and the head at eight rows, and its MTP drafter:
+    a `speculative` pipeline names the text and the drafter (ABI 2, ADR-047). The bundle and its workspace."""
+    path, work, _ = packaged(tmp_path_factory.mktemp("speculating"), verify=True, drafter=True)
+    return path, work
+
+
+@pytest.fixture(scope="module")
 def two_segments(tmp_path_factory):
     """The tiny model at 8 layers, two periods of its schedule and so two segments, each with a prefill function,
     packaged at KV capacity 256."""

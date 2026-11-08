@@ -44,7 +44,7 @@ def test_an_aa_bench_of_a_bundle_through_the_driver(tiny, tmp_path, capsys):
     recs = results_store.read_run(run_id)  # validates every record and the stream
     hello, plan = recs[0], recs[1]
     assert hello["engine"] == "soliton/coreml/cpu" and hello["run_kind"] == "diagnostic"
-    assert hello["placement_summary"] is None and hello["toolchain"]["runtime_abi"] == "1"
+    assert hello["placement_summary"] is None and hello["toolchain"]["runtime_abi"] == "2"
     a, b = "soliton/coreml/cpu", "soliton/coreml/cpu#2"
     assert [e["arm"] for e in plan["entries"]] == [a, b, b, a, a, b]  # each round's first arm alternates
     assert not [r for r in recs if r["kind"] == "error"]
@@ -60,7 +60,7 @@ def test_an_aa_bench_of_a_bundle_through_the_driver(tiny, tmp_path, capsys):
         if i % 2:
             assert tokens[0] == raw[i - 1]["trials"][0]["tokens"]  # both arms of a round: one prompt, one answer
         assert result["units"] == "cpuOnly" and result["capacity"] == 1024 and result["prompt_tokens"] == 512
-        assert result["versions"]["runtime_abi"] == "1"
+        assert result["versions"]["runtime_abi"] == "2"
     for s in samples:
         rt = s["runtime"]
         # each trial prefills (stage by stage) and reloads its decode functions, then decodes 127 more steps

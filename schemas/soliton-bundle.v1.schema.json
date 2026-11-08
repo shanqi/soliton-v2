@@ -275,7 +275,8 @@
       "required": ["name", "driver", "components", "host"],
       "properties": {
         "name": {"$ref": "#/$defs/name"},
-        "driver": {"enum": ["autoregressive"]},
+        "driver": {"description": "How the runtime runs the pipeline: `autoregressive`, one token a decode step (ABI 1); `speculative` (ABI 2), the first component's verify program checking the drafts of the second, a component of kind `draft`.",
+                   "enum": ["autoregressive", "speculative"]},
         "components": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/name"}},
         "host": {
           "type": "object",
