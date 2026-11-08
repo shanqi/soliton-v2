@@ -8,7 +8,8 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 > runtime behind its C ABI run it; `soliton probe`, `placement`, `bench` and `eval` judge it. Every function
 > of the 27B bundle is planned on the Neural Engine (`ne_planned`). Traced placement and the run against
 > the M1 contract in `tasks/m1-qwen38-27b-4bit-exact/` come next, after the Qwen3.5-9B rung. M2 adds
-> native 4-bit encodings (`lut4-gN`, `int8-pc`) and speculative decoding with the model's MTP head.
+> native 4-bit encodings (`lut4-gN`, `int8-pc`) and speculative decoding with the model's MTP head, which
+> the Swift runtime's C ABI 2 runs (`soliton speculate` records its streams for the exactness oracle).
 
 ## Repository layout
 
@@ -16,7 +17,7 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 |---|---|
 | `compiler/` | Python package `soliton`: the stages author → trace → lower → package; Soliton's IR and reference interpreter (`ir/`, `interp/`), the lowering passes (`lower/`), the Core ML back end (`backends/coreml/`), weight encodings (`quant/`), the bundle writer (`bundle/`) and the model packages (`models/qwen3_5/`) |
 | `runtime/` | Swift package `SolitonRuntime`, which runs a bundle's step programs, and its C ABI `CSoliton`; in `runtime/python/`, `soliton_runtime`: the bundle reader, the prototype runtime and the binding to the C ABI |
-| `harness/` | Python package `soliton_harness`, the judge: strict records, verdict statistics and the results store; device probes (`soliton probe`), placement verification (`soliton placement`), benchmarks against `mlx/gpu` (`soliton bench`) and evaluation against MLX references (`soliton eval`); the Swift bench driver in `harness/driver/` (bundle runs through the C ABI, compute-plan reports, signposted diagnostic runs, weight residency) |
+| `harness/` | Python package `soliton_harness`, the judge: strict records, verdict statistics and the results store; device probes (`soliton probe`), placement verification (`soliton placement`), benchmarks against `mlx/gpu` (`soliton bench`), evaluation against MLX references (`soliton eval`) and the speculative driver's recorded streams (`soliton speculate`); the Swift bench driver in `harness/driver/` (bundle runs through the C ABI, compute-plan reports, signposted diagnostic runs, weight residency) |
 | `schemas/` | JSON schemas (v1) for the model spec, IR, bundle manifest, device profile, harness records, evaluation reports, benchmark matrices and prompt sets, with valid and invalid fixtures |
 | `tests/` | tests for the compiler, the passes, the runtime and the harness; repository checks and schema conformance |
 | `tasks/` | protected task contracts: objective, workload, oracle commands, gates |
