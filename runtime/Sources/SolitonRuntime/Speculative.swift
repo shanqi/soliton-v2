@@ -29,8 +29,9 @@ public struct TargetRows {
 public protocol Drafter: AnyObject {
     /// How the token streams name it.
     var name: String { get }
-    /// The bundle's functions it holds between its proposals (none for a drafter outside the bundle): the target's
-    /// runs keep them loaded beside their own.
+    /// The functions of the target's bundle it holds between its proposals: the target's runs keep them loaded beside
+    /// their own, and other sessions' runs release them. A drafter with a runtime of its own (outside the bundle)
+    /// names none and releases its functions itself (`release`).
     var functions: Set<String> { get }
     /// Every row forgotten, as a new session's.
     func reset() throws

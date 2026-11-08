@@ -135,6 +135,14 @@ def test_what_cannot_be_recorded_is_refused_before_anything_runs(speculating, tm
         speculate.given_prompts(tmp_path / "p.json")
 
 
+def test_the_resident_set_is_the_recorders_to_choose(lib, speculating):
+    """`resident="verify_decode"`: a prompt's last token goes through decode, and the streams are recorded as well."""
+    documents, summary = speculate.record(speculating, PROMPTS[:2], ["plain"], 6, units="cpu_only",
+                                          resident="verify_decode", log=lambda _: None)
+    assert all(len(s["tokens"]) == 6 for s in documents["plain"]["streams"])
+    assert summary["resident"] == "verify_decode"
+
+
 def test_a_bundle_without_a_drafter_records_the_callers_drafters_only(lib, tmp_path):
     from test_prototype import packaged
 

@@ -80,9 +80,15 @@ public final class Runtime {
             throw SolitonError.format("component \(manifest.component), the drafter a speculative pipeline names, is of "
                                       + "kind \(manifest.kind), not draft")
         }
-        let shared = manifest.embedding.standardizedFileURL == bundle.embedding.standardizedFileURL
+        let shared = Set(manifest.functions.keys).intersection(bundle.functions.keys)
+        guard shared.isEmpty else {             // residency across the two components relies on keys of their own
+            throw SolitonError.format("components \(bundle.component) and \(manifest.component) both have functions "
+                                      + "\(shared.sorted().prefix(4).joined(separator: ", ")): a drafter's packages carry "
+                                      + "its name")
+        }
+        let sameTable = manifest.embedding.standardizedFileURL == bundle.embedding.standardizedFileURL
         let runtime = Runtime(beside: self, bundle: manifest,
-                              table: shared || table == nil ? table : try EmbeddingTable(directory: manifest.embedding))
+                              table: sameTable || table == nil ? table : try EmbeddingTable(directory: manifest.embedding))
         drafterRuntime = runtime
         return runtime
     }

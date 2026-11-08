@@ -442,6 +442,11 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
                                          + "one")) {
         _ = try Speculation(session: try Runtime(bundle: undrafted, loader: FakeLoader()).session(), drafter: .bundle)
     }
+    let (colliding, _) = speculativeRuntime()             // a drafter whose function keys are the target's
+    colliding.drafterManifest = BundleManifest(url: URL(fileURLWithPath: "/nonexistent"), component: "mtp",
+                                               states: runtime.bundle.states, functions: runtime.bundle.functions,
+                                               programs: [:], kind: "draft")
+    #expect(throws: SolitonError.self) { _ = try Speculation(session: try colliding.session(), drafter: .bundle) }
 }
 
 @Test(arguments: [(true, true), (true, false), (false, true), (false, false)])
