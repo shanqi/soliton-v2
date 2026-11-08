@@ -124,6 +124,9 @@ def add_trace(subparsers):
     p.add_argument("--shape", type=shape, action="append", metavar="ENTRY=S[,T]",
                    help="trace this entry point at this shape instead of the spec's (repeatable; another component's "
                         "entry points by its name, mtp.draft=1,8192)")
+    p.add_argument("--buckets", type=capacities, metavar="T[,T…]",
+                   help="trace every entry point that has a KV capacity at each of these instead of the spec's "
+                        "buckets, each head at its rows (not with --shape)")
     p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="the device MLX traces on")
     p.add_argument("--no-check", action="store_true", help="skip replaying each template and the head against MLX")
     p.set_defaults(handler=trace)
@@ -146,7 +149,7 @@ def trace(args):
 
     try:
         stage.trace(checkpoint_directory(args.checkpoint), args.work, args.shape, args.device, not args.no_check,
-                    components=authored_components(args.work))
+                    components=authored_components(args.work), buckets=args.buckets)
     except (OSError, ValueError, LookupError, RuntimeError) as e:
         print(f"soliton trace: {e}", file=sys.stderr)
         return 1
@@ -469,15 +472,26 @@ COMPILER = "soliton.cli"            # python -m soliton.cli <command> …: the c
 HARNESS = "soliton_harness.cli"     # python -m soliton_harness.cli <command> …: the `soliton` command itself
 
 
-def spawn(module, *argv):
+def spawn(module, *argv, footprint=None):
     """`python -P -m <module> <argv>` on this interpreter, in a process of its own started by posix_spawn (this
     process is never forked), with this process's environment and output: (its exit status, negative for a signal,
-    and its maximum resident set size in bytes). -P keeps the working directory off the child's import path."""
+    and its maximum resident set size in bytes). -P keeps the working directory off the child's import path. With
+    `footprint` (a path; the compiler's commands only), the child writes its peak footprint there as it exits
+    (__main__.py's --peak-footprint)."""
     print(end="", flush=True)
     sys.stderr.flush()
-    pid = os.posix_spawn(sys.executable, [sys.executable, "-P", "-m", module, *map(str, argv)], os.environ)
+    lead = ["--peak-footprint", str(footprint)] if footprint is not None else []
+    pid = os.posix_spawn(sys.executable, [sys.executable, "-P", "-m", module, *lead, *map(str, argv)], os.environ)
     _, status, usage = os.wait4(pid, 0)
     return os.waitstatus_to_exitcode(status), usage.ru_maxrss
+
+
+def peak_footprint(path):
+    """The peak footprint in bytes that a stage wrote to `path` as it exited, or None."""
+    try:
+        return json.loads(pathlib.Path(path).read_text())["peak_footprint_bytes"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def convert_problem(args):
@@ -501,30 +515,16 @@ def convert_problem(args):
     return None
 
 
-def bucket_shapes(checkpoint, components, buckets):
-    """The --shape arguments of every entry point the checkpoint's spec declares, each that has a KV capacity at each
-    of `buckets` and each head at its rows (soliton.trace.stage.shapes_of with the buckets replaced)."""
-    from soliton import authoring, models  # noqa: F401  (importing models registers every family)
-    from soliton.trace import stage
-
-    spec = authoring.author(checkpoint_directory(checkpoint),
-                            components={name: checkpoint_directory(ref) for name, ref in components})
-    shapes = []
-    for entry, S, T in stage.shapes_of(spec):
-        for t in (buckets if T is not None else [None]):
-            if (entry, S, t) not in shapes:
-                shapes.append((entry, S, t))
-    return [f"{entry}={S}" + (f",{T}" if T is not None else "") for entry, S, T in shapes]
-
-
 def convert(args):
     """`soliton convert`: author, trace, lower, plan, package, verify and inspect on one workspace, each stage the
     command line its own command takes, run in a process of its own (so that each frees its memory, as the staged
     commands do), the plan the harness's `soliton placement --plan-all`. Everything that can be checked before the
-    first stage is (convert_problem). The first stage that fails stops the conversion, with status 1 (128 + n for a
-    stage stopped by signal n), and the commands that would finish it are printed. Every stage writes its output
-    anew: there is no stage cache."""
+    first stage is (convert_problem). Each stage's time is printed, with its peak footprint (a compiler stage reads
+    its own as it exits) and its maximum resident set. The first stage that fails stops the conversion, with status
+    1 (128 + n for a stage stopped by signal n), and the commands that would finish it are printed. Every stage
+    writes its output anew: there is no stage cache."""
     import shlex
+    import tempfile
     import time
 
     if problem := convert_problem(args):
@@ -536,37 +536,30 @@ def convert(args):
                 *(a for w in dict.fromkeys(args.int8 or ()) for a in ("--int8", w)),
                 *(("--calibration", args.calibration) if args.calibration is not None else ()),
                 *(("--verify-states",) if args.verify_states else ())]
-
-    def stages(shapes):
-        return [("author", COMPILER, "author", ref, "-w", work,
-                 *(a for name, target in args.component or [] for a in ("--component", f"{name}={target}"))),
-                ("trace", COMPILER, "trace", ref, "-w", work, "--device", args.device,
-                 *(a for s in shapes for a in ("--shape", s))),
-                ("lower", COMPILER, "lower", work, *lowering, "--checkpoint", ref),
-                ("plan", HARNESS, "placement", "--plan-all", work / "lowered" / "coreml", "--out", residency),
-                ("package", COMPILER, "package", work, "-o", args.out, "--residency", residency, "--checkpoint", ref,
-                 *(("--allow-degraded",) if args.allow_degraded else ())),
-                ("verify", COMPILER, "verify", args.out), ("inspect", COMPILER, "inspect", args.out)]
-
-    steps = stages([])
-    for i in range(len(steps)):
-        if i == 1 and args.buckets is not None:        # the trace's shapes, once author has passed the checkpoint
-            try:
-                steps = stages(bucket_shapes(ref, args.component or [], args.buckets))
-            except (OSError, ValueError) as e:
-                print(f"soliton convert: {e}", file=sys.stderr)
-                return 1
-        name, module, *argv = steps[i]
-        print(f"soliton convert: {name}: soliton {shlex.join(map(str, argv))}", flush=True)
-        started = time.perf_counter()
-        status, rss = spawn(module, *argv)
-        print(f"soliton convert: {name} exited with status {status} after {time.perf_counter() - started:.0f} s, "
-              f"its maximum resident set {rss / 1e9:.2f} GB", flush=True)
-        if status:
-            rest = "\n".join(f"  soliton {shlex.join(map(str, a))}" for _, _, *a in steps[i:])
-            print(f"soliton convert: stopped at {name}; these commands would finish the conversion:\n{rest}",
-                  file=sys.stderr)
-            return 128 - status if status < 0 else 1
+    steps = [("author", COMPILER, "author", ref, "-w", work,
+              *(a for name, target in args.component or [] for a in ("--component", f"{name}={target}"))),
+             ("trace", COMPILER, "trace", ref, "-w", work, "--device", args.device,
+              *(("--buckets", ",".join(map(str, args.buckets))) if args.buckets is not None else ())),
+             ("lower", COMPILER, "lower", work, *lowering, "--checkpoint", ref),
+             ("plan", HARNESS, "placement", "--plan-all", work / "lowered" / "coreml", "--out", residency),
+             ("package", COMPILER, "package", work, "-o", args.out, "--residency", residency, "--checkpoint", ref,
+              *(("--allow-degraded",) if args.allow_degraded else ())),
+             ("verify", COMPILER, "verify", args.out), ("inspect", COMPILER, "inspect", args.out)]
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, (name, module, *argv) in enumerate(steps):
+            print(f"soliton convert: {name}: soliton {shlex.join(map(str, argv))}", flush=True)
+            report = pathlib.Path(tmp) / f"{name}.json" if module == COMPILER else None
+            started = time.perf_counter()
+            status, rss = spawn(module, *argv, footprint=report)
+            peak = peak_footprint(report) if report is not None else None
+            print(f"soliton convert: {name} exited with status {status} after {time.perf_counter() - started:.0f} s, "
+                  + (f"its peak footprint {peak / 1e9:.2f} GB, " if peak is not None else "")
+                  + f"its maximum resident set {rss / 1e9:.2f} GB", flush=True)
+            if status:
+                rest = "\n".join(f"  soliton {shlex.join(map(str, a))}" for _, _, *a in steps[i:])
+                print(f"soliton convert: stopped at {name}; these commands would finish the conversion:\n{rest}",
+                      file=sys.stderr)
+                return 128 - status if status < 0 else 1
     return 0
 
 

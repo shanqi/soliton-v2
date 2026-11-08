@@ -124,6 +124,25 @@ def test_the_spec_s_entry_points_and_buckets_are_the_default_shapes(checkpoint):
                                                              ("verify", 8, 8192), ("head", 1, None), ("head", 8, None)]
 
 
+def test_buckets_replace_every_bucketed_entry_point_s_capacity(checkpoint):
+    """--buckets (soliton convert's, the M1 contract's): each entry point that has a KV capacity at each bucket, sorted
+    and distinct, the head at its rows as before."""
+    assert stage.shapes_of(authoring.author(checkpoint), [256, 128, 128]) == [
+        ("decode", 1, 128), ("decode", 1, 256), ("prefill", 64, 128), ("prefill", 64, 256), ("verify", 8, 128),
+        ("verify", 8, 256), ("head", 1, None), ("head", 8, None)]
+
+
+def test_the_trace_command_traces_at_the_buckets_given(checkpoint, tmp_path, capsys):
+    work = tmp_path / "work"
+    assert run("author", checkpoint, "-w", work) == 0
+    assert run("trace", checkpoint, "-w", work, "--buckets", "128", "--no-check") == 0
+    assert sorted(p.name for p in (work / "traced" / "text").glob("*.ir.json")) == [
+        "decode@S1,T128.ir.json", "head@S1.ir.json", "head@S8.ir.json", "prefill@S64,T128.ir.json",
+        "verify@S8,T128.ir.json"]
+    assert run("trace", checkpoint, "-w", work, "--buckets", "128", "--shape", "head=1") == 1
+    assert "give the shapes or the buckets to trace at, not both" in capsys.readouterr().err
+
+
 def test_a_spec_without_verify_traces_the_head_at_one_row(checkpoint):
     spec = authoring.author(checkpoint)
     text = spec.component("text")

@@ -15,8 +15,9 @@ SUPPORT = [
     ("Qwen3.5-0.8B 4-bit", "decode, prefill, verify, head", "exact, fp16",
      "exact: converted; parity, oracles and long context pass on the Neural Engine (EXP-0050, EXP-0061)"),
     ("Qwen3.5-9B 4-bit", "decode, prefill, verify, head", "exact, fp16",
-     "exact: converted and ne_verified (EXP-0060); parity, the greedy pins and long context fail at a few decode "
-     "positions (EXP-0061)"),
+     "exact: converted, its generation's 20 functions placed on the Neural Engine at L1 and L2 (EXP-0055's "
+     "method), its 12 verify functions at L1 (EXP-0060); parity, the greedy pins and long context fail at a few "
+     "decode positions (EXP-0061)"),
     ("Qwen3.8-27B 4-bit", "decode, prefill, verify, head", "exact, fp16", "planned: the target (step 1.12)"),
     ("its MTP head 4-bit (mlx-community/Qwen3.8-27B-MTP-4bit), the mtp component", "prefill, extend, draft, head",
      "exact, fp16 (its head lut4-g32)", "planned: the drafter (step 2.8)"),

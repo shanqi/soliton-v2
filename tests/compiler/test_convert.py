@@ -92,8 +92,9 @@ def spawned(monkeypatch):
     command ("ready" for the planner's check, "placement" for its plan; 0 by default)."""
     calls, statuses = [], {}
 
-    def spawn(module, *argv):
+    def spawn(module, *argv, footprint=None):
         calls.append((module, [str(a) for a in argv]))
+        assert (footprint is not None) == (module == "soliton.cli")       # a compiler stage reports its footprint
         return statuses.get("ready" if list(map(str, argv)) == ["placement", "--ready"] else str(argv[0]), 0), 0
     monkeypatch.setattr(cli, "spawn", spawn)
     return calls, statuses
@@ -156,8 +157,10 @@ def test_a_conversion_is_the_staged_commands(checkpoint, staged, stand_in, tmp_p
     printed = capfd.readouterr().out
     order = [m.group(1) for m in re.finditer(r"^soliton convert: (\w+): soliton ", printed, re.M)]
     assert order == ["author", "trace", "lower", "plan", "package", "verify", "inspect"]
-    assert re.search(r"^soliton convert: lower exited with status 0 after \d+ s, its maximum resident set \d+\.\d\d GB",
-                     printed, re.M)
+    assert re.search(r"^soliton convert: lower exited with status 0 after \d+ s, its peak footprint \d+\.\d\d GB, its "
+                     r"maximum resident set \d+\.\d\d GB", printed, re.M)
+    assert re.search(r"^soliton convert: plan exited with status 0 after \d+ s, its maximum resident set", printed,
+                     re.M)
     assert stand_in() == [["placement", "--ready"],
                           ["placement", "--plan-all", str(work / "lowered" / "coreml"), "--out",
                            str(work / "residency.json")]]
@@ -190,12 +193,10 @@ def test_every_option_reaches_its_stage(checkpoint, spawned, tmp_path):
                    "lut4-g32", "--int8", "lm_head", "--int8", "lm_head", "--calibration", stats, "--head-shards", "8",
                    "--periods", "2", "--verify-states", "--allow-degraded") == 0
     harness, compiler = "soliton_harness.cli", "soliton.cli"
-    shapes = [a for s in ("decode=1,128", "decode=1,256", "prefill=64,128", "prefill=64,256", "verify=8,128",
-                          "verify=8,256", "head=1", "head=8") for a in ("--shape", s)]
     assert calls == [
         (harness, ["placement", "--ready"]),
         (compiler, ["author", ref, "-w", str(work)]),
-        (compiler, ["trace", ref, "-w", str(work), "--device", "cpu", *shapes]),
+        (compiler, ["trace", ref, "-w", str(work), "--device", "cpu", "--buckets", "128,256"]),
         (compiler, ["lower", str(work), "--mode", "lut4-g32", "--head-shards", "8", "--periods", "2", "--int8",
                     "lm_head", "--calibration", str(stats), "--verify-states", "--checkpoint", ref]),
         (harness, ["placement", "--plan-all", str(work / "lowered" / "coreml"), "--out", str(work / "residency.json")]),
@@ -206,13 +207,6 @@ def test_every_option_reaches_its_stage(checkpoint, spawned, tmp_path):
     assert soliton("convert", ref, "-o", out, "-w", work, "--component", "mtp=drafter") == 0
     assert calls[1] == (compiler, ["author", ref, "-w", str(work), "--component", "mtp=drafter"])
     assert calls[2] == (compiler, ["trace", ref, "-w", str(work), "--device", "gpu"])     # the spec's shapes
-
-
-def test_the_buckets_set_every_bucketed_entry_point_s_capacity(checkpoint):
-    """Each entry point that has a KV capacity at each bucket, each head at its rows (its own and verify's)."""
-    assert cli.bucket_shapes(str(checkpoint), [], [128, 256]) == [
-        "decode=1,128", "decode=1,256", "prefill=64,128", "prefill=64,256", "verify=8,128", "verify=8,256",
-        "head=1", "head=8"]
 
 
 def test_the_workspace_defaults_to_work_and_the_bundle_s_name(checkpoint, spawned, tmp_path, monkeypatch):
@@ -239,6 +233,18 @@ def test_a_failed_stage_stops_the_conversion_and_says_how_to_finish_it(checkpoin
                  f"soliton package {work} -o {out} --residency {work}/residency.json --checkpoint {checkpoint}",
                  f"soliton verify {out}", f"soliton inspect {out}"):
         assert f"  {line}\n" in err
+
+
+def test_the_commands_that_would_finish_it_keep_the_buckets(checkpoint, spawned, tmp_path, capsys):
+    """A conversion with --buckets stopped at its first stage: the trace command it prints traces at those buckets,
+    as the conversion would have (the hints were the spec's shapes before the trace took --buckets)."""
+    calls, statuses = spawned
+    statuses["author"] = 1
+    work = tmp_path / "w"
+    assert soliton("convert", checkpoint, "-o", tmp_path / "x.soliton", "-w", work, "--buckets", "8192") == 1
+    err = capsys.readouterr().err
+    assert f"  soliton trace {checkpoint} -w {work} --device gpu --buckets 8192\n" in err
+    assert [argv[0] for _, argv in calls] == ["placement", "author"]
 
 
 def test_the_first_stage_that_fails_stops_the_conversion(tmp_path, stand_in, capfd):
@@ -301,10 +307,21 @@ def test_spawn_keeps_the_working_directory_off_the_child_s_imports(tmp_path, mon
     assert status == 0 and rss > 0
 
 
-def test_python_m_soliton_cli_runs_the_compiler_s_commands(capfd):
-    """The compiler's commands without the `soliton` command (the harness's), as convert runs each stage."""
-    status, _ = cli.spawn("soliton.cli", "models")
+def test_python_m_soliton_cli_runs_the_compiler_s_commands(capfd, tmp_path):
+    """The compiler's commands without the `soliton` command (the harness's), as convert runs each stage; with
+    --peak-footprint the process writes its peak footprint as it exits, failing or not."""
+    report = tmp_path / "models.json"
+    status, rss = cli.spawn("soliton.cli", "models", footprint=report)
     assert status == 0 and "qwen3_5: model_type qwen3_5" in capfd.readouterr().out
+    peak = cli.peak_footprint(report)
+    assert peak is not None and peak > 0 and rss > 0
+    report.unlink()
+    status, _ = cli.spawn("soliton.cli", "verify", tmp_path / "missing.soliton", footprint=report)
+    assert status == 1 and cli.peak_footprint(report) > 0
+
+
+def test_a_missing_footprint_report_reads_as_none(tmp_path):
+    assert cli.peak_footprint(tmp_path / "none.json") is None and cli.peak_footprint(None) is None
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")

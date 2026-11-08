@@ -227,14 +227,14 @@ def entry_of(component, name):
     return name if component == COMPONENT else f"{component}.{name}"
 
 
-def shapes_of(spec):
+def shapes_of(spec, buckets=None):
     """[(entry, S, T)] for every entry point of every component of the spec and each of its buckets (T is None for
-    the head), and each head at each of its rows (head_rows); another component's entry points are prefixed by its
-    name (`mtp.draft`)."""
+    the head; `buckets`, sorted and distinct, in place of each bucketed entry point's own when given), and each head
+    at each of its rows (head_rows); another component's entry points are prefixed by its name (`mtp.draft`)."""
     shapes = []
     for c in spec.components:
         shapes += [(entry_of(c.name, e.name), e.seq_len, T) for e in c.entry_points if e.name != "head"
-                   for T in e.buckets or [None]]
+                   for T in ((sorted(set(buckets)) if buckets else e.buckets) if e.buckets else [None])]
         shapes += [(entry_of(c.name, "head"), S, None) for S in head_rows(spec, c.name)]
     return shapes
 
@@ -330,11 +330,12 @@ def weight_store(directory, spec, components):
     return ir.WeightStore(directory, spec.quantization or {}, own)
 
 
-def trace(directory, work, shapes=None, device="gpu", check=True, log=print, components=None):
+def trace(directory, work, shapes=None, device="gpu", check=True, log=print, components=None, buckets=None):
     """Stage 2 for the checkpoint in `directory` into work/traced/; `components` gives the checkpoint directory of
     each component authored from a checkpoint of its own ({name: directory}, as soliton author took them). `shapes`
     ([(entry, S, T)], another component's entries prefixed by its name: `mtp.draft`) defaults to every component's
-    entry points and buckets; `check` replays each template's first instance and each head against MLX, bit for
+    entry points and buckets (`buckets`, when given, in place of every bucketed entry point's own); `check` replays
+    each template's first instance and each head against MLX, bit for
     bit, and checks.json records whether it did (a bundle from unchecked traces is degraded). traced/ is built aside
     and replaces the old one only when the whole stage succeeds. Returns the IR files written and the goldens."""
     directory, work = pathlib.Path(directory), pathlib.Path(work)
@@ -350,7 +351,9 @@ def trace(directory, work, shapes=None, device="gpu", check=True, log=print, com
     missing = [c.name for c in spec.components if plan_of(family, c.name) is None]
     if missing:
         raise TraceError(f"the {family.name} model package has no trace plan for {', '.join(missing)}")
-    shapes = list(shapes) if shapes else shapes_of(spec)
+    if shapes and buckets:
+        raise ValueError("give the shapes or the buckets to trace at, not both")
+    shapes = list(shapes) if shapes else shapes_of(spec, buckets)
     check_shapes(spec, shapes)
     main = load_model(directory, lazy=True)[0]
     models = {COMPONENT: main, **{name: plan_of(family, name).load_model(d, main) for name, d in components.items()}}

@@ -17,9 +17,11 @@ import sys
 # Environments, build products and caches hold third-party or generated files, not the project's own text.
 SKIP_DIRS = {".git", ".venv", ".venv-lock", ".build", ".swiftpm", "DerivedData", "__pycache__", ".pytest_cache",
              ".ruff_cache"}
-# Recordings, compiled models and Soliton bundles: machine-generated bundles (a trace captures the whole system; a
-# bundle holds its checkpoint's tokenizer, whose vocabulary is the checkpoint's, not the project's text).
-BUNDLES = (".trace", ".mlpackage", ".mlmodelc", ".soliton")
+# Recordings and compiled models: machine-generated bundles (a trace captures the whole system).
+BUNDLES = (".trace", ".mlpackage", ".mlmodelc")
+# A Soliton bundle's tokenizer/ is its checkpoint's, a third-party vocabulary; the rest of the bundle (its manifest,
+# provenance and reports) is the project's output and is scanned.
+BUNDLE_TOKENIZER = (".soliton", "tokenizer")
 TEXT_SUFFIXES = {".md", ".py", ".swift", ".c", ".h", ".m", ".mm", ".toml", ".json", ".yaml", ".yml",
                  ".txt", ".plist", ".out", ".sh", ".cfg", ".ini", ""}
 
@@ -32,7 +34,8 @@ def candidates(root, from_stdin):
                 yield root / rel
     else:
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.endswith(BUNDLES))
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.endswith(BUNDLES)
+                                 and not (d == BUNDLE_TOKENIZER[1] and dirpath.endswith(BUNDLE_TOKENIZER[0])))
             for name in sorted(filenames):
                 yield pathlib.Path(dirpath) / name
 
