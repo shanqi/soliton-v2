@@ -17,8 +17,9 @@ import sys
 # Environments, build products and caches hold third-party or generated files, not the project's own text.
 SKIP_DIRS = {".git", ".venv", ".venv-lock", ".build", ".swiftpm", "DerivedData", "__pycache__", ".pytest_cache",
              ".ruff_cache"}
-# Recordings and compiled models: machine-generated bundles (a trace captures the whole system).
-BUNDLES = (".trace", ".mlpackage", ".mlmodelc")
+# Recordings, compiled models and Soliton bundles: machine-generated bundles (a trace captures the whole system; a
+# bundle holds its checkpoint's tokenizer, whose vocabulary is the checkpoint's, not the project's text).
+BUNDLES = (".trace", ".mlpackage", ".mlmodelc", ".soliton")
 TEXT_SUFFIXES = {".md", ".py", ".swift", ".c", ".h", ".m", ".mm", ".toml", ".json", ".yaml", ".yml",
                  ".txt", ".plist", ".out", ".sh", ".cfg", ".ini", ""}
 
