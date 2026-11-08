@@ -28,7 +28,7 @@ let openSize = UInt32(MemoryLayout<soliton_open_opts>.size)
 func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, OpaquePointer?) {
     var handle: OpaquePointer?
     var o = opts ?? soliton_open_opts(size: openSize, compute_units: 1, verify_content_hash: 0, kv_buffers: 0,
-                                      component: nil, loading: 0, load_window: 0, load_threads: 0)
+                                      component: nil, loading: 0, load_window: 0, load_threads: 0, reserved: 0, resident: 0)
     let status = url.path.withCString { soliton_bundle_open($0, &o, &handle) }
     return (status, handle)
 }
@@ -47,7 +47,7 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     #expect(lastError().contains("the bundle needs macOS 99.0"))
     let url = try syntheticBundle(scratch)
     var opts = soliton_open_opts(size: openSize, compute_units: 7, verify_content_hash: 0, kv_buffers: 0, component: nil,
-                                 loading: 0, load_window: 0, load_threads: 0)
+                                 loading: 0, load_window: 0, load_threads: 0, reserved: 0, resident: 0)
     #expect(open(url, opts).0 == SOLITON_E_INVALID && lastError().contains("compute units 7"))
     opts.compute_units = 1
     opts.kv_buffers = 7
@@ -81,7 +81,7 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     try #require(status == SOLITON_OK)
     var session: OpaquePointer?
     var opts = soliton_session_opts(size: UInt32(MemoryLayout<soliton_session_opts>.size), capacity: 32, sampling: nil,
-                                    prefill: 0)
+                                    prefill: 0, reserved: 0, driver: 0, drafter: 0, depth: 0)
     #expect(soliton_session_create(bundle, &opts, &session) == SOLITON_E_INVALID && session == nil)
     #expect(lastError().contains("capacity 32 is not one of the bundle's buckets [16]"))
     opts.capacity = 0
@@ -195,7 +195,7 @@ final class Seen: @unchecked Sendable {
         return Unmanaged<BundleHandle>.fromOpaque(UnsafeRawPointer(handle!)).takeUnretainedValue().runtime.loading
     }
     var opts = soliton_open_opts(size: openSize, compute_units: 1, verify_content_hash: 0, kv_buffers: 0, component: nil,
-                                 loading: 0, load_window: 0, load_threads: 0)
+                                 loading: 0, load_window: 0, load_threads: 0, reserved: 0, resident: 0)
     #expect(try policy(opts) == .ahead && LoadPolicy.ahead == LoadPolicy(ahead: 1, threads: 4))
     opts.load_window = 3
     opts.load_threads = 2

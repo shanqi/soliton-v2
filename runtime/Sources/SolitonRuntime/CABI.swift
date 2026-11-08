@@ -14,10 +14,13 @@ final class BundleHandle {
 final class SessionHandle {
     let session: Session
     let bundle: BundleHandle
+    /// A speculative session's driver (ABI 2); nil for the autoregressive driver.
+    let speculation: Speculation?
 
-    init(_ session: Session, _ bundle: BundleHandle) {
+    init(_ session: Session, _ bundle: BundleHandle, speculation: Speculation? = nil) {
         self.session = session
         self.bundle = bundle
+        self.speculation = speculation
     }
 }
 
@@ -70,10 +73,12 @@ private func sampling(_ params: UnsafePointer<soliton_sampling>?) throws -> Samp
     return p
 }
 
-private func session(_ s: OpaquePointer?) throws -> Session {
+private func handle(_ s: OpaquePointer?) throws -> SessionHandle {
     guard let s else { throw SolitonError.invalid("the session is NULL") }
-    return Unmanaged<SessionHandle>.fromOpaque(UnsafeRawPointer(s)).takeUnretainedValue().session
+    return Unmanaged<SessionHandle>.fromOpaque(UnsafeRawPointer(s)).takeUnretainedValue()
 }
+
+private func session(_ s: OpaquePointer?) throws -> Session { try handle(s).session }
 
 @c @implementation
 public func soliton_last_error() -> UnsafePointer<CChar>? {
@@ -87,7 +92,7 @@ public func soliton_bundle_open(_ path: UnsafePointer<CChar>?, _ opts: UnsafePoi
         guard let path, let out else { throw SolitonError.invalid("soliton_bundle_open: path and out must not be NULL") }
         out.pointee = nil
         var units = ComputeUnits.cpuAndNeuralEngine, checkHash = false, component = "text", kv = KVBuffers.surface
-        var loading = LoadPolicy.ahead
+        var loading = LoadPolicy.ahead, residency = SpeculativeResidency.verify
         if let opts {
             switch field(opts, \.compute_units) ?? SOLITON_UNITS_CPU_AND_NE.rawValue {
             case SOLITON_UNITS_CPU_AND_NE.rawValue: units = .cpuAndNeuralEngine
@@ -109,9 +114,14 @@ public func soliton_bundle_open(_ path: UnsafePointer<CChar>?, _ opts: UnsafePoi
             case SOLITON_LOAD_ON_CALL.rawValue: loading = .onCall
             case let other: throw SolitonError.invalid("soliton_bundle_open: loading \(other)")
             }
+            switch field(opts, \.resident) ?? SOLITON_RESIDENT_VERIFY.rawValue {
+            case SOLITON_RESIDENT_VERIFY.rawValue: residency = .verify
+            case SOLITON_RESIDENT_VERIFY_DECODE.rawValue: residency = .verifyAndDecode
+            case let other: throw SolitonError.invalid("soliton_bundle_open: resident set \(other)")
+            }
         }
         let runtime = try Runtime(url: URL(fileURLWithPath: String(cString: path)), units: units, component: component,
-                                  checkHash: checkHash, kvBuffers: kv, loading: loading)
+                                  checkHash: checkHash, kvBuffers: kv, loading: loading, residency: residency)
         out.pointee = OpaquePointer(Unmanaged.passRetained(BundleHandle(runtime)).toOpaque())
     }
 }
@@ -129,6 +139,7 @@ public func soliton_session_create(_ b: OpaquePointer?, _ opts: UnsafePointer<so
         out.pointee = nil
         let bundle = Unmanaged<BundleHandle>.fromOpaque(UnsafeRawPointer(b)).takeUnretainedValue()
         var capacity: Int?, params = SamplingParams.greedy, route = PrefillRoute.program
+        var speculative = false, bundleDrafter = true, depth = 0
         if let opts {
             if let c = field(opts, \.capacity), c > 0 { capacity = Int(c) }
             if let p = field(opts, \.sampling) { params = try sampling(p) }
@@ -138,9 +149,23 @@ public func soliton_session_create(_ b: OpaquePointer?, _ opts: UnsafePointer<so
             case SOLITON_PREFILL_DECODE.rawValue: route = .decodeSteps
             case let other: throw SolitonError.invalid("soliton_session_create: prefill route \(other)")
             }
+            switch field(opts, \.driver) ?? SOLITON_DRIVER_AUTOREGRESSIVE.rawValue {
+            case SOLITON_DRIVER_AUTOREGRESSIVE.rawValue: speculative = false
+            case SOLITON_DRIVER_SPECULATIVE.rawValue: speculative = true
+            case let other: throw SolitonError.invalid("soliton_session_create: driver \(other)")
+            }
+            switch field(opts, \.drafter) ?? SOLITON_DRAFTER_BUNDLE.rawValue {
+            case SOLITON_DRAFTER_BUNDLE.rawValue: bundleDrafter = true
+            case SOLITON_DRAFTER_CALLER.rawValue: bundleDrafter = false
+            case let other: throw SolitonError.invalid("soliton_session_create: drafter \(other)")
+            }
+            depth = Int(field(opts, \.depth) ?? 0)
         }
         let session = try bundle.runtime.session(capacity: capacity, sampling: params, prefill: route)
-        out.pointee = OpaquePointer(Unmanaged.passRetained(SessionHandle(session, bundle)).toOpaque())
+        let speculation = speculative ? try Speculation(session: session, bundleDrafter: bundleDrafter, depth: depth)
+                                      : nil
+        out.pointee = OpaquePointer(Unmanaged.passRetained(SessionHandle(session, bundle, speculation: speculation))
+            .toOpaque())
     }
 }
 
@@ -151,21 +176,59 @@ public func soliton_session_destroy(_ s: OpaquePointer?) {
 
 @c @implementation
 public func soliton_prepare(_ s: OpaquePointer?) -> soliton_status {
-    call { try session(s).prepare() }
+    call {
+        let h = try handle(s)
+        if let speculation = h.speculation { try speculation.prepare() } else { try h.session.prepare() }
+    }
 }
 
 @c @implementation
 public func soliton_prefill(_ s: OpaquePointer?, _ tokens: UnsafePointer<Int32>?, _ n: Int) -> soliton_status {
     call {
-        let session = try session(s)
+        let h = try handle(s)
         guard n >= 0, tokens != nil || n == 0 else { throw SolitonError.invalid("soliton_prefill: no tokens") }
-        try session.prefill(n == 0 ? [] : Array(UnsafeBufferPointer(start: tokens, count: n)))
+        let ids = n == 0 ? [] : Array(UnsafeBufferPointer(start: tokens, count: n))
+        if let speculation = h.speculation { try speculation.prefill(ids) } else { try h.session.prefill(ids) }
     }
 }
 
 @c @implementation
 public func soliton_decode(_ s: OpaquePointer?, _ token: Int32) -> soliton_status {
-    call { try session(s).decode(token) }
+    call {
+        let h = try handle(s)
+        guard h.speculation == nil else {
+            throw SolitonError.invalid("soliton_decode: a speculative session steps by soliton_speculate")
+        }
+        try h.session.decode(token)
+    }
+}
+
+@c @implementation
+public func soliton_speculate(_ s: OpaquePointer?, _ token: Int32, _ drafts: UnsafePointer<Int32>?, _ n_drafts: Int,
+                              _ out_tokens: UnsafeMutablePointer<Int32>?, _ capacity: Int,
+                              _ out_n: UnsafeMutablePointer<Int>?) -> soliton_status {
+    call {
+        let h = try handle(s)
+        guard let speculation = h.speculation else {
+            throw SolitonError.invalid("soliton_speculate: the session's driver is autoregressive; ask for "
+                                       + "SOLITON_DRIVER_SPECULATIVE when creating it")
+        }
+        guard let out_tokens, let out_n else {
+            throw SolitonError.invalid("soliton_speculate: out_tokens and out_n must not be NULL")
+        }
+        out_n.pointee = 0
+        guard n_drafts >= 0, drafts != nil || n_drafts == 0 else {
+            throw SolitonError.invalid("soliton_speculate: no drafts")
+        }
+        guard capacity > speculation.depth else {
+            throw SolitonError.invalid("soliton_speculate: room for \(capacity) tokens; a step emits up to "
+                                       + "\(speculation.depth + 1)")
+        }
+        let given = n_drafts == 0 ? nil : Array(UnsafeBufferPointer(start: drafts, count: n_drafts))
+        let emitted = try speculation.step(token, drafts: given)
+        for (i, t) in emitted.enumerated() { out_tokens[i] = t }
+        out_n.pointee = emitted.count
+    }
 }
 
 @c @implementation
@@ -173,7 +236,17 @@ public func soliton_logits(_ s: OpaquePointer?, _ out: UnsafeMutablePointer<Unsa
                            _ n: UnsafeMutablePointer<Int>?) -> soliton_status {
     call {
         guard let out, let n else { throw SolitonError.invalid("soliton_logits: out and n must not be NULL") }
-        guard let logits = try session(s).logits else {
+        let h = try handle(s)
+        if let speculation = h.speculation {
+            guard let (rows, row, count) = speculation.logits, rows.shape.count == 2 else {
+                throw SolitonError.invalid("soliton_logits: the session has no speculative step yet")
+            }
+            let vocab = rows.shape[1]
+            out.pointee = UnsafePointer(rows.floats().baseAddress! + row * vocab)
+            n.pointee = count * vocab
+            return
+        }
+        guard let logits = h.session.logits else {
             throw SolitonError.invalid("soliton_logits: the session has no decode step yet")
         }
         out.pointee = UnsafePointer(logits.floats().baseAddress)
@@ -185,22 +258,33 @@ public func soliton_logits(_ s: OpaquePointer?, _ out: UnsafeMutablePointer<Unsa
 public func soliton_sample(_ s: OpaquePointer?, _ params: UnsafePointer<soliton_sampling>?,
                            _ out_token: UnsafeMutablePointer<Int32>?) -> soliton_status {
     call {
-        let session = try session(s)
+        let h = try handle(s)
+        let session = h.session
         guard let out_token else { throw SolitonError.invalid("soliton_sample: out_token must not be NULL") }
-        guard let logits = session.logits, let drawn = session.nextToken else {
-            throw SolitonError.invalid("soliton_sample: the session has no decode step yet")
-        }
-        if let params {
-            out_token.pointee = session.sampler.draw(UnsafeBufferPointer(logits.floats()), try sampling(params))
+        let row: UnsafeBufferPointer<Float>, drawn: Int32
+        if let speculation = h.speculation {
+            guard let (rows, first, count) = speculation.logits, let last = speculation.lastToken, rows.shape.count == 2
+            else { throw SolitonError.invalid("soliton_sample: the session has no speculative step yet") }
+            let vocab = rows.shape[1]
+            row = UnsafeBufferPointer(rebasing: rows.floats()[(first + count - 1) * vocab..<(first + count) * vocab])
+            drawn = last
         } else {
-            out_token.pointee = drawn
+            guard let logits = session.logits, let next = session.nextToken else {
+                throw SolitonError.invalid("soliton_sample: the session has no decode step yet")
+            }
+            row = UnsafeBufferPointer(logits.floats())
+            drawn = next
         }
+        out_token.pointee = params == nil ? drawn : session.sampler.draw(row, try sampling(params))
     }
 }
 
 @c @implementation
 public func soliton_reset(_ s: OpaquePointer?) -> soliton_status {
-    call { try session(s).reset() }
+    call {
+        let h = try handle(s)
+        if let speculation = h.speculation { try speculation.reset() } else { try h.session.reset() }
+    }
 }
 
 @c @implementation
@@ -224,6 +308,15 @@ public func soliton_stats(_ s: OpaquePointer?, _ out: UnsafeMutablePointer<solit
         stats.kv_handovers = UInt64(st.kvHandOvers)
         stats.load_wait_ns = st.loadWaitNanos
         stats.prefill_decode_tokens = UInt64(st.prefillDecodeTokens)
+        stats.speculative_steps = UInt64(st.speculativeSteps)
+        stats.drafted_tokens = UInt64(st.draftedTokens)
+        stats.accepted_tokens = UInt64(st.acceptedTokens)
+        stats.emitted_tokens = UInt64(st.emittedTokens)
+        stats.snapshots = UInt64(st.snapshots)
+        stats.restores = UInt64(st.restores)
+        stats.replayed_rows = UInt64(st.replayedRows)
+        stats.last_speculate_ns = st.lastSpeculateNanos
+        stats.draft_ns = st.draftNanos
         withUnsafeBytes(of: &stats) { bytes in
             UnsafeMutableRawPointer(out).copyMemory(from: bytes.baseAddress!, byteCount: min(size, bytes.count))
         }

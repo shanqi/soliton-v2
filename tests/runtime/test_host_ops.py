@@ -115,7 +115,7 @@ def manifest(**change):
     ({"components": [{"name": "text", "states": [{"kind": "lru"}], "step_programs": {}}]}, "unknown state kind lru"),
     ({"components": [{"name": "text", "states": [], "step_programs": {"d": [{"op": "host.gather"}]}}]},
      "unknown op host.gather"),
-    ({"pipelines": [{"name": "chat", "driver": "speculative"}]}, "unknown driver speculative"),
+    ({"pipelines": [{"name": "chat", "driver": "lookahead"}]}, "unknown driver lookahead"),
     ({"backend": {"kind": "coreml", "min_os": {"macOS": "99.0"}}}, "needs macOS 99.0"),
     ({"components": [{"name": "text", "states": [{"kind": "kv", "window": 4}], "step_programs": {}}]},
      "a kv state has unknown fields window"),
@@ -132,6 +132,14 @@ def manifest(**change):
 def test_the_reader_refuses_what_it_does_not_know(change, message):
     assert bundle.refusals(manifest(), os_version="27.2") == []
     assert any(message in p for p in bundle.refusals(manifest(**change), os_version="27.2"))
+
+
+def test_the_reader_takes_abi_2s_speculative_driver():
+    """ABI 2's driver: a pipeline that names a target component and its drafter (ADR-047)."""
+    pipelines = [{"name": "chat", "driver": "autoregressive"},
+                 {"name": "speculative", "driver": "speculative", "components": ["text", "mtp"]}]
+    assert bundle.refusals(manifest(pipelines=pipelines), os_version="27.2") == []
+    assert bundle.DRIVERS == {"autoregressive", "speculative"}
 
 
 def test_the_readers_field_tables_are_the_schemas():

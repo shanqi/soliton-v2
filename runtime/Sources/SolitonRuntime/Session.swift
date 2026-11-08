@@ -7,32 +7,83 @@ public final class Runtime {
     public let bundle: BundleManifest
     let host: ModelHost
     let table: EmbeddingTable?
-    let lock = NSRecursiveLock()
+    /// Shared with the runtime of the drafter component opened beside it, so that the step programs of one bundle's
+    /// sessions run one at a time.
+    let lock: NSRecursiveLock
     let signposter = OSSignposter(subsystem: "dev.soliton.runtime", category: .pointsOfInterest)
     /// The step executor's tests replace host ops with their own here (a nil result runs the runtime's op).
     var hostOverride: ((Session, Step, [Tensor]) throws -> [Tensor]?)?
     public let kvBuffers: KVBuffers
+    /// The functions a speculative session holds between its steps (a load-time choice, ADR-047).
+    public let residency: SpeculativeResidency
     /// What the runtime's sessions have measured of the two ways to prefill a prompt, by decode program (a KV
     /// capacity's).
     var costs: [String: PrefillCosts] = [:]
+    /// The drafter component's manifest given directly (the step executor's tests), and its runtime once opened.
+    var drafterManifest: BundleManifest?
+    private var drafterRuntime: Runtime?
 
     /// Opens the bundle at `url` for `component`, its functions loaded as `loading` says; `loader` replaces Core ML
     /// (the step executor's tests).
     public init(url: URL, units: ComputeUnits = .cpuAndNeuralEngine, component: String = "text",
                 checkHash: Bool = false, kvBuffers: KVBuffers = .surface, loading: LoadPolicy = .ahead,
-                loader: FunctionLoader? = nil) throws {
+                residency: SpeculativeResidency = .verify, loader: FunctionLoader? = nil) throws {
         bundle = try BundleManifest(url: url, component: component, checkHash: checkHash)
         table = try EmbeddingTable(directory: bundle.embedding)
         host = ModelHost(bundle: bundle, loader: loader ?? CoreMLLoader(units: units), policy: loading)
+        lock = NSRecursiveLock()
         self.kvBuffers = kvBuffers
+        self.residency = residency
     }
 
     /// A runtime on a manifest already read, without an embedding table (the step executor's tests).
-    init(bundle: BundleManifest, loader: FunctionLoader, kvBuffers: KVBuffers = .surface, loading: LoadPolicy = .ahead) {
+    init(bundle: BundleManifest, loader: FunctionLoader, kvBuffers: KVBuffers = .surface, loading: LoadPolicy = .ahead,
+         residency: SpeculativeResidency = .verify) {
         self.bundle = bundle
         table = nil
         host = ModelHost(bundle: bundle, loader: loader, policy: loading)
+        lock = NSRecursiveLock()
         self.kvBuffers = kvBuffers
+        self.residency = residency
+    }
+
+    /// The runtime of another component of the same bundle (a drafter): its own functions and model host, this
+    /// runtime's loader, policies, lock and host-op overrides, and its embedding table where both read the same one.
+    private init(beside target: Runtime, bundle: BundleManifest, table: EmbeddingTable?) {
+        self.bundle = bundle
+        self.table = table
+        host = ModelHost(bundle: bundle, loader: target.host.loader, policy: target.host.policy)
+        lock = target.lock
+        kvBuffers = target.kvBuffers
+        residency = target.residency
+        hostOverride = target.hostOverride
+    }
+
+    /// The runtime of the drafter component the bundle's `speculative` pipeline names for this component, opened on
+    /// first use.
+    func drafter() throws -> Runtime {
+        lock.lock()
+        defer { lock.unlock() }
+        if let drafterRuntime { return drafterRuntime }
+        let manifest: BundleManifest
+        if let drafterManifest {
+            manifest = drafterManifest
+        } else {
+            guard let name = bundle.drafter else {
+                throw SolitonError.invalid("component \(bundle.component) has no drafter: no speculative pipeline of "
+                                           + "the bundle names one")
+            }
+            manifest = try BundleManifest(url: bundle.url, component: name)
+        }
+        guard manifest.kind == "draft" else {
+            throw SolitonError.format("component \(manifest.component), the drafter a speculative pipeline names, is of "
+                                      + "kind \(manifest.kind), not draft")
+        }
+        let shared = manifest.embedding.standardizedFileURL == bundle.embedding.standardizedFileURL
+        let runtime = Runtime(beside: self, bundle: manifest,
+                              table: shared || table == nil ? table : try EmbeddingTable(directory: manifest.embedding))
+        drafterRuntime = runtime
+        return runtime
     }
 
     /// How the runtime loads functions.
@@ -132,6 +183,17 @@ public struct SessionStats: Sendable, Equatable {
     public var kvHandOvers = 0
     /// The prefilled tokens that went through decode steps rather than the prefill program.
     public var prefillDecodeTokens = 0
+    /// A speculative session's steps, the drafts they verified and accepted, the tokens they emitted; the snapshots
+    /// taken and put back, and the rows replayed (rollback (iii)); the last step's time and the drafter's in all.
+    public var speculativeSteps = 0
+    public var draftedTokens = 0
+    public var acceptedTokens = 0
+    public var emittedTokens = 0
+    public var snapshots = 0
+    public var restores = 0
+    public var replayedRows = 0
+    public var lastSpeculateNanos: UInt64 = 0
+    public var draftNanos: UInt64 = 0
 }
 
 /// One conversation's state on a runtime (11-runtime.md's Session and StateManager, with the StepExecutor):
@@ -155,9 +217,14 @@ public final class Session {
     let runtime: Runtime
     public let capacity: Int?
     public let route: PrefillRoute
-    public private(set) var position = 0
-    public private(set) var stats = SessionStats()
+    /// The tokens in the session's states. A speculative driver sets it back to a snapshot's position for a step
+    /// that replays rows, and past the rows it accepts after.
+    public internal(set) var position = 0
+    public internal(set) var stats = SessionStats()
     let sampler: Sampler
+    /// Functions every run keeps resident beside the eager ones of its own program: a speculative driver's resident
+    /// set (ADR-047), so that its verify and drafter programs do not release one another's functions.
+    var holding: Set<String> = []
     /// The last prefill's time, when it was one chunk by the prefill program and no decode step has followed it yet.
     private var stagedPrefill: UInt64?
     /// Persistent bindings held on the host (KV caches), by binding.
@@ -227,7 +294,7 @@ public final class Session {
         let name = program ?? programName("decode")
         guard let steps = bundle.programs[name] else { throw SolitonError.invalid("no step program \(name)") }
         let keys = eager(name)
-        try runtime.host.hold(keys)
+        try runtime.host.hold(keys.union(holding))
         var sequence: [String] = []
         for step in steps where step.isPredict && keys.contains(step.function!) && !sequence.contains(step.function!) {
             sequence.append(step.function!)
@@ -265,21 +332,38 @@ public final class Session {
             }
             return
         }
-        guard let chunk = program.first?.attrs["shape"]?.array?.last?.int, chunk > 0 else {
+        let chunks = try byProgram(name, program, ids)
+        if chunks.count == 1 { stagedPrefill = Clock.now() - start }
+    }
+
+    /// The rows of a program over chunks of `rows` tokens, its first step's shape (1, D, 1, S) giving S.
+    static func rows(_ program: [Step]) -> Int? {
+        guard let s = program.first?.attrs["shape"]?.array?.last?.int, s > 0 else { return nil }
+        return s
+    }
+
+    /// `ids` into the states by the prefill program `name`, stage by stage, from the session's position, which it
+    /// advances; returns each chunk's start, its tokens and the bindings it kept of `keeping` (a speculative driver's
+    /// hidden rows, `h_out`).
+    @discardableResult
+    func byProgram(_ name: String, _ program: [Step], _ ids: [Int32], keeping: Set<String> = [])
+        throws -> [(start: Int, tokens: ArraySlice<Int32>, values: [String: Tensor])] {
+        guard let chunk = Session.rows(program) else {
             throw SolitonError.format("\(name): its first step gives no chunk shape")
         }
-        var chunks: [[String: Tensor]] = []
+        var chunks: [[String: Tensor]] = [], parts: [(Int, ArraySlice<Int32>)] = []
         for start in stride(from: 0, to: ids.count, by: chunk) {
             let part = ids[start..<min(start + chunk, ids.count)]
             let tokens = try Tensor(.int32, [chunk])
             for (i, t) in part.enumerated() { tokens.ints()[i] = t }
             chunks.append(["tokens": tokens, "position": try scalar(position + start),
                            "lengths": try Tensor(.int32, [1]).filled(Int32(part.count))])
+            parts.append((position + start, part))
         }
-        if !chunks.isEmpty { _ = try run(name, chunks, keep: false) }
+        let out = chunks.isEmpty ? [] : try run(name, chunks, keep: false, keeping: keeping)
         position += ids.count
         stats.prefillTokens += ids.count
-        if chunks.count == 1 { stagedPrefill = Clock.now() - start }
+        return zip(parts, out).map { ($0.0, $0.1, $1.filter { keeping.contains($0.key) }) }
     }
 
     /// Whether to prefill `n` tokens by decode steps: as the session's route says; for `.auto`, when the decode
@@ -427,11 +511,14 @@ public final class Session {
     /// the loads ahead its runtime's policy allows, so that they run during its calls (ADR-041). Without `keep`, a
     /// chunk's bindings that no later stage reads are dropped when it finishes a stage, as a long prompt's chunks would
     /// otherwise hold every segment's results. A kept run of one chunk (a decode step) reuses the tensors and call
-    /// sites of the program's last such run. Returns each chunk's bindings, the persistent ones included.
-    func run(_ name: String, _ chunks: [[String: Tensor]], keep: Bool) throws -> [[String: Tensor]] {
+    /// sites of the program's last such run. The bindings `keeping` names are never dropped (a speculative driver's
+    /// hidden rows); the functions the session is `holding` stay resident beside the run's own eager ones. Returns
+    /// each chunk's bindings, the persistent ones included.
+    func run(_ name: String, _ chunks: [[String: Tensor]], keep: Bool, keeping: Set<String> = [])
+        throws -> [[String: Tensor]] {
         guard let program = bundle.programs[name] else { throw SolitonError.invalid("no step program \(name)") }
         let reuse = keep && chunks.count == 1
-        try runtime.host.hold(eager(name))
+        try runtime.host.hold(eager(name).union(holding))
         if staged[name] == nil { staged[name] = Stages.of(program, persistent: persistentNames) }
         let stages = staged[name]!
         var order: [(stage: Int, chunk: Int, step: Int)] = []
@@ -478,7 +565,7 @@ public final class Session {
             }
             for (b, r) in results { try assign(b, r, &local[c]) }
             if !keep && (i + 1 == order.count || order[i + 1].stage != n || order[i + 1].chunk != c) {
-                for b in local[c].keys where (last[b] ?? -1) <= n { local[c][b] = nil }
+                for b in local[c].keys where (last[b] ?? -1) <= n && !keeping.contains(b) { local[c][b] = nil }
             }
         }
         if reuse { frames[name] = local[0] }

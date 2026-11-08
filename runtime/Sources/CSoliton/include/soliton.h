@@ -8,7 +8,12 @@
  * - Every soliton_bundle_open and soliton_session_create has a matching close or destroy.
  * - A bundle may be shared by sessions on any threads; a session is used from one thread at a time. The step
  *   programs of one bundle's sessions run one at a time.
- * - On an error, soliton_last_error() names the step, component, function and model where it arose. */
+ * - On an error, soliton_last_error() names the step, component, function and model where it arose.
+ *
+ * ABI 2 (ADR-047) keeps every call of ABI 1 as it was and adds the speculative driver: a session asks for its driver
+ * by name (`driver`), and a speculative session steps by soliton_speculate. Fields added to an option struct begin past
+ * the end of its ABI 1 sizeof (a `reserved` field fills what was its tail padding), so an ABI 1 caller's struct never
+ * reaches them. */
 #ifndef SOLITON_H
 #define SOLITON_H
 
@@ -19,7 +24,7 @@
 extern "C" {
 #endif
 
-#define SOLITON_ABI_VERSION 1u
+#define SOLITON_ABI_VERSION 2u
 
 typedef enum {
     SOLITON_OK = 0,
@@ -52,6 +57,13 @@ typedef enum {
     SOLITON_LOAD_ON_CALL = 1 /* each function loads when a run first calls it; one on-demand function at a time */
 } soliton_loading;
 
+typedef enum {
+    SOLITON_RESIDENT_VERIFY = 0,       /* a speculative session holds the verify program's functions and its drafter's,
+                                          in place of the decode program's (step 2.9's set, the default); a prompt's
+                                          last token goes through verify */
+    SOLITON_RESIDENT_VERIFY_DECODE = 1 /* the decode program's too; a prompt's last token goes through decode */
+} soliton_resident;
+
 typedef struct soliton_open_opts {
     uint32_t size;
     uint32_t compute_units;       /* a soliton_units */
@@ -62,6 +74,8 @@ typedef struct soliton_open_opts {
     uint32_t load_window;         /* SOLITON_LOAD_AHEAD: on-demand functions a run holds at once, the one it calls and
                                      those loading ahead (1: one at a time, eager ones still ahead); 0: 2 */
     uint32_t load_threads;        /* SOLITON_LOAD_AHEAD: loads in flight at once; 0: 4 */
+    uint32_t reserved;            /* ABI 2: ignored (ABI 1's tail padding) */
+    uint32_t resident;            /* ABI 2: a soliton_resident, the functions speculative sessions hold between steps */
 } soliton_open_opts;
 
 typedef struct soliton_sampling {
@@ -80,11 +94,27 @@ typedef enum {
     SOLITON_PREFILL_DECODE = 2   /* by decode steps */
 } soliton_prefill_route;
 
+typedef enum {
+    SOLITON_DRIVER_AUTOREGRESSIVE = 0, /* one token a soliton_decode step (ABI 1's driver, the default) */
+    SOLITON_DRIVER_SPECULATIVE = 1     /* soliton_speculate's steps (ADR-042): greedy sessions of a component with a
+                                          verify program, prefilled by the prefill program */
+} soliton_driver;
+
+typedef enum {
+    SOLITON_DRAFTER_BUNDLE = 0, /* the drafter component the bundle's speculative pipeline names (the MTP head) */
+    SOLITON_DRAFTER_CALLER = 1  /* the caller's drafts, given to each soliton_speculate */
+} soliton_drafter;
+
 typedef struct soliton_session_opts {
     uint32_t size;
     uint32_t capacity;                /* the KV capacity, one of the bundle's buckets; 0: the largest */
     const soliton_sampling* sampling; /* the sampler of the step programs' host.sample; NULL: greedy */
     uint32_t prefill;                 /* a soliton_prefill_route */
+    uint32_t reserved;                /* ABI 2: ignored (ABI 1's tail padding) */
+    uint32_t driver;                  /* ABI 2: a soliton_driver; ask for SOLITON_DRIVER_AUTOREGRESSIVE by name */
+    uint32_t drafter;                 /* ABI 2, SOLITON_DRIVER_SPECULATIVE: a soliton_drafter */
+    uint32_t depth;                   /* ABI 2, SOLITON_DRIVER_SPECULATIVE: the drafts a step verifies at most, below
+                                         the verify program's rows; 0: 3, S-1's starting depth */
 } soliton_session_opts;
 
 /* Diagnostics only: the harness takes its timings with its own driver. Counts run from the session's creation or
@@ -104,6 +134,15 @@ typedef struct soliton_step_stats {
     uint64_t kv_handovers;           /* KV caches handed to Core ML without a copy (IOSurface-backed), over calls */
     uint64_t load_wait_ns;           /* the time the session's runs waited for loads; load_ns less this overlapped */
     uint64_t prefill_decode_tokens;  /* prefilled tokens that went through decode steps */
+    uint64_t speculative_steps;      /* ABI 2: soliton_speculate steps */
+    uint64_t drafted_tokens;         /* drafts those steps verified */
+    uint64_t accepted_tokens;        /* drafts they accepted */
+    uint64_t emitted_tokens;         /* tokens they emitted: the accepted drafts and one more a step */
+    uint64_t snapshots;              /* snapshots of the states other than the KV caches (rollback (iii)) */
+    uint64_t restores;               /* snapshots put back before a step that replays rows */
+    uint64_t replayed_rows;          /* rows those steps replayed */
+    uint64_t last_speculate_ns;      /* the last soliton_speculate, start to end, its drafter's work included */
+    uint64_t draft_ns;               /* the time the drafter took to propose, over every step */
 } soliton_step_stats;
 
 /* The ABI version this library implements; bindings check it before any other call. */
@@ -118,32 +157,51 @@ soliton_status soliton_bundle_open(const char* path, const soliton_open_opts* op
 void soliton_bundle_close(soliton_bundle* b);
 
 /* A session on an open bundle, its states zero at position 0. The session keeps the bundle open until it is
- * destroyed. */
+ * destroyed. A speculative session (driver SOLITON_DRIVER_SPECULATIVE) is refused unless it is greedy, prefills by the
+ * prefill program, its component has a verify program at its capacity, and, with SOLITON_DRAFTER_BUNDLE, a
+ * speculative pipeline names a drafter for it with extend and draft programs. */
 soliton_status soliton_session_create(soliton_bundle* b, const soliton_session_opts* opts, soliton_session** out);
 void soliton_session_destroy(soliton_session* s);
 
 /* Load the functions the decode program calls and release every other one, so that the first decode step is timed
- * like the rest. */
+ * like the rest; for a speculative session, the functions it holds between steps (soliton_resident). */
 soliton_status soliton_prepare(soliton_session* s);
 
 /* Every token of `tokens` into the states, by the session's prefill route: the prefill program over the bundle's
  * chunks, or decode steps (always where the bundle has no prefill program). It gives no logits and draws nothing from
  * the session's sampler; a prompt's last token goes through soliton_decode. The two routes compute the states by
  * different functions, so the logits that follow differ by their rounding. A prefill that fails leaves the session
- * part-way through: reset it. */
+ * part-way through: reset it. A speculative session prefills by the prefill program (verify calls where the bundle has
+ * none), its drafter taking the prompt's hidden rows, and a prompt's last token goes through soliton_speculate. */
 soliton_status soliton_prefill(soliton_session* s, const int32_t* tokens, size_t n);
 
-/* One decode step of `token` at the session's position: its logits, and the token the program samples. */
+/* One decode step of `token` at the session's position: its logits, and the token the program samples. Refused on a
+ * speculative session. */
 soliton_status soliton_decode(soliton_session* s, int32_t token);
 
-/* The last decode step's float32 logits, n of them (the vocabulary); valid until the session's next call. */
+/* ABI 2. One step of a speculative session from `token`, the token at its position: the verify program checks
+ * `token` and the drafts after it in one call, and the step emits the drafts its greedy choices accept and its choice
+ * after the last of them, `*out_n` tokens into `out_tokens`, which has room for `capacity` of them (at least the
+ * session's depth and one). The position advances past `token` and the accepted drafts; the last emitted token is
+ * the next step's `token`. The drafts are the bundle drafter's (`drafts` NULL, `n_drafts` 0) or, with
+ * SOLITON_DRAFTER_CALLER, the caller's: the step verifies as many as its depth and its call's rows allow, after any
+ * rows it replays (rollback (iii)), and as the KV capacity allows. Refused on an autoregressive session. A step that
+ * fails leaves the session part-way: reset it. */
+soliton_status soliton_speculate(soliton_session* s, int32_t token, const int32_t* drafts, size_t n_drafts,
+                                 int32_t* out_tokens, size_t capacity, size_t* out_n);
+
+/* The last decode step's float32 logits, n of them (the vocabulary); valid until the session's next call. After a
+ * speculative step, the rows its emitted tokens were chosen from, one after another: n is their number times the
+ * vocabulary. */
 soliton_status soliton_logits(const soliton_session* s, const float** out, size_t* n);
 
 /* A token from the last decode step's logits: with `params` NULL, the one the step program drew with the session's
- * sampler; otherwise a draw with `params` from the session's random stream. */
+ * sampler; otherwise a draw with `params` from the session's random stream. After a speculative step: its last
+ * emitted token, or a draw from that token's row of logits. */
 soliton_status soliton_sample(soliton_session* s, const soliton_sampling* params, int32_t* out_token);
 
-/* Zero every state, start the sampler's stream again from its seed and return to position 0, as a new session. */
+/* Zero every state, start the sampler's stream again from its seed and return to position 0, as a new session; a
+ * speculative session's drafter too. */
 soliton_status soliton_reset(soliton_session* s);
 
 soliton_status soliton_stats(const soliton_session* s, soliton_step_stats* out);

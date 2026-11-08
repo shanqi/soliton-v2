@@ -256,6 +256,12 @@ enum StridedCopy {
         let type = try DType(array.dataType)
         let strides = array.strides.map(\.intValue)
         array.withUnsafeBytes { raw in
+            if type == tensor.dtype, let runs = runs(tensor.shape, strides) {
+                for (dst, src, n) in runs {
+                    memcpy(tensor.pointer + dst * type.size, raw.baseAddress! + src * type.size, n * type.size)
+                }
+                return
+            }
             walk(tensor.shape, strides) { dst, src in
                 convert(from: raw.baseAddress!, type, src, to: tensor.pointer, tensor.dtype, dst)
             }
@@ -267,10 +273,43 @@ enum StridedCopy {
         let type = try DType(array.dataType)
         let strides = array.strides.map(\.intValue)
         array.withUnsafeMutableBytes { raw, _ in
+            if type == tensor.dtype, let runs = runs(tensor.shape, strides) {
+                for (src, dst, n) in runs {
+                    memcpy(raw.baseAddress! + dst * type.size, tensor.pointer + src * type.size, n * type.size)
+                }
+                return
+            }
             walk(tensor.shape, strides) { src, dst in
                 convert(from: tensor.pointer, tensor.dtype, src, to: raw.baseAddress!, type, dst)
             }
         }
+    }
+
+    /// The runs of `shape` laid out with `strides` whose last stride is 1, as (contiguous index, strided index,
+    /// elements): one run for a contiguous layout, one per row of the last dimension otherwise; nil for any other
+    /// layout. A copy between equal dtypes is then a few `memcpy`s (the 27B's DeltaNet states, 79.4 MB, in about
+    /// 2.5 ms [E:EXP-0057]) where `walk` takes an element at a time.
+    static func runs(_ shape: [Int], _ strides: [Int]) -> [(Int, Int, Int)]? {
+        let count = shape.reduce(1, *)
+        if count == 0 { return [] }
+        if shape.isEmpty { return [(0, 0, 1)] }
+        if strides == Tensor.strides(shape) { return [(0, 0, count)] }
+        guard strides.count == shape.count, strides.last == 1, let inner = shape.last else { return nil }
+        var out: [(Int, Int, Int)] = [], index = [Int](repeating: 0, count: shape.count - 1)
+        out.reserveCapacity(count / inner)
+        for row in 0..<(count / inner) {
+            var offset = 0
+            for k in index.indices { offset += index[k] * strides[k] }
+            out.append((row * inner, offset, inner))
+            var k = index.count - 1
+            while k >= 0 {
+                index[k] += 1
+                if index[k] < shape[k] { break }
+                index[k] = 0
+                k -= 1
+            }
+        }
+        return out
     }
 
     static func check(_ array: MLMultiArray, _ tensor: Tensor) throws {

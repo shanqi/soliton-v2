@@ -30,7 +30,8 @@ public enum BundleSchema {
     public static let pipelineFields: Set<String> = ["name", "driver", "components", "host"]
     public static let hostFields: Set<String> = ["embedding", "rope"]
     public static let ropeFields: Set<String> = ["partial_dims", "theta"]
-    public static let drivers: Set<String> = ["autoregressive"]
+    /// ABI 1's `autoregressive`, and ABI 2's `speculative`, whose pipeline names a target component and its drafter.
+    public static let drivers: Set<String> = ["autoregressive", "speculative"]
     static let unhashed = ["reports/verification.json"]
 
     /// Why this reader refuses a manifest, as messages (none when it reads it); `osVersion` is the running macOS.
@@ -290,6 +291,10 @@ public struct BundleManifest: Sendable {
     public let url: URL
     public let manifest: JSON
     public let component: String
+    /// The component's kind (`decoder`, or `draft` for a drafter, ADR-045).
+    public let kind: String
+    /// The drafter component a `speculative` pipeline names after this one (ADR-042), if any.
+    public let drafter: String?
     public let states: [StateSpec]
     public let functions: [String: FunctionSpec]
     public let programs: [String: [Step]]
@@ -331,6 +336,10 @@ public struct BundleManifest: Sendable {
             throw SolitonError.format("\(url.path): no component \(component)")
         }
         let parse = Parse(bundle: url.path, component: component)
+        kind = c["kind"]?.string ?? "decoder"
+        drafter = (manifest["pipelines"]?.array ?? []).first { p in
+            p["driver"]?.string == "speculative" && p["components"]?.array?.first?.string == component
+        }?["components"]?.array?.dropFirst().first?.string
         states = try (c["states"]?.array ?? []).map(parse.state)
         var functions: [String: FunctionSpec] = [:]
         for f in c["functions"]?.array ?? [] {
@@ -357,9 +366,12 @@ public struct BundleManifest: Sendable {
     }
 
     /// A manifest's parts given directly, unchecked (the step executor's tests).
-    init(url: URL, component: String, states: [StateSpec], functions: [String: FunctionSpec], programs: [String: [Step]]) {
+    init(url: URL, component: String, states: [StateSpec], functions: [String: FunctionSpec], programs: [String: [Step]],
+         kind: String = "decoder", drafter: String? = nil) {
         self.url = url
         self.component = component
+        self.kind = kind
+        self.drafter = drafter
         manifest = .object([:])
         self.states = states
         self.functions = functions

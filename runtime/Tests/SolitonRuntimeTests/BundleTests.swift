@@ -22,7 +22,7 @@ func manifest(_ change: [String: String] = [:]) throws -> JSON {
     (["components": #"[{"name": "text", "states": [{"kind": "lru"}], "step_programs": {}}]"#], "unknown state kind lru"),
     (["components": #"[{"name": "text", "states": [], "step_programs": {"d": [{"op": "host.gather"}]}}]"#],
      "unknown op host.gather"),
-    (["pipelines": #"[{"name": "chat", "driver": "speculative"}]"#], "unknown driver speculative"),
+    (["pipelines": #"[{"name": "chat", "driver": "lookahead"}]"#], "unknown driver lookahead"),
     (["backend": #"{"kind": "coreml", "min_os": {"macOS": "99.0"}}"#], "needs macOS 99.0"),
     (["components": #"[{"name": "text", "states": [{"kind": "kv", "window": 4}], "step_programs": {}}]"#],
      "a kv state has unknown fields window"),
@@ -40,6 +40,14 @@ func theReaderRefusesWhatItDoesNotKnow(change: [String: String], message: String
     #expect(BundleSchema.refusals(try manifest(), osVersion: "27.2").isEmpty)
     let problems = BundleSchema.refusals(try manifest(change), osVersion: "27.2")
     #expect(problems.contains { $0.contains(message) }, "\(problems)")
+}
+
+@Test func theReaderTakesABIs2SpeculativeDriver() throws {
+    // ABI 2's driver: a pipeline that names a target component and its drafter (ADR-047)
+    let change = ["pipelines": #"[{"name": "chat", "driver": "autoregressive"}, "#
+                  + #"{"name": "speculative", "driver": "speculative", "components": ["text", "mtp"]}]"#]
+    #expect(BundleSchema.refusals(try manifest(change), osVersion: "27.2").isEmpty)
+    #expect(BundleSchema.drivers == ["autoregressive", "speculative"])
 }
 
 @Test func theReaderComparesVersionsAsPythonDoes() {
