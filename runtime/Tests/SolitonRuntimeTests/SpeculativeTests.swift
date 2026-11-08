@@ -270,8 +270,9 @@ func theStreamIsPlainGreedyDecodingWhateverTheCallersDraftsAre(_ right: Double) 
 }
 
 @Test func aDrafterThatAlwaysMissesReplaysUpToSevenRowsThenStepsClean() throws {
-    // Each step emits one token; the rows to replay grow by one a step until they fill the verify call beside the
-    // token (no draft fits), and that step leaves the states clean.
+    // Each step emits one token. The prompt's last token goes through verify alone; after it the rows to replay grow
+    // by one a step until they fill the verify call beside the token (no draft fits), and that step leaves the states
+    // clean.
     let (runtime, _) = speculativeRuntime()
     let speculation = try Speculation(session: try runtime.session(), drafter: .caller, depth: 3)
     let prompt: [Int32] = [3, 1, 4, 1, 5]
@@ -287,9 +288,9 @@ func theStreamIsPlainGreedyDecodingWhateverTheCallersDraftsAre(_ right: Double) 
         token = emitted.last!
     }
     #expect(out == reference(prompt, 12))
-    #expect(replays == [1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4], "\(replays)")
+    #expect(replays == [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3], "\(replays)")
     let st = speculation.session.stats
-    #expect(st.acceptedTokens == 0 && st.snapshots == 2 && st.restores == 10 && st.replayedRows == 28 + 6)
+    #expect(st.acceptedTokens == 0 && st.snapshots == 2 && st.restores == 9 && st.replayedRows == 28 + 3)
 }
 
 @Test(arguments: [true, false])
@@ -316,20 +317,23 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
     }
 }
 
-@Test func theBundlesDrafterProposesForAPromptsLastTokenFromThePairBeforeIt() throws {
-    // A prompt's last token goes through verify with drafts already: the drafter extends the pair (hidden row at
-    // L − 2, the token at L − 1) and drafts from it.
+@Test func aPromptsLastTokenGoesThroughVerifyAloneAndTheNextStepDraftsFromItsRow() throws {
+    // ADR-047: a prompt's last token goes through verify with one live row, and the drafter proposes nothing for it;
+    // the next step's extend takes the prompt's pairs and the pair of the last token's row and the token after it.
     let (runtime, loader) = speculativeRuntime()
     let speculation = try Speculation(session: try runtime.session(), drafter: .bundle, depth: 3)
     let prompt: [Int32] = [5, 9, 2, 7]
     try speculation.prefill(Array(prompt.dropLast()))
-    let emitted = try speculation.step(prompt.last!)
-    #expect(emitted == reference(prompt, 4))                       // three drafts accepted, and the token after them
-    let extend = loader.function("mtp_sb00.extend_t64")!.calls.last!
-    #expect(extend["lengths"] == [3] && Array(extend["tokens"]![0..<3]) == [9, 2, 7])   // the prompt's pairs, then (2, 7)
+    let first = try speculation.step(prompt.last!, limit: 8)
+    #expect(first == reference(prompt, 1))
     let verify = loader.function("sb00.verify_t64")!.calls.last!
-    #expect(verify["lengths"] == [4] && verify["position"] == [3])
-    #expect(Array(verify["tokens"]![0..<4]) == ([7] + reference(prompt, 3)).map(Float.init))
+    #expect(verify["lengths"] == [1] && verify["position"] == [3])
+    #expect(loader.function("mtp_sb00.extend_t64") == nil && speculation.session.stats.draftedTokens == 0)
+    let second = try speculation.step(first[0])
+    #expect(second == Array(reference(prompt, 5)[1...]))       // three drafts accepted, and the token after them
+    let extend = loader.function("mtp_sb00.extend_t64")!.calls.last!
+    #expect(extend["lengths"] == [4] && extend["position"] == [0])
+    #expect(Array(extend["tokens"]![0..<4]) == [9, 2, 7, Float(first[0])])
 }
 
 @Test func aPromptOfOneTokenStepsWithoutDraftsUntilTheDrafterHasARow() throws {
@@ -361,10 +365,11 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
     let (runtime, _) = speculativeRuntime()
     let speculation = try Speculation(session: try runtime.session(), drafter: .caller, depth: 3)
     let turn1: [Int32] = [1, 2, 3]
-    let want = reference(turn1, 3)
+    let want = reference(turn1, 4)
     try speculation.prefill(Array(turn1.dropLast()))
-    let out = try speculation.step(3, drafts: [want[0], Int32((Int(want[1]) + 1) % vocab), 0])
-    #expect(out == Array(want[0..<2]) && speculation.replay == [3, want[0]] && speculation.session.position == 4)
+    let first = try speculation.step(3)
+    let out = first + (try speculation.step(want[0], drafts: [want[1], Int32((Int(want[2]) + 1) % vocab), 0]))
+    #expect(out == Array(want[0..<3]) && speculation.replay == [want[0], want[1]] && speculation.session.position == 5)
     let turn2: [Int32] = [9, 8, 7]
     let next = try speculate(speculation, [out.last!] + turn2, 6) { _ in [] }
     #expect(next == reference(turn1 + out + turn2, 6))
@@ -493,18 +498,19 @@ func theBundlesDrafterIsHandedTheRightRowsThroughRollbacks(_ prefill: Bool, _ dr
     let prompt: [Int32] = [6, 5, 4]
     let want = reference(prompt, 6)
     try speculation.prefill(Array(prompt.dropLast()))
-    #expect(try speculation.step(4, drafts: Array(want[0..<3]), limit: 2) == Array(want[0..<2]))
+    #expect(try speculation.step(4, drafts: Array(want[0..<3])) == [want[0]])    // the prompt's last token alone
+    #expect(try speculation.step(want[0], drafts: Array(want[1..<4]), limit: 2) == Array(want[1..<3]))
     #expect(speculation.session.stats.draftedTokens == 1)
-    #expect(throws: SolitonError.self) { _ = try speculation.step(want[1], drafts: [want[2]], limit: 0) }
-    #expect(try speculation.step(want[1], drafts: [want[2], 0]) == [want[2], want[3]])   // the second draft rejected
+    #expect(throws: SolitonError.self) { _ = try speculation.step(want[2], drafts: [want[3]], limit: 0) }
+    #expect(try speculation.step(want[2], drafts: [want[3], 0]) == [want[3], want[4]])   // the second draft rejected
     let stats = speculation.session.stats, replay = speculation.replay, position = speculation.session.position
-    #expect(!replay.isEmpty)
-    #expect(throws: SolitonError.capacity("the KV cache holds 64 positions; 60 more at position 6 would overflow it")) {
+    #expect(!replay.isEmpty && position == 7)
+    #expect(throws: SolitonError.capacity("the KV cache holds 64 positions; 60 more at position 7 would overflow it")) {
         try speculation.prefill([Int32](repeating: 1, count: 60))
     }
     #expect(speculation.replay == replay && speculation.session.position == position)
     #expect(speculation.session.stats == stats)                             // nothing replayed, restored or run
-    #expect(try speculation.generate([want[3], 7, 8], maxTokens: 5) == reference(prompt + Array(want[0..<4]) + [7, 8], 5))
+    #expect(try speculation.generate([want[4], 7, 8], maxTokens: 5) == reference(prompt + Array(want[0..<5]) + [7, 8], 5))
 }
 
 @Test func aSnapshotPutsBackTheStatesButNotTheKVCaches() throws {
@@ -601,31 +607,32 @@ func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: 
     var logits: UnsafePointer<Float>?, count = 0, token: Int32 = 0
     #expect(soliton_logits(s, &logits, &count) == SOLITON_E_INVALID && lastError().contains("no speculative step"))
     #expect(soliton_decode(s, 8) == SOLITON_E_INVALID && lastError().contains("steps by soliton_speculate"))
-    let want = reference(prompt, 5)
-    let drafts: [Int32] = [want[0], want[1], Int32((Int(want[2]) + 1) % vocab)]
-    #expect(soliton_speculate(s, 8, drafts, 3, &out, 0, &n) == SOLITON_E_INVALID && lastError().contains("room for 0"))
-    #expect(soliton_speculate(s, 8, drafts, 3, nil, 4, &n) == SOLITON_E_INVALID)
+    let want = reference(prompt, 6)
+    #expect(soliton_speculate(s, 8, [7], 1, &out, 0, &n) == SOLITON_E_INVALID && lastError().contains("room for 0"))
+    #expect(soliton_speculate(s, 8, [7], 1, nil, 4, &n) == SOLITON_E_INVALID)
     #expect(soliton_speculate(s, 8, nil, 2, &out, 4, &n) == SOLITON_E_INVALID && lastError().contains("no drafts"))
-    #expect(soliton_speculate(s, 8, drafts, 3, &out, 4, &n) == SOLITON_OK, "\(lastError())")
-    #expect(n == 3 && Array(out[0..<3]) == Array(want[0..<3]))
+    #expect(soliton_speculate(s, 8, [7], 1, &out, 4, &n) == SOLITON_OK && n == 1 && out[0] == want[0])  // alone
+    let drafts: [Int32] = [want[1], want[2], Int32((Int(want[3]) + 1) % vocab)]
+    #expect(soliton_speculate(s, want[0], drafts, 3, &out, 4, &n) == SOLITON_OK, "\(lastError())")
+    #expect(n == 3 && Array(out[0..<3]) == Array(want[1..<4]))
     #expect(soliton_logits(s, &logits, &count) == SOLITON_OK && count == 3 * vocab)
     let rows = UnsafeBufferPointer(start: logits, count: count)
-    #expect((0..<3).allSatisfy { r in rows[r * vocab + Int(want[r])] == 1 })
-    #expect(soliton_sample(s, nil, &token) == SOLITON_OK && token == want[2])
+    #expect((0..<3).allSatisfy { r in rows[r * vocab + Int(want[1 + r])] == 1 })
+    #expect(soliton_sample(s, nil, &token) == SOLITON_OK && token == want[3])
     var greedy = soliton_sampling()                            // a draw with parameters: from the last emitted row
     greedy.size = UInt32(MemoryLayout<soliton_sampling>.size)
     token = -1
-    #expect(soliton_sample(s, &greedy, &token) == SOLITON_OK && token == want[2])
+    #expect(soliton_sample(s, &greedy, &token) == SOLITON_OK && token == want[3])
     var stats = soliton_step_stats()
     stats.size = UInt32(MemoryLayout<soliton_step_stats>.size)
     #expect(soliton_stats(s, &stats) == SOLITON_OK)
-    #expect(stats.speculative_steps == 1 && stats.drafted_tokens == 3 && stats.accepted_tokens == 2)
-    #expect(stats.emitted_tokens == 3 && stats.snapshots == 1 && stats.position == 6)
-    #expect(soliton_speculate(s, want[2], [want[3]], 1, &out, 4, &n) == SOLITON_OK && n == 2)
-    #expect(Array(out[0..<2]) == Array(want[3..<5]))
+    #expect(stats.speculative_steps == 2 && stats.drafted_tokens == 3 && stats.accepted_tokens == 2)
+    #expect(stats.emitted_tokens == 4 && stats.snapshots == 1 && stats.position == 7)
+    #expect(soliton_speculate(s, want[3], [want[4]], 1, &out, 4, &n) == SOLITON_OK && n == 2)
+    #expect(Array(out[0..<2]) == Array(want[4..<6]))
     #expect(soliton_logits(s, &logits, &count) == SOLITON_OK && count == 2 * vocab)    // the rows after the replayed ones
     let replayed = UnsafeBufferPointer(start: logits, count: count)
-    #expect((0..<2).allSatisfy { r in replayed[r * vocab + Int(want[3 + r])] == 1 })
+    #expect((0..<2).allSatisfy { r in replayed[r * vocab + Int(want[4 + r])] == 1 })
     #expect(soliton_stats(s, &stats) == SOLITON_OK && stats.restores == 1 && stats.replayed_rows == 3)
     #expect(soliton_reset(s) == SOLITON_OK && soliton_stats(s, &stats) == SOLITON_OK && stats.position == 0)
 }

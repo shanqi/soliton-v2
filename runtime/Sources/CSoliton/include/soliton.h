@@ -188,9 +188,10 @@ soliton_status soliton_decode(soliton_session* s, int32_t token);
  * emits no more than that. The position advances past `token` and the accepted drafts; the last emitted token is the
  * next step's `token`. The drafts are the bundle drafter's (`drafts` NULL, `n_drafts` 0) or, with
  * SOLITON_DRAFTER_CALLER, the caller's: the step verifies as many as its depth, its call's rows (after any it replays,
- * rollback (iii)), the KV capacity and `max_tokens` - 1 allow. With SOLITON_RESIDENT_VERIFY_DECODE a prompt's last
- * token goes through decode, and that step verifies no draft. Refused on an autoregressive session. A step that fails
- * leaves the session part-way: reset it. */
+ * rollback (iii)), the KV capacity and `max_tokens` - 1 allow. A prompt's last token's step (the first after a
+ * prefill, a reset or the session's creation) verifies no draft: the token goes through verify with one live row
+ * (ADR-047), or through decode with SOLITON_RESIDENT_VERIFY_DECODE. Refused on an autoregressive session. A step that
+ * fails leaves the session part-way: reset it. */
 soliton_status soliton_speculate(soliton_session* s, int32_t token, const int32_t* drafts, size_t n_drafts,
                                  int32_t* out_tokens, size_t max_tokens, size_t* out_n);
 

@@ -264,8 +264,9 @@ def test_verifying_a_bundle_holds_a_chunk_at_a_time_not_the_bundle(lib, tiny, tm
 def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(lib, speculating):  # noqa: F811
     """With the bundle's MTP drafter, with plain decode's own continuation as the caller's drafts, and with none: each
     step emits the drafts the verifier accepted and its token after them, each the argmax of the logits row it was
-    chosen from; offered plain decode's own continuation, a step that does not part from it accepts every draft; the
-    stats count them; a reset, or a second session, repeats the stream bit for bit."""
+    chosen from; a prompt's last token goes through verify alone (ADR-047); offered plain decode's own continuation,
+    every later step that does not part from it accepts every draft; the stats count them; a reset, or a second
+    session, repeats the stream bit for bit."""
     path, _ = speculating
     with binding.open(path, units="cpu_only") as bundle:
         with bundle.session() as session:
@@ -283,7 +284,9 @@ def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(
                         if given is not None:
                             assert emitted[:-1] == given[:len(emitted) - 1]
                         k = len(tokens)
-                        if given and tokens == plain[:k] and emitted == plain[k:k + len(emitted)]:
+                        if k == 0:
+                            assert len(emitted) == 1                   # the prompt's last token: one live row
+                        elif given and tokens == plain[:k] and emitted == plain[k:k + len(emitted)]:
                             assert len(emitted) == 4, (k, emitted)     # every one of the 3 drafts accepted
                         assert [int(np.argmax(r)) for r in logits] == emitted
                         tokens, rows, token, steps = tokens + emitted, rows + list(logits), emitted[-1], steps + 1
@@ -307,12 +310,14 @@ def test_rows_a_step_rejected_leave_nothing_behind(lib, speculating):  # noqa: F
     with binding.open(path, units="cpu_only") as bundle:
         with bundle.session(driver="speculative", drafter="caller") as probe:
             probe.prefill(prompt[:-1])
-            seen = probe.speculate(prompt[-1], [7])            # the verifier's token after 7 (or after the prompt)
+            head = probe.speculate(prompt[-1])                   # the prompt's last token, alone
+            seen = probe.speculate(head[-1], [7])                # the verifier's token after 7 (or instead of it)
         runs = []
         for wrong in ((seen[-1] + 1) % 1024, (seen[-1] + 513) % 1024):
             with bundle.session(driver="speculative", drafter="caller") as session:
                 session.prefill(prompt[:-1])
-                first = session.speculate(prompt[-1], [7, wrong])
+                assert session.speculate(prompt[-1]) == head
+                first = session.speculate(head[-1], [7, wrong])
                 stats = session.stats()
                 assert stats["accepted_tokens"] < 2 and stats["snapshots"] == 1
                 second, logits = session.speculate(first[-1], [11, 12], logits=True)

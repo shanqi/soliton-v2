@@ -479,9 +479,10 @@ public final class Speculation {
     /// One step from `token`, the token at the session's position: the drafts (the drafter's, or `given`, the caller's:
     /// as many as the step can verify, at most the depth and `limit` − 1) verified in one call after the rows to
     /// replay; returns the drafts accepted and the verifier's greedy choice after them, at most `limit` tokens, and
-    /// advances the position past `token` and the accepted drafts. A prompt's last token, when the decode program is
-    /// resident, goes through decode, and its step verifies no draft. A step that fails leaves the session part-way:
-    /// reset it.
+    /// advances the position past `token` and the accepted drafts. A prompt's last token's step (the first after a
+    /// prefill, a reset or the session's start) verifies no draft: the token goes through verify with one live row,
+    /// as ADR-047 decides, or through decode when the decode program is resident. A step that fails leaves the session
+    /// part-way: reset it.
     public func step(_ token: Int32, drafts given: [Int32]? = nil, limit: Int = .max) throws -> [Int32] {
         lock.lock()
         defer { lock.unlock() }
@@ -511,10 +512,11 @@ public final class Speculation {
             session.stats.emittedTokens += 1
             return [next]
         }
+        let first = fresh                               // a prompt's last token: one live row (ADR-047)
         fresh = false
         let off = replay.count
         let room = (session.capacity ?? Int.max) - p - 1
-        let count = max(0, min(depth, rows - 1 - off, room, limit - 1))
+        let count = first ? 0 : max(0, min(depth, rows - 1 - off, room, limit - 1))
         var drafts: [Int32]
         if let drafter {
             let t0 = Clock.now()
