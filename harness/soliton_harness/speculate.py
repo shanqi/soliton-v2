@@ -100,10 +100,10 @@ def record(bundle_path, prompts, drafters, tokens, *, prompt_set=None, stop_at_e
             if any(d != "mtp" for d in drafters):
                 with b.session(driver="autoregressive") as s:
                     room = (bundle.capacity - len(ids) + 1) if bundle.capacity is not None else tokens + OFFERED
-                    plain = s.generate(ids, min(tokens + OFFERED, room), stop=stop)[0]
+                    plain = s.generate(ids, min(tokens + OFFERED, room), stop=stop, keep_logits=False)[0]
             for d in drafters:
                 with b.session(driver="speculative", drafter="bundle" if d == "mtp" else "caller", depth=depth) as s:
-                    out = s.generate(ids, tokens, stop=stop,
+                    out = s.generate(ids, tokens, stop=stop, keep_logits=False,
                                      drafts=None if d == "mtp" else drafts_for(d, plain, bundle.vocab))[0]
                     stats = s.stats()
                 documents[d]["streams"].append({"prompt_id": pid, "prompt_tokens": list(ids), "tokens": out})

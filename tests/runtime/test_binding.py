@@ -299,6 +299,10 @@ def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(
                 assert runs[0][0] == runs[1][0] and same(runs[0][1], runs[1][1])
             with bundle.session(driver="speculative", drafter=drafter) as other:
                 assert other.generate(PROMPT, 24, drafts=drafts)[0] == runs[0][0][:24]
+            with bundle.session(driver="speculative", drafter=drafter) as other:          # no logits copied out
+                assert other.generate(PROMPT, 24, drafts=drafts, keep_logits=False) == (runs[0][0][:24], [])
+        with bundle.session() as session:
+            assert session.generate(PROMPT, 40, keep_logits=False) == (plain, [])
 
 
 def test_rows_a_step_rejected_leave_nothing_behind(lib, speculating):  # noqa: F811

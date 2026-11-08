@@ -225,25 +225,31 @@ class Session:
     def position(self):
         return self.stats()["position"]
 
-    def generate(self, prompt, max_tokens, stop=(), drafts=None):
+    def generate(self, prompt, max_tokens, stop=(), drafts=None, keep_logits=True):
         """The prompt prefilled but its last token, which decode (or, speculative, each step) takes and continues
-        from: ([tokens], [logits]), up to `max_tokens` tokens or a token of `stop`, kept last. A speculative session's
-        drafts are its bundle drafter's or, for a caller's drafter, `drafts(tokens so far)`'s, and no step emits past
-        `max_tokens`; a step that emits a token of `stop` may have accepted drafts after it, which the states hold."""
+        from: ([tokens], [logits]), up to `max_tokens` tokens or a token of `stop`, kept last; without `keep_logits`
+        the logits are not copied out (an empty list). A speculative session's drafts are its bundle drafter's or, for a
+        caller's drafter, `drafts(tokens so far)`'s, and no step emits past `max_tokens`; a step that emits a token of
+        `stop` may have accepted drafts after it, which the states hold."""
         if not prompt:
             raise SolitonError(1, "an empty prompt")
         self.prefill(list(prompt[:-1]))
         token, tokens, logits = prompt[-1], [], []
         while len(tokens) < max_tokens:
             if self.driver == "speculative":
-                emitted, rows = self.speculate(token, drafts(tokens) if drafts else None, logits=True,
-                                               max_tokens=max_tokens - len(tokens))
-            else:
+                out = self.speculate(token, drafts(tokens) if drafts else None, logits=keep_logits,
+                                     max_tokens=max_tokens - len(tokens))
+                emitted, rows = out if keep_logits else (out, [None] * len(out))
+            elif keep_logits:
                 row, emitted = self.decode(token)
                 emitted, rows = [emitted], [row]
+            else:
+                _check(self.lib, self.lib.soliton_decode(self.handle, int(token)))
+                emitted, rows = [self.sample()], [None]
             for t, row in zip(emitted, rows, strict=True):
                 tokens.append(t)
-                logits.append(row)
+                if keep_logits:
+                    logits.append(row)
                 if t in stop or len(tokens) == max_tokens:
                     return tokens, logits
             token = emitted[-1]
