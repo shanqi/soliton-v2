@@ -280,12 +280,13 @@ def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(
                     token, tokens, rows, steps = PROMPT[-1], [], [], 0
                     while len(tokens) < 24:
                         given = drafts(tokens) if drafts else None
+                        drafted = session.stats()["drafted_tokens"]
                         emitted, logits = session.speculate(token, given, logits=True)
                         if given is not None:
                             assert emitted[:-1] == given[:len(emitted) - 1]
                         k = len(tokens)
-                        if k == 0:
-                            assert len(emitted) == 1                   # the prompt's last token: one live row
+                        if k == 0:                                     # the prompt's last token: one live row
+                            assert len(emitted) == 1 and session.stats()["drafted_tokens"] == drafted
                         elif given and tokens == plain[:k] and emitted == plain[k:k + len(emitted)]:
                             assert len(emitted) == 4, (k, emitted)     # every one of the 3 drafts accepted
                         assert [int(np.argmax(r)) for r in logits] == emitted
@@ -299,10 +300,32 @@ def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(
                 assert runs[0][0] == runs[1][0] and same(runs[0][1], runs[1][1])
             with bundle.session(driver="speculative", drafter=drafter) as other:
                 assert other.generate(PROMPT, 24, drafts=drafts)[0] == runs[0][0][:24]
-            with bundle.session(driver="speculative", drafter=drafter) as other:          # no logits copied out
-                assert other.generate(PROMPT, 24, drafts=drafts, keep_logits=False) == (runs[0][0][:24], [])
+
+
+def test_generate_without_logits_copies_none_out(lib, speculating, monkeypatch):  # noqa: F811
+    """`generate(keep_logits=False)` gives the tokens `generate` gives and no logits, for plain decode and for
+    speculative sessions with either drafter, and never copies a row of logits out of the runtime."""
+    path, _ = speculating
+    with binding.open(path, units="cpu_only") as bundle:
         with bundle.session() as session:
-            assert session.generate(PROMPT, 40, keep_logits=False) == (plain, [])
+            plain, _ = session.generate(PROMPT, 24)
+
+        def offered(tokens):
+            return plain[len(tokens):len(tokens) + 3]
+        with bundle.session(driver="speculative", drafter="bundle") as session:
+            mtp, _ = session.generate(PROMPT, 24)
+        with bundle.session(driver="speculative", drafter="caller") as session:
+            caller, _ = session.generate(PROMPT, 24, drafts=offered)
+
+        def refuse(self):
+            raise AssertionError("a row of logits copied out")
+        monkeypatch.setattr(binding.Session, "logits", refuse)
+        with bundle.session() as session:
+            assert session.generate(PROMPT, 24, keep_logits=False) == (plain, [])
+        with bundle.session(driver="speculative", drafter="bundle") as session:
+            assert session.generate(PROMPT, 24, keep_logits=False) == (mtp, [])
+        with bundle.session(driver="speculative", drafter="caller") as session:
+            assert session.generate(PROMPT, 24, drafts=offered, keep_logits=False) == (caller, [])
 
 
 def test_rows_a_step_rejected_leave_nothing_behind(lib, speculating):  # noqa: F811
