@@ -2,9 +2,13 @@
 author stage refuses with the guard's name. Each failing config is one mlx-lm would build into another model. The
 same for the mtp component's drafter checkpoints (mtp.py), whose guards see the main checkpoint's config too: each
 failing drafter is one that is not the main model's head, or one the head's definition would not load."""
+import copy
+
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from mlx.utils import tree_flatten
+from mlx_lm.models import qwen3_5
 
 from soliton import authoring
 from soliton.authoring import Checkpoint
@@ -27,17 +31,21 @@ FAILING = {
     "resolves-to-qwen3-5": lambda c: c.update(model_type="qwen3_5_moe"),
     "layer-types-match-interval": lambda c: text(c)["layer_types"].reverse(),
     "both-layer-kinds": lambda c: text(c).update(num_hidden_layers=3, layer_types=["linear_attention"] * 3),
+    "linear-heads-grouped": lambda c: text(c).update(linear_num_value_heads=5),
     "output-gate-swish": lambda c: text(c).update(output_gate_type="sigmoid"),
     "hidden-act-silu": lambda c: text(c).update(hidden_act="gelu"),
     "dense-mlp": lambda c: text(c).update(num_experts=8, num_experts_per_tok=2),
     "rope-supported": lambda c: text(c)["rope_parameters"].update(rope_type="yarn", factor=4.0),
     "quantization-understood": lambda c: c["quantization"].update(bits=3),
+    "head-matches-tying": (None, lambda t: [t.pop(k) for k in list(t) if k.startswith("language_model.lm_head.")]),
     "components-match-config": lambda c: c.update(audio_config={"hidden_size": 128}),
     "outer-copies-agree": lambda c: c.update(tie_word_embeddings=True),
     "config-keys-accounted": lambda c: text(c).update(sliding_window=4096),
 }
 MORE_FAILING = [
     ("both-layer-kinds", lambda c: text(c).update(full_attention_interval=1, layer_types=["full_attention"] * 4)),
+    ("linear-heads-grouped", lambda c: text(c).update(linear_num_value_heads=1)),
+    ("linear-heads-grouped", lambda c: text(c).update(linear_num_key_heads=4, linear_num_value_heads=6)),
     ("output-gate-swish", lambda c: text(c).update(attn_output_gate=False)),
     ("rope-supported", lambda c: text(c).update(rope_parameters=None, rope_scaling={"type": "yarn", "factor": 4})),
     ("rope-supported", lambda c: text(c).update(rope_parameters={"rope_type": "default"}, rope_theta=1e7)),
@@ -54,7 +62,28 @@ MORE_FAILING = [
     ("outer-copies-agree", lambda c: c.update(hidden_size=999)),
     ("config-keys-accounted", lambda c: c.update(sliding_window=4096)),
     ("config-keys-accounted", lambda c: flat(c) or c.update(head_bias=True)),
+    ("head-matches-tying", (None, lambda t: [t.pop(k) for k in list(t) if ".embed_tokens." in k])),
+    ("head-matches-tying", (lambda c: [x.update(tie_word_embeddings=True) for x in (c, text(c))],
+                            lambda t: [t.pop(k) for k in list(t) if ".embed_tokens." in k])),
+    ("head-matches-tying", (lambda c: [x.update(tie_word_embeddings=True) for x in (c, text(c))],
+                            lambda t: t.update({"lm_head.weight": ("BF16", (1024, 256))}))),
+    ("head-matches-tying", (lambda c: [x.update(tie_word_embeddings=True) for x in (c, text(c))],
+                            lambda t: t.update({"language_model.lm_head.weight": ("BF16", (1024, 256))}))),
 ]
+
+
+def model_tensors(config):
+    """The tensors' headers of a checkpoint of `config` as mlx-lm saves it: its model, quantized as the config says,
+    built lazily (nothing is evaluated)."""
+    model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(copy.deepcopy(config)))
+    if q := config.get("quantization"):
+        nn.quantize(model, group_size=q["group_size"], bits=q["bits"])
+    return {k: ("U32" if v.dtype == mx.uint32 else "BF16", tuple(v.shape)) for k, v in tree_flatten(model.parameters())}
+
+
+def split(change):
+    """A failing case's (change to the config, change to the checkpoint's tensors or None)."""
+    return change if isinstance(change, tuple) else (change, None)
 
 
 def passed(config, checkpoint=None):
@@ -96,9 +125,30 @@ def test_every_guard_has_a_failing_config():
 
 @pytest.mark.parametrize("guard, change", [*FAILING.items(), *MORE_FAILING])
 def test_a_failing_config_is_refused_by_its_guard(guard, change):
+    """Each failing config (with the tiny model's tensors when a case changes them) is refused by its guard."""
+    config, (configure, edit) = tiny(), split(change)
+    if configure:
+        configure(config)
+    checkpoint = None
+    if edit:
+        tensors = model_tensors(config)
+        edit(tensors)
+        checkpoint = Checkpoint(frozenset({"config.json", "model.safetensors"}), tensors)
+    assert guard in refused(config, checkpoint)
+
+
+@pytest.mark.parametrize("change", [
+    lambda c: None,
+    lambda c: [x.update(tie_word_embeddings=True) for x in (c, text(c))],
+    lambda c: text(c).update(linear_num_key_heads=2, linear_num_value_heads=4),
+], ids=["untied", "tied", "two-value-heads-per-key-head"])
+def test_the_tiny_model_s_own_tensors_pass_every_guard(change):
+    """With the tensors mlx-lm's model holds: untied, with its own LM head; tied, without one; and at the 2:1 ratio
+    of Qwen3.5-9B's DeltaNet heads."""
     config = tiny()
     change(config)
-    assert guard in refused(config)
+    checkpoint = Checkpoint(frozenset({"config.json", "model.safetensors"}), model_tensors(config))
+    assert passed(config, checkpoint) == [g.name for g in FAMILY.all_guards()]
 
 
 def test_quantization_files_and_tensors_are_checked():

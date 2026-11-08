@@ -53,12 +53,25 @@ def rows(x):
 
 @pytest.mark.parametrize("mode, rounding, budget", [("exact", None, 1e-5), ("fp16", None, 2e-3),
                                                     ("exact", "declared", 2e-2), ("fp16", "declared", 2e-2)])
-@pytest.mark.parametrize("variant, n", [("", 16), ("", 13), ("/gdn", 13), ("/deep", 16)])
+@pytest.mark.parametrize("variant, n", [("", 16), ("", 13), ("/gdn", 13), ("/deep", 16), ("/ratio2", 13)])
 def test_prefill_then_decode_through_the_lowered_programs(traced, variant, n, mode, rounding, budget):
     """The real rows of the chunk, then each decode step, relative to the largest value. Before the device's precision:
     in `exact` mode with the checkpoint's own weights within 1e-5 (the passes reorder sums only), in fp16 mode within
     P5's budget for its fp16 weights (2e-3). After it, every value rounded to its declared dtype: within the fp16
     budget (2e-2)."""
+    through_the_programs(traced, variant, n, mode, rounding, budget)
+
+
+@pytest.mark.parametrize("mode, rounding, budget", [("exact", None, 1e-5), ("exact", "declared", 2e-2),
+                                                    ("fp16", "declared", 2e-2)])
+def test_eight_periods_through_the_lowered_programs(traced, mode, rounding, budget):
+    """Qwen3.5-9B's eight superblocks at the tiny widths (32 blocks), as above. fp16 weights without the declared
+    rounding are left out: P5's 2e-3 is a budget for a few blocks, and over 32 blocks of random weights their rounding
+    compounds past it (2.8e-3 on the prefill chunk), as the declared rounding's budget allows."""
+    through_the_programs(traced, "/eight", 13, mode, rounding, budget)
+
+
+def through_the_programs(traced, variant, n, mode, rounding, budget):
     prefill, decode = traced["prefill" + variant][0], traced["decode" + variant][0]
     store = traced["store" + variant]
     lower = stage.lower_module if rounding == "declared" else partitioned

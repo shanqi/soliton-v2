@@ -24,8 +24,10 @@ def traced(tmp_path_factory):
     of a head_dim 256 checkpoint as "decode/hd256", "prefill/hd256" (its prefill attention is decomposed), of a
     bfloat16 one, as the real checkpoints are stored, as "decode/bf16", "prefill/bf16", "head/bf16", of one whose
     DeltaNet has one value head per key head and value heads narrower than key heads (dk 32, dv 16) as "…/gdn", of
-    one with two schedule periods (8 blocks) as "…/deep", of one whose LM head is 8-bit in groups of 32 and down
-    projections 8-bit in groups of 128 as "…/mixed", and of one whose LM head is not quantized as "…/densehead". The
+    one with two schedule periods (8 blocks) as "…/deep", of one with eight (32 blocks, Qwen3.5-9B's superblocks) as
+    "…/eight", of one whose DeltaNet has two value heads per key head (Qwen3.5-9B's 2:1) as "…/ratio2", of one whose
+    LM head is 8-bit in groups of 32 and down projections 8-bit in groups of 128 as "…/mixed", and of one whose LM
+    head is not quantized as "…/densehead". The
     base and bfloat16 variants have a drafter checkpoint of their MTP head too, traced as "mtp.prefill", "mtp.extend",
     "mtp.draft", "mtp.head" and "mtp.head_s8" (with the suffix), its MLX model as out["drafter" + suffix]. Each
     module's store is out["store" + suffix]."""
@@ -40,6 +42,9 @@ def traced(tmp_path_factory):
                                       "linear_value_head_dim": 16}, None),
                 (mx.float32, "/deep", {"num_hidden_layers": 8,
                                        "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 2}, None),
+                (mx.float32, "/eight", {"num_hidden_layers": 32,
+                                        "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 8}, None),
+                (mx.float32, "/ratio2", {"linear_num_key_heads": 2, "linear_num_value_heads": 4}, None),
                 (mx.float32, "/mixed", {}, mixed),
                 (mx.float32, "/densehead", {}, lambda path, m: not path.endswith("lm_head") and
                  hasattr(m, "to_quantized")))

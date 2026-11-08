@@ -54,8 +54,14 @@ def test_the_0_8b_spec():
     assert text.dims["rotary_dims"] == 64 and text.dims["linear_value_heads"] == text.dims["linear_key_heads"] == 16
 
 
-def test_the_spec_declares_what_mlx_lm_builds():
+@pytest.mark.parametrize("text", [{}, {"linear_num_key_heads": 2, "linear_num_value_heads": 4},
+                                  {"num_hidden_layers": 32,
+                                   "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 8}],
+                         ids=["tiny", "two-value-heads-per-key-head", "eight-periods"])
+def test_the_spec_declares_what_mlx_lm_builds(text):
+    """The tiny config, and with Qwen3.5-9B's 2:1 DeltaNet heads and its eight superblocks at the tiny widths."""
     config = tiny()
+    config["text_config"].update(text)
     spec = build_spec(config, Checkpoint()).component("text")
     mx.random.seed(0)
     model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(config))
