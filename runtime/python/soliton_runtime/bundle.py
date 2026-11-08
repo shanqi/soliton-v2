@@ -26,7 +26,7 @@ STATE_FIELDS = {"kv": frozenset({"kind", "layers", "shape_per_layer", "dtype", "
 PIPELINE_FIELDS = frozenset({"name", "driver", "components", "host"})
 HOST_FIELDS, ROPE_FIELDS = frozenset({"embedding", "rope"}), frozenset({"partial_dims", "theta"})
 STEP_OPS, STATE_KINDS = frozenset(STEP_FIELDS), frozenset(STATE_FIELDS)
-DRIVERS = frozenset({"autoregressive", "speculative"})   # ABI 2 adds `speculative` (ADR-047)
+DRIVERS = frozenset({"autoregressive", "speculative"})   # ABI 2 adds `speculative` (ADR-048)
 UNHASHED = ("reports/verification.json",)
 CHUNK = 1 << 24
 

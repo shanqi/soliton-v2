@@ -1,6 +1,6 @@
 """The Swift runtime's C ABI (`runtime/Sources/CSoliton/include/soliton.h`) through ctypes, for the harness and its
 checks (11-runtime.md): `open` a bundle, then its sessions prefill and decode token ids; a speculative session (ABI 2,
-ADR-047) steps by `speculate`, which emits the drafts it accepts and the token after them.
+ADR-048) steps by `speculate`, which emits the drafts it accepts and the token after them.
 
 The library is $SOLITON_RUNTIME_LIB, else the most recently built of runtime/.build's release and debug
 `libsoliton.dylib` (`swift build --package-path runtime --product soliton [-c release]`).

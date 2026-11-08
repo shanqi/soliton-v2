@@ -10,7 +10,7 @@
  *   programs of one bundle's sessions run one at a time.
  * - On an error, soliton_last_error() names the step, component, function and model where it arose.
  *
- * ABI 2 (ADR-047) keeps every call of ABI 1 as it was and adds the speculative driver: a session asks for its driver
+ * ABI 2 (ADR-048) keeps every call of ABI 1 as it was and adds the speculative driver: a session asks for its driver
  * by name (`driver`), and a speculative session steps by soliton_speculate. Fields added to an option struct begin past
  * the end of its ABI 1 sizeof (a `reserved` field fills what was its tail padding), so an ABI 1 caller's struct never
  * reaches them. */

@@ -473,7 +473,7 @@ def test_the_drafter_is_a_component_of_its_own_that_no_pipeline_runs(drafted, ca
 
 
 def test_a_speculative_pipeline_names_the_text_and_its_drafter_where_the_text_verifies():
-    """ABI 2's `speculative` pipeline (ADR-047) lists the text first and its drafter after it, and is written only
+    """ABI 2's `speculative` pipeline (ADR-048) lists the text first and its drafter after it, and is written only
     when the text has a verify program and the bundle a drafter component; `chat` runs the text alone as before."""
     rope = {"dims": 64, "base": 1e7}
     chat = {"name": "chat", "driver": "autoregressive", "components": ["text"],

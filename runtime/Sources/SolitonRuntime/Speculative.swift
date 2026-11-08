@@ -249,7 +249,7 @@ final class ProgramDrafter: Drafter {
     }
 }
 
-/// The speculative driver (ADR-042, ADR-047): a greedy session of a component with a verify program, whose steps
+/// The speculative driver (ADR-042, ADR-048): a greedy session of a component with a verify program, whose steps
 /// verify a token and the drafts that follow it in one call of the verify program and emit the drafts its greedy
 /// choices accept and its choice after them. Every token it emits is the verifier's greedy choice given the tokens
 /// before it. A rejected draft is rolled back by step 2.9's mechanism (iii) [E:EXP-0057]: the states other than the KV

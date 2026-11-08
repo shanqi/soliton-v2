@@ -43,7 +43,7 @@ func theReaderRefusesWhatItDoesNotKnow(change: [String: String], message: String
 }
 
 @Test func theReaderTakesABIs2SpeculativeDriver() throws {
-    // ABI 2's driver: a pipeline that names a target component and its drafter (ADR-047)
+    // ABI 2's driver: a pipeline that names a target component and its drafter (ADR-048)
     let change = ["pipelines": #"[{"name": "chat", "driver": "autoregressive"}, "#
                   + #"{"name": "speculative", "driver": "speculative", "components": ["text", "mtp"]}]"#]
     #expect(BundleSchema.refusals(try manifest(change), osVersion: "27.2").isEmpty)

@@ -1,4 +1,4 @@
-"""`soliton speculate`: token streams of the runtime's speculative driver (ADR-042, ADR-047), recorded for the
+"""`soliton speculate`: token streams of the runtime's speculative driver (ADR-042, ADR-048), recorded for the
 speculative exactness oracle (`soliton eval oracles <bundle> --speculative STREAMS --tie-margin M`, ADR-046).
 
 A greedy speculative session of the bundle (the Swift runtime's ABI 2, through soliton_runtime.binding) generates from

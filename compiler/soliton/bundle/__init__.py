@@ -21,7 +21,7 @@ bundle directory.
 - The mtp drafter's programs (`prefill_t<T>`, `extend_t<T>`, `draft_t<T>`) are its component's: the embedding lookup
   makes their token rows (`e`), their hidden rows (`h`) are the driver's to give, and extend and draft end in its
   bare head at their rows and sampling, row by row. Its masks are those of the text's entry points of their rows
-  (`verify`, `decode`). Where the text has a verify program, a `speculative` pipeline (ABI 2's driver, ADR-047)
+  (`verify`, `decode`). Where the text has a verify program, a `speculative` pipeline (ABI 2's driver, ADR-048)
   names the text and its drafter, so that only ABI 2 runtimes read the bundle; and the bundle's fidelity mode leaves
   out every drafter component's encodings (kind `draft` in the spec): a draft's encodings never change the text.
 - A bundle is `degraded` when a function is not planned wholly on the Neural Engine (stage 3's residency oracle) or
@@ -460,7 +460,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
 
 def _pipelines(rope, text_programs, drafters):
     """The manifest's pipelines: `chat`, the text decoded one token a step (`autoregressive`), and, when the text has
-    a verify program and the bundle a drafter component, `speculative` (ABI 2, ADR-047), the text's verify program
+    a verify program and the bundle a drafter component, `speculative` (ABI 2, ADR-048), the text's verify program
     checking the drafter's drafts; a pipeline lists its target first. ABI 1 runtimes refuse the `speculative` driver,
     so a bundle with both is read by ABI 2 runtimes only."""
     host = {"embedding": "host/embedding",

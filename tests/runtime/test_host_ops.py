@@ -135,7 +135,7 @@ def test_the_reader_refuses_what_it_does_not_know(change, message):
 
 
 def test_the_reader_takes_abi_2s_speculative_driver():
-    """ABI 2's driver: a pipeline that names a target component and its drafter (ADR-047)."""
+    """ABI 2's driver: a pipeline that names a target component and its drafter (ADR-048)."""
     pipelines = [{"name": "chat", "driver": "autoregressive"},
                  {"name": "speculative", "driver": "speculative", "components": ["text", "mtp"]}]
     assert bundle.refusals(manifest(pipelines=pipelines), os_version="27.2") == []

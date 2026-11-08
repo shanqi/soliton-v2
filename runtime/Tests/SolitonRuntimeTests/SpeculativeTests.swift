@@ -4,7 +4,7 @@ import Foundation
 @testable import SolitonRuntime
 import Testing
 
-// The speculative driver (ADR-042, ADR-047) on fake functions. The target is a recurrence whose greedy token after
+// The speculative driver (ADR-042, ADR-048) on fake functions. The target is a recurrence whose greedy token after
 // each row is an exact function of every token before it, kept in a state that only rows reaching it change, as a
 // DeltaNet state is; so a rollback that left a rejected row in the states, or replayed the wrong rows, would change
 // the stream. The drafter component is "perfect": from the target's hidden row at q (its state there) and the token

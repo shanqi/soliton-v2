@@ -14,7 +14,8 @@ public final class Runtime {
     /// The step executor's tests replace host ops with their own here (a nil result runs the runtime's op).
     var hostOverride: ((Session, Step, [Tensor]) throws -> [Tensor]?)?
     public let kvBuffers: KVBuffers
-    /// The functions a speculative session holds between its steps (a load-time choice, ADR-047).
+    /// The functions a speculative session holds between its steps: a load-time choice (ADR-048), step 2.9's set by
+    /// default (ADR-047).
     public let residency: SpeculativeResidency
     /// What the runtime's sessions have measured of the two ways to prefill a prompt, by decode program (a KV
     /// capacity's).

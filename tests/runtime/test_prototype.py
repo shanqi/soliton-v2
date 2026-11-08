@@ -101,7 +101,7 @@ def verifying(tmp_path_factory):
 @pytest.fixture(scope="module")
 def speculating(tmp_path_factory):
     """The tiny checkpoint packaged with verify, its `states` variant and the head at eight rows, and its MTP drafter:
-    a `speculative` pipeline names the text and the drafter (ABI 2, ADR-047). The bundle and its workspace."""
+    a `speculative` pipeline names the text and the drafter (ABI 2, ADR-048). The bundle and its workspace."""
     path, work, _ = packaged(tmp_path_factory.mktemp("speculating"), verify=True, drafter=True)
     return path, work
 
