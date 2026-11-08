@@ -64,25 +64,34 @@ def test_each_drafters_streams_are_a_file_the_oracle_reads(speculating, recorded
 
 
 def test_the_oracle_judges_the_recorded_streams(speculating, recorded, tmp_path):
-    """Plain decode, which the oracle runs itself, against each recorded stream: under a margin far above fp16's
-    resolution at the tiny model's logits (its largest is about 2) every stream passes; at a margin of 0 only streams
-    identical to plain decode pass, and every divergence is reported with its gap, at least 0."""
+    """Plain decode, which the oracle runs itself, against each recorded stream: at a margin of 0 only streams identical
+    to plain decode pass, and every divergence is reported with its gap; just above the largest gap every stream passes
+    as identical or a tie, and at that gap the stream that has it fails."""
     documents, _ = recorded
     bundle = runner.Bundle.read(speculating)
     with runner.Runner(bundle, "swift", "cpu_only") as run:
         for name, document in documents.items():
             path = tmp_path / f"{name}.json"
             path.write_text(json.dumps(document))
-            for margin in (0.0, 1.0):
+
+            def judge(margin, path=path):
                 prepared = oracle.prepare(bundle, path, "cpu_only", margin, prompts=oracle.GIVEN, tokens=16)
-                found, samples = oracle.oracle(run, bundle, prepared, margin, log=lambda _: None)
-                for row in samples["streams"]:
-                    assert row["verdict"] in ("identical", "tie", "above_margin"), row
-                    assert row["verdict"] == "identical" or row["gap"] >= 0
-                if margin == 1.0:
-                    assert found["passed"], found["detail"]
-                else:
-                    assert found["passed"] == all(r["verdict"] == "identical" for r in samples["streams"])
+                return oracle.oracle(run, bundle, prepared, margin, log=lambda _: None)
+
+            found, samples = judge(0.0)
+            rows = samples["streams"]
+            assert all(r["verdict"] in ("identical", "above_margin") for r in rows), rows
+            assert found["passed"] == all(r["verdict"] == "identical" for r in rows)
+            gaps = [r["gap"] for r in rows if r["gap"] is not None]
+            if not gaps:
+                continue
+            largest = max(gaps)
+            found, samples = judge(float(np.nextafter(largest, np.inf)))
+            assert found["passed"], found["detail"]
+            assert {r["verdict"] for r in samples["streams"]} <= {"identical", "tie"}
+            found, samples = judge(largest)
+            assert not found["passed"] and any(r["verdict"] == "above_margin" and r["gap"] == largest
+                                               for r in samples["streams"])
 
 
 class Tokenizer:

@@ -97,13 +97,16 @@ final class RowLoader: FunctionLoader, @unchecked Sendable {
     }
 }
 
-/// The target's rows: the recurrence from the state, each row's greedy token, one-hot logits and its state as its
-/// hidden row; the state left at the last live row.
+/// The target's rows: the recurrence from the state, each row's greedy token, one-hot logits, and its hidden row (its
+/// state, then its position); the state left at the last live row. A second state counts the tokens the states hold,
+/// and every call must start at that position: a call at the wrong position, or on states a rollback left wrong,
+/// fails here.
 func targetBody(capacity: Int) -> RowFunction.Body {
     { inputs, state, outputs, rows in
-        let tokens = inputs["tokens"]!, s0 = Int(state!.values["s"] ?? 0)
-        if let p = inputs["position"] { #expect(Int(p.ints()[0]) + rows <= capacity, "a call past the KV capacity") }
-        var s = s0
+        let tokens = inputs["tokens"]!, at = Int(inputs["position"]!.ints()[0])
+        #expect(at + rows <= capacity, "a call past the KV capacity")
+        var s = Int(state!.values["s"] ?? 0), n = Int(state!.values["n"] ?? 0)
+        #expect(at == n, "a call at position \(at) on states that hold \(n) tokens")
         let width = tokens.count
         for i in 0..<rows {
             s = mix(s, tokens.ints()[i])
@@ -111,23 +114,31 @@ func targetBody(capacity: Int) -> RowFunction.Body {
             if let l = outputs["logits"] { for v in 0..<vocab { l.floats()[i * vocab + v] = v == s % vocab ? 1 : 0 } }
             if let h = outputs["hidden_out"] {
                 HostOps.store(h, i, Float(s))
-                HostOps.store(h, width + i, Float(i))
+                HostOps.store(h, width + i, Float(at + i))
             }
         }
         state!.values["s"] = Float(s)
+        state!.values["n"] = Float(n + rows)
     }
 }
 
-/// The perfect drafter's rows: from the hidden row (a state) and the token, the target's next state and token.
-func drafterBody() -> RowFunction.Body { { inputs, _, outputs, rows in
+/// The perfect drafter's rows: from the hidden row (a state) and the token, the target's next state and token, with its
+/// own position in its hidden row. Each row checks the position its hidden row is at: a pair (extend, prefill) at
+/// drafter position q takes the target's row at q, a draft step at q its own row at q − 1. With `wrongDrafts`, draft
+/// steps predict another token than the target's, so that steps reject drafts and roll back.
+func drafterBody(wrongDrafts: Bool = false) -> RowFunction.Body { { inputs, _, outputs, rows in
     let tokens = inputs["tokens"]!, h = inputs["hidden"]!, width = tokens.count
+    let at = Int(inputs["position"]!.ints()[0]), draft = inputs["lengths"] == nil
     for i in 0..<rows {
+        let source = Int(h.float(at: width + i))
+        #expect(source == (draft ? at - 1 : at + i), "the drafter's row at \(at + i) read the hidden row at \(source)")
         let s = mix(Int(h.float(at: i)), tokens.ints()[i])
-        outputs["next"]?.ints()[i] = Int32(s % vocab)
-        if let l = outputs["logits"] { for v in 0..<vocab { l.floats()[i * vocab + v] = v == s % vocab ? 1 : 0 } }
+        let next = draft && wrongDrafts ? (s + 1) % vocab : s % vocab
+        outputs["next"]?.ints()[i] = Int32(next)
+        if let l = outputs["logits"] { for v in 0..<vocab { l.floats()[i * vocab + v] = v == next ? 1 : 0 } }
         if let o = outputs["hidden_out"] {
             HostOps.store(o, i, Float(s))
-            HostOps.store(o, width + i, Float(0))
+            HostOps.store(o, width + i, Float(at + i))
         }
     }
 } }
@@ -150,7 +161,8 @@ func spec(_ key: String, load: FunctionSpec.Load = .eager, rows: Int, state: Boo
     }
     return FunctionSpec(key: key, package: "components/x/\(package).mlpackage", name: name, displayName: nil, load: load,
                         inputs: ins, outputs: outs,
-                        states: state ? [TensorPort(name: "s", shape: [1], dtype: "fp32")] : [], plannedResidency: [:])
+                        states: state ? ["s", "n"].map { TensorPort(name: $0, shape: [1], dtype: "fp32") } : [],
+                        plannedResidency: [:])
 }
 
 func program(_ function: String, rows: Int, inputs: [(String, String)], states: [String] = [], head: Bool = true)
@@ -164,12 +176,14 @@ func program(_ function: String, rows: Int, inputs: [(String, String)], states: 
 /// A fake bundle at KV capacity `capacity`: the target's verify (8 rows), prefill (4 rows, on demand) and decode
 /// programs, and the drafter's extend (8), draft (1) and, with `drafterPrefill`, prefill (4) programs.
 func speculativeRuntime(capacity: Int = 64, prefill: Bool = true, drafterPrefill: Bool = true,
-                        residency: SpeculativeResidency = .verify) -> (Runtime, RowLoader) {
+                        residency: SpeculativeResidency = .verify, wrongDrafts: Bool = false) -> (Runtime, RowLoader) {
     let t = "_t\(capacity)"
     let kv = StateSpec(kind: "kv", layers: [0], shapePerLayer: [1, nil], dtype: "fp16", names: ["kv"],
                        buckets: [capacity], pattern: "readonly_io")
     let recurrent = StateSpec(kind: "recurrent", layers: [0], shapePerLayer: [1], dtype: "fp32", names: ["s"],
                               buckets: [], pattern: nil)
+    let count = StateSpec(kind: "conv", layers: [0], shapePerLayer: [1], dtype: "fp32", names: ["n"], buckets: [],
+                          pattern: nil)
     let rows = ["verify": 8, "prefill": 4, "decode": 1]
     var functions: [String: FunctionSpec] = [:], programs: [String: [Step]] = [:], bodies: [String: RowFunction.Body] = [:]
     for (entry, s) in rows where entry != "prefill" || prefill {
@@ -178,21 +192,21 @@ func speculativeRuntime(capacity: Int = 64, prefill: Bool = true, drafterPrefill
         functions[key] = spec(key, load: entry == "prefill" ? .onDemand : .eager, rows: s, state: true, inputs: inputs,
                               head: entry != "prefill")
         programs["\(entry)\(t)"] = program(key, rows: s, inputs: inputs.map { ($0, $0) } + [("tokens", "tokens")],
-                                           states: ["s[0]"], head: entry != "prefill")
+                                           states: ["s[0]", "n[0]"], head: entry != "prefill")
         bodies[key] = targetBody(capacity: capacity)
     }
     var draftFunctions: [String: FunctionSpec] = [:], draftPrograms: [String: [Step]] = [:]
     for (entry, s) in ["extend": 8, "draft": 1, "prefill": 4] where entry != "prefill" || drafterPrefill {
         let key = "mtp_sb00.\(entry)\(t)"
-        let inputs = entry == "draft" ? ["hidden"] : ["lengths", "hidden"]
+        let inputs = entry == "draft" ? ["position", "hidden"] : ["lengths", "position", "hidden"]
         draftFunctions[key] = spec(key, load: entry == "prefill" ? .onDemand : .eager, rows: s, state: false,
                                    inputs: inputs, head: entry != "prefill")
         draftPrograms["\(entry)\(t)"] = program(key, rows: s, inputs: inputs.map { ($0, $0 == "hidden" ? "h" : $0) }
                                                 + [("tokens", "tokens")], head: entry != "prefill")
-        bodies[key] = drafterBody()
+        bodies[key] = drafterBody(wrongDrafts: wrongDrafts)
     }
     let url = URL(fileURLWithPath: "/nonexistent")
-    let target = BundleManifest(url: url, component: "text", states: [kv, recurrent], functions: functions,
+    let target = BundleManifest(url: url, component: "text", states: [kv, recurrent, count], functions: functions,
                                 programs: programs, drafter: "mtp")
     let loader = RowLoader(bodies)
     let runtime = Runtime(bundle: target, loader: loader, residency: residency)
@@ -216,15 +230,16 @@ struct ScriptedDrafts {
 }
 
 /// `prompt` prefilled but its last token and `n` tokens generated by `speculation`, the caller's drafts from
-/// `drafts` (nil: the bundle's drafter), checking the rollback's invariants after each step.
+/// `drafts` (nil: the bundle's drafter), no step emitting past them, checking the rollback's invariants after each
+/// step.
 func speculate(_ speculation: Speculation, _ prompt: [Int32], _ n: Int, _ drafts: ((_ emitted: [Int32]) -> [Int32])?)
     throws -> [Int32] {
     let base = speculation.session.position
     try speculation.prefill(Array(prompt.dropLast()))
     var token = prompt.last!, out: [Int32] = []
     while out.count < n {
-        let emitted = try speculation.step(token, drafts: drafts?(out))
-        #expect(!emitted.isEmpty && emitted.count <= speculation.depth + 1)
+        let emitted = try speculation.step(token, drafts: drafts?(out), limit: n - out.count)
+        #expect(!emitted.isEmpty && emitted.count <= min(speculation.depth + 1, n - out.count))
         #expect(speculation.replay.count <= 7)
         #expect(speculation.session.position == base + prompt.count - 1 + out.count + emitted.count)
         out += emitted
@@ -241,7 +256,7 @@ func theStreamIsPlainGreedyDecodingWhateverTheCallersDraftsAre(_ right: Double) 
     for _ in 0..<60 {
         let (runtime, _) = speculativeRuntime(prefill: r.uniform() < 0.7)
         let depth = r.int(1..<8)
-        let speculation = try Speculation(session: try runtime.session(), bundleDrafter: false, depth: depth)
+        let speculation = try Speculation(session: try runtime.session(), drafter: .caller, depth: depth)
         let prompt = (0..<r.int(1..<20)).map { _ in Int32(r.int(0..<vocab)) }
         let n = r.int(1..<30)
         var drafter = ScriptedDrafts(stream: Stream(UInt64(r.int(0..<1000))), right: right)
@@ -258,7 +273,7 @@ func theStreamIsPlainGreedyDecodingWhateverTheCallersDraftsAre(_ right: Double) 
     // Each step emits one token; the rows to replay grow by one a step until they fill the verify call beside the
     // token (no draft fits), and that step leaves the states clean.
     let (runtime, _) = speculativeRuntime()
-    let speculation = try Speculation(session: try runtime.session(), bundleDrafter: false, depth: 3)
+    let speculation = try Speculation(session: try runtime.session(), drafter: .caller, depth: 3)
     let prompt: [Int32] = [3, 1, 4, 1, 5]
     try speculation.prefill(Array(prompt.dropLast()))
     var token = prompt.last!, out: [Int32] = [], replays: [Int] = []
@@ -284,7 +299,7 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
     // or extend calls) and from each step's.
     for (length, n) in [(1, 9), (2, 7), (9, 30), (23, 25)] {
         let (runtime, loader) = speculativeRuntime(drafterPrefill: drafterPrefill)
-        let speculation = try Speculation(session: try runtime.session(), bundleDrafter: true)
+        let speculation = try Speculation(session: try runtime.session(), drafter: .bundle)
         let prompt = (0..<length).map { Int32(($0 * 7 + 3) % vocab) }
         #expect(try speculate(speculation, prompt, n, nil) == reference(prompt, n))
         let st = speculation.session.stats
@@ -305,7 +320,7 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
     // A prompt's last token goes through verify with drafts already: the drafter extends the pair (hidden row at
     // L − 2, the token at L − 1) and drafts from it.
     let (runtime, loader) = speculativeRuntime()
-    let speculation = try Speculation(session: try runtime.session(), bundleDrafter: true, depth: 3)
+    let speculation = try Speculation(session: try runtime.session(), drafter: .bundle, depth: 3)
     let prompt: [Int32] = [5, 9, 2, 7]
     try speculation.prefill(Array(prompt.dropLast()))
     let emitted = try speculation.step(prompt.last!)
@@ -319,7 +334,7 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
 
 @Test func aPromptOfOneTokenStepsWithoutDraftsUntilTheDrafterHasARow() throws {
     let (runtime, _) = speculativeRuntime()
-    let speculation = try Speculation(session: try runtime.session(), bundleDrafter: true)
+    let speculation = try Speculation(session: try runtime.session(), drafter: .bundle)
     let first = try speculation.step(11)
     #expect(first == reference([11], 1))
     #expect(speculation.session.stats.draftedTokens == 0)
@@ -331,7 +346,7 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
     // At capacity 64 a prompt of 50 tokens leaves room for 15 tokens, as plain decoding: no call writes past the
     // capacity (the fake target checks), and the step after them is refused before any call.
     let (runtime, loader) = speculativeRuntime()
-    let speculation = try Speculation(session: try runtime.session(), bundleDrafter: true, depth: 7)
+    let speculation = try Speculation(session: try runtime.session(), drafter: .bundle, depth: 7)
     let prompt = (0..<50).map { Int32(($0 * 3 + 1) % vocab) }
     #expect(try speculate(speculation, prompt, 15, nil) == reference(prompt, 15))
     #expect(speculation.session.position == 64)
@@ -344,23 +359,21 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
     // A second turn: the rows a step left to replay go into the states by a call of their own before the prefill,
     // so the stream continues as plain decoding of the whole conversation.
     let (runtime, _) = speculativeRuntime()
-    let speculation = try Speculation(session: try runtime.session(), bundleDrafter: false, depth: 3)
+    let speculation = try Speculation(session: try runtime.session(), drafter: .caller, depth: 3)
     let turn1: [Int32] = [1, 2, 3]
-    let out = try speculate(speculation, turn1, 4) { emitted in
-        let want = reference(turn1, emitted.count + 2)
-        return [want[emitted.count], Int32((Int(want[emitted.count + 1]) + 1) % vocab), 0]
-    }
-    #expect(out == reference(turn1, 4) && speculation.replay.count == 4 && speculation.session.position == 6)
+    let want = reference(turn1, 3)
+    try speculation.prefill(Array(turn1.dropLast()))
+    let out = try speculation.step(3, drafts: [want[0], Int32((Int(want[1]) + 1) % vocab), 0])
+    #expect(out == Array(want[0..<2]) && speculation.replay == [3, want[0]] && speculation.session.position == 4)
     let turn2: [Int32] = [9, 8, 7]
-    let conversation = turn1 + out + turn2
     let next = try speculate(speculation, [out.last!] + turn2, 6) { _ in [] }
-    #expect(next == reference(conversation, 6))
-    #expect(speculation.replay.isEmpty)
+    #expect(next == reference(turn1 + out + turn2, 6))
+    #expect(speculation.replay.isEmpty && speculation.session.stats.restores == 1)
 }
 
 @Test func aResetSessionRepeatsItsStream() throws {
     let (runtime, _) = speculativeRuntime()
-    let speculation = try Speculation(session: try runtime.session(), bundleDrafter: true)
+    let speculation = try Speculation(session: try runtime.session(), drafter: .bundle)
     let prompt: [Int32] = [4, 4, 2, 9, 1, 30, 7, 7, 3, 12, 5]
     let first = try speculate(speculation, prompt, 20, nil)
     try speculation.reset()
@@ -370,14 +383,14 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
 
 @Test func theResidentSetStaysLoadedBetweenStepsAndAPrefillReleasesIt() throws {
     let (runtime, loader) = speculativeRuntime()
-    let speculation = try Speculation(session: try runtime.session(), bundleDrafter: true)
+    let speculation = try Speculation(session: try runtime.session(), drafter: .bundle)
     let drafter = try runtime.drafter()
     try speculation.prepare()
-    #expect(runtime.loaded == ["sb00.verify_t64"])
+    #expect(runtime.loaded == ["sb00.verify_t64", "mtp_sb00.extend_t64", "mtp_sb00.draft_t64"])
     #expect(drafter.loaded == ["mtp_sb00.extend_t64", "mtp_sb00.draft_t64"])
     let prompt = (0..<12).map { Int32($0 + 1) }
     _ = try speculate(speculation, prompt, 10, nil)
-    #expect(runtime.loaded == ["sb00.verify_t64"])
+    #expect(runtime.loaded == ["sb00.verify_t64", "mtp_sb00.extend_t64", "mtp_sb00.draft_t64"])
     #expect(drafter.loaded == ["mtp_sb00.extend_t64", "mtp_sb00.draft_t64"])
     #expect(loader.loads.filter { $0 == "sb00.verify_t64" }.count == 2)            // prepared, then after the prefill
     #expect(loader.loads.filter { $0 == "sb00.prefill_t64" }.count == 1)           // on demand, once a prompt
@@ -386,7 +399,7 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
 
 @Test func withTheDecodeProgramResidentAPromptsLastTokenGoesThroughDecode() throws {
     let (runtime, loader) = speculativeRuntime(residency: .verifyAndDecode)
-    let speculation = try Speculation(session: try runtime.session(), bundleDrafter: true)
+    let speculation = try Speculation(session: try runtime.session(), drafter: .bundle)
     let prompt: [Int32] = [8, 6, 4, 2, 13]
     try speculation.prefill(Array(prompt.dropLast()))
     #expect(try speculation.step(prompt.last!) == reference(prompt, 1))
@@ -395,7 +408,7 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
     while out.count < 12 { out += try speculation.step(out.last!) }
     #expect(Array(out.prefix(12)) == reference(prompt, 12))
     #expect(loader.function("sb00.decode_t64")!.calls.count == 1)
-    #expect(runtime.loaded == ["sb00.verify_t64", "sb00.decode_t64"])
+    #expect(runtime.loaded == ["sb00.verify_t64", "sb00.decode_t64", "mtp_sb00.extend_t64", "mtp_sb00.draft_t64"])
     #expect(speculation.session.stats.acceptedTokens == speculation.session.stats.draftedTokens)
 }
 
@@ -404,31 +417,89 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
     #expect(throws: SolitonError.invalid("the speculative driver runs greedy sessions only (ADR-042); a sampling "
                                          + "session decodes with the autoregressive driver")) {
         _ = try Speculation(session: try runtime.session(sampling: SamplingParams(temperature: 0.7)),
-                            bundleDrafter: false)
+                            drafter: .caller)
     }
     #expect(throws: SolitonError.self) {
-        _ = try Speculation(session: try runtime.session(prefill: .decodeSteps), bundleDrafter: false)
+        _ = try Speculation(session: try runtime.session(prefill: .decodeSteps), drafter: .caller)
     }
     for depth in [-1, 8] {
-        #expect(throws: SolitonError.self) { _ = try Speculation(session: try runtime.session(), bundleDrafter: false,
+        #expect(throws: SolitonError.self) { _ = try Speculation(session: try runtime.session(), drafter: .caller,
                                                                  depth: depth) }
     }
-    #expect(try Speculation(session: try runtime.session(), bundleDrafter: false).depth == 3)
-    let speculation = try Speculation(session: try runtime.session(), bundleDrafter: true)
+    #expect(try Speculation(session: try runtime.session(), drafter: .caller).depth == 3)
+    let speculation = try Speculation(session: try runtime.session(), drafter: .bundle)
     #expect(throws: SolitonError.self) { _ = try speculation.step(1, drafts: [2]) }      // the bundle's drafter drafts
     let bare = BundleManifest(url: URL(fileURLWithPath: "/nonexistent"), component: "text",
                               states: runtime.bundle.states, functions: runtime.bundle.functions,
                               programs: runtime.bundle.programs.filter { !$0.key.hasPrefix("verify") })
     #expect(throws: SolitonError.self) {
-        _ = try Speculation(session: try Runtime(bundle: bare, loader: FakeLoader()).session(), bundleDrafter: false)
+        _ = try Speculation(session: try Runtime(bundle: bare, loader: FakeLoader()).session(), drafter: .caller)
     }
     let undrafted = BundleManifest(url: URL(fileURLWithPath: "/nonexistent"), component: "text",
                                    states: runtime.bundle.states, functions: runtime.bundle.functions,
                                    programs: runtime.bundle.programs)
     #expect(throws: SolitonError.invalid("component text has no drafter: no speculative pipeline of the bundle names "
                                          + "one")) {
-        _ = try Speculation(session: try Runtime(bundle: undrafted, loader: FakeLoader()).session(), bundleDrafter: true)
+        _ = try Speculation(session: try Runtime(bundle: undrafted, loader: FakeLoader()).session(), drafter: .bundle)
     }
+}
+
+@Test(arguments: [(true, true), (true, false), (false, true), (false, false)])
+func theBundlesDrafterIsHandedTheRightRowsThroughRollbacks(_ prefill: Bool, _ drafterPrefill: Bool) throws {
+    // Its draft steps predict wrongly, so steps accept the first draft and reject the next: every later step replays
+    // rows, and the drafter is handed the rows a step accepted after them, which the fake checks by position. Over
+    // multi-turn conversations and every depth the stream is the target's own.
+    for depth in 1...7 {
+        let (runtime, _) = speculativeRuntime(prefill: prefill, drafterPrefill: drafterPrefill, wrongDrafts: true)
+        let speculation = try Speculation(session: try runtime.session(), drafter: .bundle, depth: depth)
+        var conversation: [Int32] = [], position = 0
+        for (turn, length) in [(0, 12), (1, 3), (2, 1)] {
+            let prompt = (0..<length).map { Int32((turn * 13 + $0 * 7 + 1) % vocab) }
+            let out = try speculate(speculation, (conversation.last.map { [$0] } ?? []) + prompt, 9, nil)
+            conversation += prompt + out
+            #expect(Array(conversation.suffix(out.count)) == out)
+            #expect(out == reference(Array(conversation.dropLast(out.count)), out.count), "depth \(depth)")
+            position = speculation.session.position
+        }
+        let st = speculation.session.stats
+        #expect(position > 0 && st.acceptedTokens > 0 && (depth == 1 || st.restores > 0), "\(st)")
+    }
+}
+
+@Test func aSessionThatDoesNotSpeculateReleasesTheDraftersFunctions() throws {
+    // A run, or soliton_prepare, of an autoregressive session on the same bundle releases the drafter's functions, as
+    // it releases the verify set; the speculative session loads both again at its next step.
+    let (runtime, _) = speculativeRuntime()
+    let speculation = try Speculation(session: try runtime.session(), drafter: .bundle)
+    _ = try speculate(speculation, [1, 2, 3, 4, 5], 6, nil)
+    #expect(runtime.loaded == ["sb00.verify_t64", "mtp_sb00.extend_t64", "mtp_sb00.draft_t64"])
+    let plain = try runtime.session()
+    try plain.prepare()
+    #expect(runtime.loaded == ["sb00.decode_t64"])
+    _ = try speculation.step(9)
+    #expect(runtime.loaded == ["sb00.verify_t64", "mtp_sb00.extend_t64", "mtp_sb00.draft_t64"])
+    _ = try plain.decode(3)
+    #expect(runtime.loaded == ["sb00.decode_t64"] && runtime.resident == ["sb00.decode_t64"])
+}
+
+@Test func aStepEmitsNoMoreThanItsLimitAndAPrefillRefusedChangesNothing() throws {
+    let (runtime, _) = speculativeRuntime()
+    let speculation = try Speculation(session: try runtime.session(), drafter: .caller, depth: 3)
+    let prompt: [Int32] = [6, 5, 4]
+    let want = reference(prompt, 6)
+    try speculation.prefill(Array(prompt.dropLast()))
+    #expect(try speculation.step(4, drafts: Array(want[0..<3]), limit: 2) == Array(want[0..<2]))
+    #expect(speculation.session.stats.draftedTokens == 1)
+    #expect(throws: SolitonError.self) { _ = try speculation.step(want[1], drafts: [want[2]], limit: 0) }
+    #expect(try speculation.step(want[1], drafts: [want[2], 0]) == [want[2], want[3]])   // the second draft rejected
+    let stats = speculation.session.stats, replay = speculation.replay, position = speculation.session.position
+    #expect(!replay.isEmpty)
+    #expect(throws: SolitonError.capacity("the KV cache holds 64 positions; 60 more at position 6 would overflow it")) {
+        try speculation.prefill([Int32](repeating: 1, count: 60))
+    }
+    #expect(speculation.replay == replay && speculation.session.position == position)
+    #expect(speculation.session.stats == stats)                             // nothing replayed, restored or run
+    #expect(try speculation.generate([want[3], 7, 8], maxTokens: 5) == reference(prompt + Array(want[0..<4]) + [7, 8], 5))
 }
 
 @Test func aSnapshotPutsBackTheStatesButNotTheKVCaches() throws {
@@ -462,6 +533,21 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
     session.groups[live] = .live(maker: "sb00.verify_t64", state: state)
     try session.restore(empty)
     #expect(session.groups[live] == nil)
+    // a state a function takes as an input, held on the host: put back; one made after the snapshot, zeroed
+    let held = try runtime.session()
+    let n = try held.value("n[0]", [:])
+    n.floats()[0] = 7
+    let taken = StateSnapshot()
+    try held.snapshot(into: taken)
+    n.floats()[0] = 9
+    try held.restore(taken)
+    #expect(n.floats()[0] == 7 && taken.values.keys.sorted() == ["n[0]"])
+    let later = try runtime.session()
+    try later.snapshot(into: taken)
+    let made = try later.value("n[0]", [:])
+    made.floats()[0] = 4
+    try later.restore(taken)
+    #expect(made.floats()[0] == 0)
 }
 
 @Test func runsOfAPaddedLayoutCopyAsWalkingItDoes() throws {
@@ -512,7 +598,7 @@ func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: 
     #expect(soliton_decode(s, 8) == SOLITON_E_INVALID && lastError().contains("steps by soliton_speculate"))
     let want = reference(prompt, 5)
     let drafts: [Int32] = [want[0], want[1], Int32((Int(want[2]) + 1) % vocab)]
-    #expect(soliton_speculate(s, 8, drafts, 3, &out, 3, &n) == SOLITON_E_INVALID && lastError().contains("room for 3"))
+    #expect(soliton_speculate(s, 8, drafts, 3, &out, 0, &n) == SOLITON_E_INVALID && lastError().contains("room for 0"))
     #expect(soliton_speculate(s, 8, drafts, 3, nil, 4, &n) == SOLITON_E_INVALID)
     #expect(soliton_speculate(s, 8, nil, 2, &out, 4, &n) == SOLITON_E_INVALID && lastError().contains("no drafts"))
     #expect(soliton_speculate(s, 8, drafts, 3, &out, 4, &n) == SOLITON_OK, "\(lastError())")
@@ -532,6 +618,9 @@ func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: 
     #expect(stats.emitted_tokens == 3 && stats.snapshots == 1 && stats.position == 6)
     #expect(soliton_speculate(s, want[2], [want[3]], 1, &out, 4, &n) == SOLITON_OK && n == 2)
     #expect(Array(out[0..<2]) == Array(want[3..<5]))
+    #expect(soliton_logits(s, &logits, &count) == SOLITON_OK && count == 2 * vocab)    // the rows after the replayed ones
+    let replayed = UnsafeBufferPointer(start: logits, count: count)
+    #expect((0..<2).allSatisfy { r in replayed[r * vocab + Int(want[3 + r])] == 1 })
     #expect(soliton_stats(s, &stats) == SOLITON_OK && stats.restores == 1 && stats.replayed_rows == 3)
     #expect(soliton_reset(s) == SOLITON_OK && soliton_stats(s, &stats) == SOLITON_OK && stats.position == 0)
 }
@@ -558,8 +647,10 @@ func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: 
     #expect(soliton_speculate(s, 4, nil, 0, &out, 8, &n) == SOLITON_OK && Array(out[0..<n]) == reference([1, 2, 3, 4], n))
     soliton_session_destroy(s)
     soliton_bundle_close(b)
-    var older = soliton_session_opts()                       // an ABI 1 caller's struct: its size ends before `driver`
-    older.size = UInt32(MemoryLayout<soliton_session_opts>.offset(of: \.reserved)!)
+    var older = soliton_session_opts()                       // an ABI 1 caller's struct: sizeof 24, garbage in its padding
+    #expect(MemoryLayout<soliton_session_opts>.offset(of: \.driver) == 24)
+    older.size = 24
+    older.reserved = 0xDEAD_BEEF
     older.driver = 9
     let handle = OpaquePointer(Unmanaged.passRetained(BundleHandle(runtime)).toOpaque())
     var session: OpaquePointer?
@@ -577,6 +668,7 @@ func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: 
         opts.size = UInt32(size)
         opts.compute_units = 1
         opts.resident = value
+        opts.reserved = 0xDEAD_BEEF
         let (status, handle) = open(url, opts)
         guard status == SOLITON_OK else { return nil }
         defer { soliton_bundle_close(handle) }
@@ -585,5 +677,6 @@ func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: 
     #expect(try residency(SOLITON_RESIDENT_VERIFY.rawValue) == .verify)
     #expect(try residency(SOLITON_RESIDENT_VERIFY_DECODE.rawValue) == .verifyAndDecode)
     #expect(try residency(7) == nil && lastError().contains("resident set 7"))
-    #expect(try residency(7, size: MemoryLayout<soliton_open_opts>.offset(of: \.reserved)!) == .verify)   // ABI 1's
+    #expect(MemoryLayout<soliton_open_opts>.offset(of: \.resident) == 40)
+    #expect(try residency(7, size: 40) == .verify)            // ABI 1's sizeof: garbage in its padding is never read
 }

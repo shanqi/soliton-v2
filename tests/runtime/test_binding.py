@@ -264,7 +264,8 @@ def test_verifying_a_bundle_holds_a_chunk_at_a_time_not_the_bundle(lib, tiny, tm
 def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(lib, speculating):  # noqa: F811
     """With the bundle's MTP drafter, with plain decode's own continuation as the caller's drafts, and with none: each
     step emits the drafts the verifier accepted and its token after them, each the argmax of the logits row it was
-    chosen from; the stats count them; a reset, or a second session, repeats the stream bit for bit."""
+    chosen from; offered plain decode's own continuation, a step that does not part from it accepts every draft; the
+    stats count them; a reset, or a second session, repeats the stream bit for bit."""
     path, _ = speculating
     with binding.open(path, units="cpu_only") as bundle:
         with bundle.session() as session:
@@ -281,6 +282,9 @@ def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(
                         emitted, logits = session.speculate(token, given, logits=True)
                         if given is not None:
                             assert emitted[:-1] == given[:len(emitted) - 1]
+                        k = len(tokens)
+                        if given and tokens == plain[:k] and emitted == plain[k:k + len(emitted)]:
+                            assert len(emitted) == 4, (k, emitted)     # every one of the 3 drafts accepted
                         assert [int(np.argmax(r)) for r in logits] == emitted
                         tokens, rows, token, steps = tokens + emitted, rows + list(logits), emitted[-1], steps + 1
                     stats = session.stats()
@@ -350,7 +354,7 @@ def test_the_c_abi_refuses_a_driver_what_it_cannot_run(lib, speculating, verifyi
         with bundle.session(driver="speculative") as session:
             with pytest.raises(binding.SolitonError, match="steps by soliton_speculate") as e:
                 session.decode(5)
-            with pytest.raises(binding.SolitonError, match="its bundle drafter's"):
+            with pytest.raises(binding.SolitonError, match="drafts are its drafter's"):
                 session.speculate(5, [6])
             with pytest.raises(binding.SolitonError, match="no speculative step yet"):
                 session.logits()
@@ -367,3 +371,21 @@ def test_the_c_abi_refuses_a_driver_what_it_cannot_run(lib, speculating, verifyi
     for path in (drafted[0], tiny[0]):
         with binding.open(path, units="cpu_only") as bundle, pytest.raises(binding.SolitonError, match="no verify"):
             bundle.session(driver="speculative", drafter="caller")
+
+
+def test_with_the_decode_program_resident_a_prompts_last_token_goes_through_decode(lib, speculating):  # noqa: F811
+    """`resident="verify_decode"`: a speculative session's first step after a prefill is plain decode's own step
+    (its logits bit for bit, no draft verified, the caller's ignored); its later steps verify drafts."""
+    path, _ = speculating
+    with binding.open(path, units="cpu_only", resident="verify_decode") as bundle:
+        with bundle.session() as session:
+            plain, rows = session.generate(PROMPT, 8)
+        with bundle.session(driver="speculative", drafter="caller") as session:
+            session.prefill(PROMPT[:-1])
+            first, logits = session.speculate(PROMPT[-1], plain[:3], logits=True)
+            assert first == plain[:1] and np.array_equal(logits[0], rows[0])
+            assert session.stats()["drafted_tokens"] == 0
+            more = session.speculate(first[-1], plain[1:4])
+            assert session.stats()["drafted_tokens"] == 3 and len(more) >= 1
+        with bundle.session(driver="speculative") as session:
+            assert len(session.generate(PROMPT, 8)[0]) == 8

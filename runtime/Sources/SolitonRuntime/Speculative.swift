@@ -29,6 +29,9 @@ public struct TargetRows {
 public protocol Drafter: AnyObject {
     /// How the token streams name it.
     var name: String { get }
+    /// The bundle's functions it holds between its proposals (none for a drafter outside the bundle): the target's
+    /// runs keep them loaded beside their own.
+    var functions: Set<String> { get }
     /// Every row forgotten, as a new session's.
     func reset() throws
     /// Its functions released (before the target prefills), or loaded ahead of its first proposal.
@@ -40,14 +43,26 @@ public protocol Drafter: AnyObject {
     func propose(after token: Int32, at position: Int, count: Int) throws -> [Int32]
 }
 
+/// A drafter's pair waiting for a call: its hidden row, copied or a column of a tensor valid during the call that hands
+/// it over, and the token after it.
+private struct Pair {
+    enum Hidden {
+        case copied([Float])
+        case column(Tensor, Int)
+    }
+
+    let hidden: Hidden
+    let next: Int32
+}
+
 /// The bundle's drafter component (the MTP head, ADR-045), run by its step programs on a session of its own. At its
 /// position q it reads the target's hidden row at q and the token at q + 1, and predicts the token at q + 2; drafting
 /// on, it reads its own hidden row. `extend_t<T>` takes up to S pairs and gives the first draft, `draft_t<T>` each
-/// further one, and `prefill_t<T>`, where the component has it, a prompt's pairs in chunks. A row waits for the token
-/// that follows it, and complete pairs wait until a proposal runs them, so that a step's rows go through one extend
-/// call; more than S − 1 waiting pairs (a prompt's) go through the prefill program at once. The drafter's KV columns
-/// past its last pair are read by no call (its masks read the columns before a call's position) and written over by
-/// the next.
+/// further one, and `prefill_t<T>`, where the component has it, more pairs in chunks. A row waits for the token that
+/// follows it, and complete pairs wait until a proposal runs them, so that a step's rows go through one extend call;
+/// more than S − 1 complete pairs (a prompt's) go through the prefill program (or extend calls, where the component has
+/// none) as they arrive, read from the target's hidden rows where they lie. The drafter's KV columns past its last pair
+/// are read by no call (its masks read the columns before a call's position) and written over by the next.
 final class ProgramDrafter: Drafter {
     let session: Session
     let name: String
@@ -60,10 +75,10 @@ final class ProgramDrafter: Drafter {
     /// The hidden rows' width (D), from the port the programs bind to `h`.
     let width: Int
     /// The functions the drafter holds between its proposals: its extend and draft programs' eager ones.
-    let resident: Set<String>
+    let functions: Set<String>
     /// The row waiting for its following token, and the complete pairs waiting for a call, from `start`.
     private var pending: (position: Int, hidden: [Float])?
-    private var queue: [(hidden: [Float], next: Int32)] = []
+    private var queue: [Pair] = []
     private var start = 0
     private let tokens: Tensor, position: Tensor, lengths: Tensor, hidden: Tensor
     private let token1: Tensor, hidden1: Tensor
@@ -98,14 +113,14 @@ final class ProgramDrafter: Drafter {
         }
         width = port.shape[1]
         let dtype = try DType(manifest: port.dtype)
-        resident = session.eager(extend).union(session.eager(draft))
+        functions = session.eager(extend).union(session.eager(draft))
         tokens = try Tensor(.int32, [s])
         position = try Tensor(.int32, [])
         lengths = try Tensor(.int32, [1])
         hidden = try Tensor(dtype, [1, width, 1, s])
         token1 = try Tensor(.int32, [1])
         hidden1 = try Tensor(dtype, [1, width, 1, 1])
-        session.holding = resident
+        session.holding = functions
     }
 
     func reset() throws {
@@ -117,29 +132,50 @@ final class ProgramDrafter: Drafter {
 
     func release() throws {
         session.holding = []
-        try session.runtime.host.hold([])
+        try session.runtime.hold([])
     }
 
     func prepare() throws {
-        session.holding = resident
+        session.holding = functions
         try session.prepare(extend)
         try session.prepare(draft)
     }
 
     /// Column `column` of a (1, D, 1, S) tensor.
     func column(_ t: Tensor, _ column: Int) throws -> [Float] {
-        guard t.shape.count == 4, t.shape[1] == width, column >= 0, column < t.shape[3] else {
-            throw SolitonError.runtime("drafter \(name): hidden rows \(t.shape) where (1, \(width), 1, S) and a column "
-                                       + "below S are expected (column \(column))")
-        }
+        try check(t, column)
         let s = t.shape[3]
         return (0..<width).map { t.float(at: $0 * s + column) }
     }
 
-    /// `values` into column `column` of the (1, D, 1, S) tensor `t`.
-    func put(_ values: [Float], into t: Tensor, column: Int) {
+    func check(_ t: Tensor, _ column: Int) throws {
+        guard t.shape.count == 4, t.shape[1] == width, column >= 0, column < t.shape[3] else {
+            throw SolitonError.runtime("drafter \(name): hidden rows \(t.shape) where (1, \(width), 1, S) and a column "
+                                       + "below S are expected (column \(column))")
+        }
+    }
+
+    /// A pair's hidden row into column `column` of the (1, D, 1, S) tensor `t`.
+    private func put(_ hidden: Pair.Hidden, into t: Tensor, column: Int) throws {
         let s = t.shape[3]
-        for (d, v) in values.enumerated() { HostOps.store(t, d * s + column, v) }
+        switch hidden {
+        case .copied(let values):
+            for (d, v) in values.enumerated() { HostOps.store(t, d * s + column, v) }
+        case .column(let source, let c):
+            try check(source, c)
+            let w = source.shape[3]
+            if source.dtype == .float16 && t.dtype == .float16 {
+                let src = source.halves(), dst = t.halves()
+                for d in 0..<width { dst[d * s + column] = src[d * w + c] }
+            } else {
+                for d in 0..<width { HostOps.store(t, d * s + column, source.float(at: d * w + c)) }
+            }
+        }
+    }
+
+    private func copied(_ pair: Pair) throws -> Pair {
+        if case .column(let t, let c) = pair.hidden { return Pair(hidden: .copied(try column(t, c)), next: pair.next) }
+        return pair
     }
 
     func accept(_ rows: TargetRows) throws {
@@ -152,49 +188,52 @@ final class ProgramDrafter: Drafter {
             throw SolitonError.runtime("drafter \(name): rows from position \(rows.position), after rows that end at "
                                        + "\(end)")
         }
-        var pairs: [(hidden: [Float], next: Int32)] = []
-        if let p = pending { pairs.append((p.hidden, rows.tokens[0])) }
         if queue.isEmpty { start = pending?.position ?? rows.position }
+        var pairs = queue
+        if let p = pending { pairs.append(Pair(hidden: .copied(p.hidden), next: rows.tokens[0])) }
         for i in 0..<(rows.tokens.count - 1) {
-            pairs.append((try column(rows.hidden[i].tensor, rows.hidden[i].column), rows.tokens[i + 1]))
+            pairs.append(Pair(hidden: .column(rows.hidden[i].tensor, rows.hidden[i].column), next: rows.tokens[i + 1]))
         }
         let last = rows.hidden[rows.hidden.count - 1]
         pending = (rows.position + rows.tokens.count - 1, try column(last.tensor, last.column))
-        queue += pairs
-        if queue.count > self.rows - 1 { try flush() }
+        if pairs.count > self.rows - 1 {
+            try run(pairs)
+            start += pairs.count
+            queue = []
+        } else {
+            queue = try pairs.map(copied)
+        }
     }
 
-    /// The waiting pairs through the prefill program (or extend calls, where the component has none), so that a
-    /// proposal's extend call takes at most S pairs.
-    func flush() throws {
-        guard !queue.isEmpty else { return }
+    /// `pairs` from `start` through the prefill program, or extend calls where the component has none; each chunk's
+    /// hidden rows copied from where they lie.
+    private func run(_ pairs: [Pair]) throws {
         if let prefill, let s = prefillRows {
             var chunks: [[String: Tensor]] = []
-            for c in stride(from: 0, to: queue.count, by: s) {
-                let part = queue[c..<min(c + s, queue.count)]
+            for c in stride(from: 0, to: pairs.count, by: s) {
+                let part = pairs[c..<min(c + s, pairs.count)]
                 let t = try Tensor(.int32, [s]), h = try Tensor(hidden.dtype, [1, width, 1, s])
                 for (i, pair) in part.enumerated() {
                     t.ints()[i] = pair.next
-                    put(pair.hidden, into: h, column: i)
+                    try put(pair.hidden, into: h, column: i)
                 }
                 chunks.append(["tokens": t, "position": try session.scalar(start + c),
                                "lengths": try Tensor(.int32, [1]).filled(Int32(part.count)), ProgramDrafter.hiddenIn: h])
             }
             _ = try session.run(prefill, chunks, keep: false)
         } else {
-            for c in stride(from: 0, to: queue.count, by: rows) {
-                _ = try run(extend: Array(queue[c..<min(c + rows, queue.count)]), at: start + c)
+            for c in stride(from: 0, to: pairs.count, by: rows) {
+                _ = try run(extend: Array(pairs[c..<min(c + rows, pairs.count)]), at: start + c)
             }
         }
-        start += queue.count
-        queue = []
     }
 
     /// One extend call over `pairs` at `at`: its bindings.
-    func run(extend pairs: [(hidden: [Float], next: Int32)], at: Int) throws -> [String: Tensor] {
+    private func run(extend pairs: [Pair], at: Int) throws -> [String: Tensor] {
         for i in 0..<rows {
             tokens.ints()[i] = i < pairs.count ? pairs[i].next : 0
-            put(i < pairs.count ? pairs[i].hidden : [Float](repeating: 0, count: width), into: hidden, column: i)
+            try put(i < pairs.count ? pairs[i].hidden : .copied([Float](repeating: 0, count: width)), into: hidden,
+                    column: i)
         }
         position.ints()[0] = Int32(at)
         lengths.ints()[0] = Int32(pairs.count)
@@ -209,7 +248,7 @@ final class ProgramDrafter: Drafter {
                                            + "\(p.position)")
             }
             if queue.isEmpty { start = p.position }
-            queue.append((p.hidden, token))
+            queue.append(Pair(hidden: .copied(p.hidden), next: token))
             pending = nil
         }
         guard count > 0, !queue.isEmpty else { return [] }   // with none asked, the pairs wait for the next proposal
@@ -217,22 +256,22 @@ final class ProgramDrafter: Drafter {
             throw SolitonError.runtime("drafter \(name): a proposal at position \(position) after pairs that end at "
                                        + "\(start + queue.count)")
         }
-        session.holding = resident
+        session.holding = functions
         if queue.count > rows {
-            let tail = Array(queue.suffix(rows))
-            queue.removeLast(rows)
-            try flush()
-            queue = tail
+            let head = Array(queue.prefix(queue.count - rows))
+            queue.removeFirst(head.count)
+            try run(head)
+            start += head.count
         }
-        let at = start, n = queue.count
-        let out = try run(extend: queue, at: at)
+        let n = queue.count
+        let out = try run(extend: queue, at: start)
         start += n
         queue = []
         guard let next = out["next_token"], next.count >= n, let h = out[ProgramDrafter.hiddenOut] else {
             throw SolitonError.runtime("drafter \(name): \(extend) gives no next tokens for its rows or no hidden rows")
         }
         var drafts = [next.ints()[n - 1]]
-        put(try column(h, n - 1), into: hidden1, column: 0)
+        try put(.column(h, n - 1), into: hidden1, column: 0)
         // the last pair, at position − 1, predicted the token at position + 1; draft k reads it at position − 1 + k
         for k in 1..<count {
             token1.ints()[0] = drafts[k - 1]
@@ -243,10 +282,20 @@ final class ProgramDrafter: Drafter {
                 throw SolitonError.runtime("drafter \(name): \(draft) gives no next token or no hidden row")
             }
             drafts.append(t.ints()[0])
-            put(try column(h, 0), into: hidden1, column: 0)
+            try put(.column(h, 0), into: hidden1, column: 0)
         }
         return drafts
     }
+}
+
+/// Where a speculative session's drafts come from.
+public enum DrafterSource {
+    /// The caller's, given to each step.
+    case caller
+    /// The drafter component the bundle's `speculative` pipeline names (`ProgramDrafter`).
+    case bundle
+    /// A drafter of the caller's choosing (a drafter bundle of its own, later).
+    case custom(Drafter)
 }
 
 /// The speculative driver (ADR-042, ADR-048): a greedy session of a component with a verify program, whose steps
@@ -268,7 +317,7 @@ public final class Speculation {
     let rows: Int
     /// The decode program, when the runtime holds it resident (`verifyAndDecode`): a prompt's last token goes through it.
     let decode: String?
-    /// The target's functions the session holds between steps.
+    /// The functions the session holds between steps: the target's resident set and the drafter's functions.
     let resident: Set<String>
     let snapshot = StateSnapshot()
     /// The tokens of the rows the states hold past the snapshot that the next step replays.
@@ -284,11 +333,10 @@ public final class Speculation {
     /// The starting depth S-1 chose [E:EXP-0051].
     public static let defaultDepth = 3
 
-    /// A speculative driver over `session`, with the bundle's drafter or (`drafter` nil) the caller's drafts, verifying
-    /// at most `depth` drafts a step (0: the default, 3). Refused unless the session is greedy, prefills by the prefill
-    /// program, and its component has a verify program at its capacity (and a decode program, when the runtime holds
-    /// it resident).
-    public init(session: Session, bundleDrafter: Bool, depth: Int = 0) throws {
+    /// A speculative driver over `session`, its drafts from `drafter`, verifying at most `depth` drafts a step (0: the
+    /// default, 3). Refused unless the session is greedy, prefills by the prefill program, and its component has a
+    /// verify program at its capacity (and a decode program, when the runtime holds it resident).
+    public init(session: Session, drafter source: DrafterSource, depth: Int = 0) throws {
         guard session.sampler.params.isGreedy else {
             throw SolitonError.invalid("the speculative driver runs greedy sessions only (ADR-042); a sampling session "
                                        + "decodes with the autoregressive driver")
@@ -320,17 +368,19 @@ public final class Speculation {
         } else {
             decode = nil
         }
-        self.resident = resident
-        if bundleDrafter {
-            let runtime = try session.runtime.drafter()
-            drafter = try ProgramDrafter(session: try runtime.session(capacity: session.capacity))
-        } else {
+        switch source {
+        case .caller:
             drafter = nil
+        case .bundle:
+            drafter = try ProgramDrafter(session: try session.runtime.drafter().session(capacity: session.capacity))
+        case .custom(let custom):
+            drafter = custom
         }
+        self.resident = resident.union(drafter?.functions ?? [])
         tokens = try Tensor(.int32, [s])
         position = try Tensor(.int32, [])
         lengths = try Tensor(.int32, [1])
-        session.holding = resident
+        session.holding = self.resident
     }
 
     var lock: NSRecursiveLock { session.runtime.lock }
@@ -347,16 +397,17 @@ public final class Speculation {
     }
 
     /// `ids` into the states after the rows a step left to replay: by the prefill program (its functions alone
-    /// resident, as ADR-035 asks), or by verify calls where the component has none; the drafter takes their hidden
-    /// rows. The next step takes a prompt's last token. A prefill that fails leaves the session part-way: reset it.
+    /// resident, the target's and the drafter's released, as ADR-035 asks), or by verify calls where the component has
+    /// none; the drafter takes their hidden rows. The next step takes a prompt's last token. A prefill refused for the
+    /// KV capacity changes nothing; one that fails otherwise leaves the session part-way: reset it.
     public func prefill(_ ids: [Int32]) throws {
         lock.lock()
         defer { lock.unlock() }
+        try session.room(ids.count)
         try settle()
         logits = nil
         lastToken = nil
         fresh = true
-        try session.room(ids.count)
         guard !ids.isEmpty else { return }
         let start = Clock.now(), first = session.position
         defer { session.stats.lastPrefillNanos = Clock.now() - start }
@@ -425,15 +476,18 @@ public final class Speculation {
     }
 
     /// One step from `token`, the token at the session's position: the drafts (the drafter's, or `given`, the caller's:
-    /// as many as the step can verify, at most the depth) verified in one call after the rows to replay; returns the
-    /// drafts accepted and the verifier's greedy choice after them, and advances the position past `token` and the
-    /// accepted drafts. A step that fails leaves the session part-way: reset it.
-    public func step(_ token: Int32, drafts given: [Int32]? = nil) throws -> [Int32] {
+    /// as many as the step can verify, at most the depth and `limit` − 1) verified in one call after the rows to
+    /// replay; returns the drafts accepted and the verifier's greedy choice after them, at most `limit` tokens, and
+    /// advances the position past `token` and the accepted drafts. A prompt's last token, when the decode program is
+    /// resident, goes through decode, and its step verifies no draft. A step that fails leaves the session part-way:
+    /// reset it.
+    public func step(_ token: Int32, drafts given: [Int32]? = nil, limit: Int = .max) throws -> [Int32] {
         lock.lock()
         defer { lock.unlock() }
         if drafter != nil, let given, !given.isEmpty {
-            throw SolitonError.invalid("this session's drafts are its bundle drafter's; it takes none from the caller")
+            throw SolitonError.invalid("this session's drafts are its drafter's; it takes none from the caller")
         }
+        guard limit >= 1 else { throw SolitonError.invalid("a step that may emit \(limit) tokens") }
         let start = Clock.now()
         logits = nil
         lastToken = nil
@@ -459,7 +513,7 @@ public final class Speculation {
         fresh = false
         let off = replay.count
         let room = (session.capacity ?? Int.max) - p - 1
-        let count = max(0, min(depth, rows - 1 - off, room))
+        let count = max(0, min(depth, rows - 1 - off, room, limit - 1))
         var drafts: [Int32]
         if let drafter {
             let t0 = Clock.now()
@@ -518,17 +572,18 @@ public final class Speculation {
         session.holding = resident
     }
 
-    /// `prompt` prefilled but its last token, which the steps take and continue from, until `maxTokens` tokens (the
-    /// last step's extra tokens dropped) or a token of `stop` (kept as the last).
+    /// `prompt` prefilled but its last token, which the steps take and continue from, until `maxTokens` tokens (no
+    /// step emits past them) or a token of `stop` (kept as the last; the states then hold any drafts its step accepted
+    /// after it).
     public func generate(_ prompt: [Int32], maxTokens: Int, stop: Set<Int32> = []) throws -> [Int32] {
         guard let last = prompt.last else { throw SolitonError.invalid("an empty prompt") }
         try prefill(Array(prompt.dropLast()))
         var token = last, out: [Int32] = []
         while out.count < maxTokens {
-            for t in try step(token) {
+            for t in try step(token, limit: maxTokens - out.count) {
                 out.append(t)
                 token = t
-                if out.count == maxTokens || stop.contains(t) { return out }
+                if stop.contains(t) { return out }
             }
         }
         return out

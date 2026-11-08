@@ -162,8 +162,8 @@ public func soliton_session_create(_ b: OpaquePointer?, _ opts: UnsafePointer<so
             depth = Int(field(opts, \.depth) ?? 0)
         }
         let session = try bundle.runtime.session(capacity: capacity, sampling: params, prefill: route)
-        let speculation = speculative ? try Speculation(session: session, bundleDrafter: bundleDrafter, depth: depth)
-                                      : nil
+        let speculation = speculative ? try Speculation(session: session, drafter: bundleDrafter ? .bundle : .caller,
+                                                        depth: depth) : nil
         out.pointee = OpaquePointer(Unmanaged.passRetained(SessionHandle(session, bundle, speculation: speculation))
             .toOpaque())
     }
@@ -205,7 +205,7 @@ public func soliton_decode(_ s: OpaquePointer?, _ token: Int32) -> soliton_statu
 
 @c @implementation
 public func soliton_speculate(_ s: OpaquePointer?, _ token: Int32, _ drafts: UnsafePointer<Int32>?, _ n_drafts: Int,
-                              _ out_tokens: UnsafeMutablePointer<Int32>?, _ capacity: Int,
+                              _ out_tokens: UnsafeMutablePointer<Int32>?, _ max_tokens: Int,
                               _ out_n: UnsafeMutablePointer<Int>?) -> soliton_status {
     call {
         let h = try handle(s)
@@ -220,12 +220,11 @@ public func soliton_speculate(_ s: OpaquePointer?, _ token: Int32, _ drafts: Uns
         guard n_drafts >= 0, drafts != nil || n_drafts == 0 else {
             throw SolitonError.invalid("soliton_speculate: no drafts")
         }
-        guard capacity > speculation.depth else {
-            throw SolitonError.invalid("soliton_speculate: room for \(capacity) tokens; a step emits up to "
-                                       + "\(speculation.depth + 1)")
+        guard max_tokens >= 1 else {
+            throw SolitonError.invalid("soliton_speculate: room for \(max_tokens) tokens; a step emits at least one")
         }
         let given = n_drafts == 0 ? nil : Array(UnsafeBufferPointer(start: drafts, count: n_drafts))
-        let emitted = try speculation.step(token, drafts: given)
+        let emitted = try speculation.step(token, drafts: given, limit: max_tokens)
         for (i, t) in emitted.enumerated() { out_tokens[i] = t }
         out_n.pointee = emitted.count
     }

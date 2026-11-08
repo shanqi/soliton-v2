@@ -90,18 +90,27 @@ public final class Runtime {
     /// How the runtime loads functions.
     public var loading: LoadPolicy { host.policy }
 
-    /// The functions loaded now (not those still loading).
+    /// The functions loaded now (not those still loading): this component's and its drafter's, when opened.
     public var loaded: Set<String> {
         lock.lock()
         defer { lock.unlock() }
-        return Set(host.loaded.keys)
+        return Set(host.loaded.keys).union(drafterRuntime?.loaded ?? [])
     }
 
-    /// The functions loaded or loading now.
+    /// The functions loaded or loading now: this component's and its drafter's, when opened.
     public var resident: Set<String> {
         lock.lock()
         defer { lock.unlock() }
-        return host.resident
+        return host.resident.union(drafterRuntime?.resident ?? [])
+    }
+
+    /// Release every function but `keep`, of this component and of its drafter, when opened (function keys are unique
+    /// across a bundle's components: another component's packages carry its name). A run of this component's programs
+    /// holds what it calls and what its session holds, so a session that does not speculate never leaves a drafter's
+    /// functions loaded beside its own (ADR-035).
+    func hold(_ keep: Set<String>) throws {
+        try host.hold(keep)
+        try drafterRuntime?.host.hold(keep)
     }
 
     /// A new session at KV capacity `capacity` (the largest bucket by default), prefilling as `prefill` says.
@@ -295,7 +304,7 @@ public final class Session {
         let name = program ?? programName("decode")
         guard let steps = bundle.programs[name] else { throw SolitonError.invalid("no step program \(name)") }
         let keys = eager(name)
-        try runtime.host.hold(keys.union(holding))
+        try runtime.hold(keys.union(holding))
         var sequence: [String] = []
         for step in steps where step.isPredict && keys.contains(step.function!) && !sequence.contains(step.function!) {
             sequence.append(step.function!)
@@ -519,7 +528,7 @@ public final class Session {
         throws -> [[String: Tensor]] {
         guard let program = bundle.programs[name] else { throw SolitonError.invalid("no step program \(name)") }
         let reuse = keep && chunks.count == 1
-        try runtime.host.hold(eager(name).union(holding))
+        try runtime.hold(eager(name).union(holding))
         if staged[name] == nil { staged[name] = Stages.of(program, persistent: persistentNames) }
         let stages = staged[name]!
         var order: [(stage: Int, chunk: Int, step: Int)] = []

@@ -183,17 +183,18 @@ class Session:
         _check(self.lib, self.lib.soliton_decode(self.handle, int(token)))
         return self.logits(), self.sample()
 
-    def speculate(self, token, drafts=None, logits=False):
+    def speculate(self, token, drafts=None, logits=False, max_tokens=64):
         """One speculative step from `token`, the token at the session's position, with `drafts` (the caller's, for a
         session whose drafter is the caller's; None with the bundle's drafter): the drafts the verifier accepted and
-        its token after them; with `logits`, also the rows (n, V) float32 they were chosen from, a copy."""
+        its token after them, at most `max_tokens` tokens (the step verifies at most `max_tokens` - 1 drafts); with
+        `logits`, also the rows (n, V) float32 they were chosen from, a copy."""
         given = np.ascontiguousarray(drafts if drafts is not None else [], np.int32)
-        out = np.zeros(max(8, len(given) + 1), np.int32)
+        out = np.zeros(max(1, int(max_tokens)), np.int32)
         n = ctypes.c_size_t()
         p32 = ctypes.POINTER(ctypes.c_int32)
         _check(self.lib, self.lib.soliton_speculate(self.handle, int(token),
                                                     given.ctypes.data_as(p32) if len(given) else None, len(given),
-                                                    out.ctypes.data_as(p32), len(out), ctypes.byref(n)))
+                                                    out.ctypes.data_as(p32), int(max_tokens), ctypes.byref(n)))
         tokens = [int(t) for t in out[:n.value]]
         return (tokens, self.logits().reshape(len(tokens), -1)) if logits else tokens
 
@@ -227,15 +228,16 @@ class Session:
     def generate(self, prompt, max_tokens, stop=(), drafts=None):
         """The prompt prefilled but its last token, which decode (or, speculative, each step) takes and continues
         from: ([tokens], [logits]), up to `max_tokens` tokens or a token of `stop`, kept last. A speculative session's
-        drafts are its bundle drafter's or, for a caller's drafter, `drafts(tokens so far)`'s; its last step's tokens
-        past the end are dropped."""
+        drafts are its bundle drafter's or, for a caller's drafter, `drafts(tokens so far)`'s, and no step emits past
+        `max_tokens`; a step that emits a token of `stop` may have accepted drafts after it, which the states hold."""
         if not prompt:
             raise SolitonError(1, "an empty prompt")
         self.prefill(list(prompt[:-1]))
         token, tokens, logits = prompt[-1], [], []
         while len(tokens) < max_tokens:
             if self.driver == "speculative":
-                emitted, rows = self.speculate(token, drafts(tokens) if drafts else None, logits=True)
+                emitted, rows = self.speculate(token, drafts(tokens) if drafts else None, logits=True,
+                                               max_tokens=max_tokens - len(tokens))
             else:
                 row, emitted = self.decode(token)
                 emitted, rows = [emitted], [row]

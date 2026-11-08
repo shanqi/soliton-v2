@@ -158,13 +158,15 @@ void soliton_bundle_close(soliton_bundle* b);
 
 /* A session on an open bundle, its states zero at position 0. The session keeps the bundle open until it is
  * destroyed. A speculative session (driver SOLITON_DRIVER_SPECULATIVE) is refused unless it is greedy, prefills by the
- * prefill program, its component has a verify program at its capacity, and, with SOLITON_DRAFTER_BUNDLE, a
- * speculative pipeline names a drafter for it with extend and draft programs. */
+ * prefill program, its component has a verify program at its capacity (and, with SOLITON_RESIDENT_VERIFY_DECODE, a
+ * decode program), and, with SOLITON_DRAFTER_BUNDLE, a speculative pipeline names a drafter for it with extend and
+ * draft programs (the first such pipeline). An autoregressive session ignores `depth`. */
 soliton_status soliton_session_create(soliton_bundle* b, const soliton_session_opts* opts, soliton_session** out);
 void soliton_session_destroy(soliton_session* s);
 
-/* Load the functions the decode program calls and release every other one, so that the first decode step is timed
- * like the rest; for a speculative session, the functions it holds between steps (soliton_resident). */
+/* Load the functions the decode program calls and release every other one, a drafter's included, so that the first
+ * decode step is timed like the rest; for a speculative session, the functions it holds between steps
+ * (soliton_resident) and its drafter's. */
 soliton_status soliton_prepare(soliton_session* s);
 
 /* Every token of `tokens` into the states, by the session's prefill route: the prefill program over the bundle's
@@ -172,7 +174,8 @@ soliton_status soliton_prepare(soliton_session* s);
  * the session's sampler; a prompt's last token goes through soliton_decode. The two routes compute the states by
  * different functions, so the logits that follow differ by their rounding. A prefill that fails leaves the session
  * part-way through: reset it. A speculative session prefills by the prefill program (verify calls where the bundle has
- * none), its drafter taking the prompt's hidden rows, and a prompt's last token goes through soliton_speculate. */
+ * none), its drafter taking the prompt's hidden rows, and a prompt's last token goes through soliton_speculate; a
+ * prefill refused for the KV capacity changes nothing. */
 soliton_status soliton_prefill(soliton_session* s, const int32_t* tokens, size_t n);
 
 /* One decode step of `token` at the session's position: its logits, and the token the program samples. Refused on a
@@ -181,14 +184,15 @@ soliton_status soliton_decode(soliton_session* s, int32_t token);
 
 /* ABI 2. One step of a speculative session from `token`, the token at its position: the verify program checks
  * `token` and the drafts after it in one call, and the step emits the drafts its greedy choices accept and its choice
- * after the last of them, `*out_n` tokens into `out_tokens`, which has room for `capacity` of them (at least the
- * session's depth and one). The position advances past `token` and the accepted drafts; the last emitted token is
- * the next step's `token`. The drafts are the bundle drafter's (`drafts` NULL, `n_drafts` 0) or, with
- * SOLITON_DRAFTER_CALLER, the caller's: the step verifies as many as its depth and its call's rows allow, after any
- * rows it replays (rollback (iii)), and as the KV capacity allows. Refused on an autoregressive session. A step that
- * fails leaves the session part-way: reset it. */
+ * after the last of them, `*out_n` tokens into `out_tokens`, which has room for `max_tokens` (at least 1): the step
+ * emits no more than that. The position advances past `token` and the accepted drafts; the last emitted token is the
+ * next step's `token`. The drafts are the bundle drafter's (`drafts` NULL, `n_drafts` 0) or, with
+ * SOLITON_DRAFTER_CALLER, the caller's: the step verifies as many as its depth, its call's rows (after any it replays,
+ * rollback (iii)), the KV capacity and `max_tokens` - 1 allow. With SOLITON_RESIDENT_VERIFY_DECODE a prompt's last
+ * token goes through decode, and that step verifies no draft. Refused on an autoregressive session. A step that fails
+ * leaves the session part-way: reset it. */
 soliton_status soliton_speculate(soliton_session* s, int32_t token, const int32_t* drafts, size_t n_drafts,
-                                 int32_t* out_tokens, size_t capacity, size_t* out_n);
+                                 int32_t* out_tokens, size_t max_tokens, size_t* out_n);
 
 /* The last decode step's float32 logits, n of them (the vocabulary); valid until the session's next call. After a
  * speculative step, the rows its emitted tokens were chosen from, one after another: n is their number times the
