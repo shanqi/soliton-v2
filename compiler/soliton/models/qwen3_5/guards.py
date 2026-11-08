@@ -128,7 +128,9 @@ def both_kinds(config, checkpoint):
 def linear_heads(config, checkpoint):
     """mlx-lm's Gated DeltaNet serves each key head's group of value heads (it repeats q and k by num_v_heads //
     num_k_heads), and Soliton's recurrent layout keeps a group's states side by side (P8b's mmGy): the value heads
-    must be a whole number of groups, one or more per key head (1:1 in Qwen3.5-0.8B, 3:1 in Qwen3.8-27B)."""
+    must be a whole number of groups, one or more per key head (1:1 in Qwen3.5-0.8B, 2:1 in Qwen3.5-9B, 3:1 in
+    Qwen3.8-27B). mlx-lm refuses a ratio that is not whole only when it builds the model; this names the refusal at
+    authoring, and refuses no value heads at all, which mlx-lm would build."""
     a = effective(config)
     hv, hk = a.linear_num_value_heads, a.linear_num_key_heads
     if hk < 1 or hv < hk or hv % hk:

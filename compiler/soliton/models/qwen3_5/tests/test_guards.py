@@ -1,7 +1,9 @@
 """The qwen3_5 guards: the real and tiny configs pass every guard, and for each guard configs that fail it, which the
-author stage refuses with the guard's name. Each failing config is one mlx-lm would build into another model. The
-same for the mtp component's drafter checkpoints (mtp.py), whose guards see the main checkpoint's config too: each
-failing drafter is one that is not the main model's head, or one the head's definition would not load."""
+author stage refuses with the guard's name. Each failing config is one mlx-lm would build into another model, or one
+it refuses only after authoring (when it builds the model or loads its weights); a case may change the tiny model's
+tensors as well as its config. The same for the mtp component's drafter checkpoints (mtp.py), whose guards see the
+main checkpoint's config too: each failing drafter is one that is not the main model's head, or one the head's
+definition would not load."""
 import copy
 
 import mlx.core as mx
@@ -142,12 +144,20 @@ def test_a_failing_config_is_refused_by_its_guard(guard, change):
     lambda c: [x.update(tie_word_embeddings=True) for x in (c, text(c))],
     lambda c: text(c).update(linear_num_key_heads=2, linear_num_value_heads=4),
 ], ids=["untied", "tied", "two-value-heads-per-key-head"])
-def test_the_tiny_model_s_own_tensors_pass_every_guard(change):
+@pytest.mark.parametrize("names", ["mlx", "hub"])
+def test_the_tiny_model_s_own_tensors_pass_every_guard(change, names):
     """With the tensors mlx-lm's model holds: untied, with its own LM head; tied, without one; and at the 2:1 ratio
-    of Qwen3.5-9B's DeltaNet heads."""
+    of Qwen3.5-9B's DeltaNet heads; under MLX's names, and under the hub's (model.language_model.…, lm_head.weight),
+    which mlx-lm's sanitize renames."""
     config = tiny()
     change(config)
-    checkpoint = Checkpoint(frozenset({"config.json", "model.safetensors"}), model_tensors(config))
+    tensors = model_tensors(config)
+    if names == "hub":
+        tensors = {k.replace("language_model.model.", "model.language_model.").replace("language_model.lm_head",
+                                                                                      "lm_head"): v
+                   for k, v in tensors.items()}
+        assert "lm_head.weight" in tensors or text(config)["tie_word_embeddings"]
+    checkpoint = Checkpoint(frozenset({"config.json", "model.safetensors"}), tensors)
     assert passed(config, checkpoint) == [g.name for g in FAMILY.all_guards()]
 
 

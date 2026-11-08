@@ -307,7 +307,7 @@ def _lowered(work, key):
     return pathlib.Path(work) / "lowered" / (key if "/" in key else f"{COMPONENT}/{key}")
 
 
-def _destination(out):
+def destination(out):
     """`out`, which must end in `.soliton` and, when it exists, be a bundle: packaging replaces it whole."""
     out = pathlib.Path(out)
     if out.suffix != ".soliton":
@@ -329,7 +329,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
     lookup reads, `residency` a residency file as `soliton placement --plan-all` writes it for these packages,
     `toolchain` and `device` what provenance records. A degraded bundle is refused unless `allow_degraded`. Returns
     the manifest."""
-    work, out = pathlib.Path(work), _destination(out)
+    work, out = pathlib.Path(work), destination(out)
     coreml = work / "lowered" / "coreml"
     if not (coreml / "functions.json").is_file():
         raise BundleError(f"{coreml} holds no back end output: run soliton lower with the Core ML back end first")

@@ -465,21 +465,40 @@ def add_convert(subparsers):
     p.set_defaults(handler=convert)
 
 
-def stages():
-    """The staged commands, as `soliton convert` runs them: from their own command lines."""
-    parser = argparse.ArgumentParser(prog="soliton")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    for add in (add_author, add_trace, add_lower, add_package, add_verify, add_inspect):
-        add(subparsers)
-    return parser
+COMPILER = "soliton.cli"            # python -m soliton.cli <command> …: the compiler's own commands (__main__.py)
+HARNESS = "soliton_harness.cli"     # python -m soliton_harness.cli <command> …: the `soliton` command itself
 
 
-def plan_residency(coreml, out):
-    """Every function's planned residency in a back end's output (lowered/coreml), written to `out` by the harness's
-    planner, `soliton placement --plan-all`, in a process of its own on this interpreter: the compiler never imports
-    the harness, the judge of its bundles. Returns the planner's exit status."""
-    argv = [sys.executable, "-m", "soliton_harness.cli", "placement", "--plan-all", str(coreml), "--out", str(out)]
-    return subprocess.run(argv, check=False, close_fds=False).returncode   # posix_spawn: no fork of this process
+def spawn(module, *argv):
+    """`python -P -m <module> <argv>` on this interpreter, in a process of its own started by posix_spawn (this
+    process is never forked), with this process's environment and output: (its exit status, negative for a signal,
+    and its maximum resident set size in bytes). -P keeps the working directory off the child's import path."""
+    print(end="", flush=True)
+    sys.stderr.flush()
+    pid = os.posix_spawn(sys.executable, [sys.executable, "-P", "-m", module, *map(str, argv)], os.environ)
+    _, status, usage = os.wait4(pid, 0)
+    return os.waitstatus_to_exitcode(status), usage.ru_maxrss
+
+
+def convert_problem(args):
+    """What stops a conversion before any stage runs, or None: the lowering's options, the bundle's path (a .soliton
+    path, a bundle if it exists, as packaging requires), a calibration file that is not one, or a planner that cannot
+    run here (`soliton placement --ready`, the harness's)."""
+    from soliton import bundle
+
+    if problem := lower_problem(args):
+        return problem
+    try:
+        bundle.destination(args.out)
+        if args.calibration is not None:
+            calibration(args.calibration)
+    except (OSError, ValueError) as e:
+        return str(e)
+    status, _ = spawn(HARNESS, "placement", "--ready")
+    if status:
+        return (f"the harness's planner cannot run here (soliton placement --ready exited with status {status}), and "
+                "every function's planned residency comes from it")
+    return None
 
 
 def bucket_shapes(checkpoint, components, buckets):
@@ -499,53 +518,55 @@ def bucket_shapes(checkpoint, components, buckets):
 
 
 def convert(args):
-    """`soliton convert`: author, trace, lower, plan, package and verify on one workspace, each stage run from the
-    command line its own command takes, so a conversion is the staged commands' (02-workflow.md); the first stage
-    that fails stops it with its status. Every stage writes its output anew: there is no stage cache."""
-    if problem := lower_problem(args):
+    """`soliton convert`: author, trace, lower, plan, package, verify and inspect on one workspace, each stage the
+    command line its own command takes, run in a process of its own (so that each frees its memory, as the staged
+    commands do), the plan the harness's `soliton placement --plan-all`. Everything that can be checked before the
+    first stage is (convert_problem). The first stage that fails stops the conversion, with status 1 (128 + n for a
+    stage stopped by signal n), and the commands that would finish it are printed. Every stage writes its output
+    anew: there is no stage cache."""
+    import shlex
+    import time
+
+    if problem := convert_problem(args):
         print(f"soliton convert: {problem}", file=sys.stderr)
         return 2
-    if args.out.suffix != ".soliton":
-        print(f"soliton convert: {args.out}: a bundle's path ends in .soliton", file=sys.stderr)
-        return 2
     work = args.work if args.work is not None else pathlib.Path("work") / args.out.stem
-    parser, ref = stages(), str(args.checkpoint)
-    components = [("--component", f"{name}={target}") for name, target in args.component or []]
-
-    def run(name, *argv):
-        print(f"soliton convert: {name}", flush=True)
-        given = parser.parse_args([name, *map(str, argv)])
-        return given.handler(given)
-
-    status = run("author", ref, "-w", work, *(a for pair in components for a in pair))
-    if status:
-        return status
-    shapes = []
-    if args.buckets is not None:
-        try:
-            shapes = bucket_shapes(ref, args.component or [], args.buckets)
-        except (OSError, ValueError) as e:
-            print(f"soliton convert: {e}", file=sys.stderr)
-            return 1
+    ref, residency = str(args.checkpoint), work / "residency.json"
     lowering = ["--mode", args.mode, "--head-shards", args.head_shards, "--periods", args.periods,
                 *(a for w in dict.fromkeys(args.int8 or ()) for a in ("--int8", w)),
                 *(("--calibration", args.calibration) if args.calibration is not None else ()),
                 *(("--verify-states",) if args.verify_states else ())]
-    residency = work / "residency.json"
-    steps = [("trace", ref, "-w", work, "--device", args.device, *(a for s in shapes for a in ("--shape", s))),
-             ("lower", work, *lowering, "--checkpoint", ref)]
-    for step in steps:
-        if status := run(*step):
-            return status
-    print("soliton convert: plan (soliton placement --plan-all)", flush=True)
-    if status := plan_residency(work / "lowered" / "coreml", residency):
-        print(f"soliton convert: planning the residency failed (status {status})", file=sys.stderr)
-        return status
-    for step in (("package", work, "-o", args.out, "--residency", residency, "--checkpoint", ref,
-                  *(("--allow-degraded",) if args.allow_degraded else ())),
-                 ("verify", args.out), ("inspect", args.out)):
-        if status := run(*step):
-            return status
+
+    def stages(shapes):
+        return [("author", COMPILER, "author", ref, "-w", work,
+                 *(a for name, target in args.component or [] for a in ("--component", f"{name}={target}"))),
+                ("trace", COMPILER, "trace", ref, "-w", work, "--device", args.device,
+                 *(a for s in shapes for a in ("--shape", s))),
+                ("lower", COMPILER, "lower", work, *lowering, "--checkpoint", ref),
+                ("plan", HARNESS, "placement", "--plan-all", work / "lowered" / "coreml", "--out", residency),
+                ("package", COMPILER, "package", work, "-o", args.out, "--residency", residency, "--checkpoint", ref,
+                 *(("--allow-degraded",) if args.allow_degraded else ())),
+                ("verify", COMPILER, "verify", args.out), ("inspect", COMPILER, "inspect", args.out)]
+
+    steps = stages([])
+    for i in range(len(steps)):
+        if i == 1 and args.buckets is not None:        # the trace's shapes, once author has passed the checkpoint
+            try:
+                steps = stages(bucket_shapes(ref, args.component or [], args.buckets))
+            except (OSError, ValueError) as e:
+                print(f"soliton convert: {e}", file=sys.stderr)
+                return 1
+        name, module, *argv = steps[i]
+        print(f"soliton convert: {name}: soliton {shlex.join(map(str, argv))}", flush=True)
+        started = time.perf_counter()
+        status, rss = spawn(module, *argv)
+        print(f"soliton convert: {name} exited with status {status} after {time.perf_counter() - started:.0f} s, "
+              f"its maximum resident set {rss / 1e9:.2f} GB", flush=True)
+        if status:
+            rest = "\n".join(f"  soliton {shlex.join(map(str, a))}" for _, _, *a in steps[i:])
+            print(f"soliton convert: stopped at {name}; these commands would finish the conversion:\n{rest}",
+                  file=sys.stderr)
+            return 128 - status if status < 0 else 1
     return 0
 
 
@@ -640,3 +661,6 @@ def list_models(args):
         for checkpoint, entries, modes, status in f.support:
             print(f"  {checkpoint}: {entries}; {modes}; {status}")
     return 0
+
+
+COMMANDS = (add_author, add_trace, add_lower, add_package, add_convert, add_inspect, add_verify, add_run, add_models)
