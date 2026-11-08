@@ -14,7 +14,9 @@ SUPPORT = [
     ("tiny random config (4 layers, 256 hidden)", "decode, prefill, verify, head", "exact, fp16", "authoring tests"),
     ("Qwen3.5-0.8B 4-bit", "decode, prefill, verify, head", "exact, fp16",
      "exact: converted; parity, oracles and long context pass on the Neural Engine (EXP-0050, EXP-0061)"),
-    ("Qwen3.5-9B 4-bit", "decode, prefill, verify, head", "exact, fp16", "planned: the ladder (step 1.11)"),
+    ("Qwen3.5-9B 4-bit", "decode, prefill, verify, head", "exact, fp16",
+     "exact: converted and ne_verified (EXP-0060); parity, the greedy pins and long context fail at a few decode "
+     "positions (EXP-0061)"),
     ("Qwen3.8-27B 4-bit", "decode, prefill, verify, head", "exact, fp16", "planned: the target (step 1.12)"),
     ("its MTP head 4-bit (mlx-community/Qwen3.8-27B-MTP-4bit), the mtp component", "prefill, extend, draft, head",
      "exact, fp16 (its head lut4-g32)", "planned: the drafter (step 2.8)"),
