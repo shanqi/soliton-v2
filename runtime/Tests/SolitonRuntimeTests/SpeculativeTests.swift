@@ -521,6 +521,10 @@ func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: 
     let rows = UnsafeBufferPointer(start: logits, count: count)
     #expect((0..<3).allSatisfy { r in rows[r * vocab + Int(want[r])] == 1 })
     #expect(soliton_sample(s, nil, &token) == SOLITON_OK && token == want[2])
+    var greedy = soliton_sampling()                            // a draw with parameters: from the last emitted row
+    greedy.size = UInt32(MemoryLayout<soliton_sampling>.size)
+    token = -1
+    #expect(soliton_sample(s, &greedy, &token) == SOLITON_OK && token == want[2])
     var stats = soliton_step_stats()
     stats.size = UInt32(MemoryLayout<soliton_step_stats>.size)
     #expect(soliton_stats(s, &stats) == SOLITON_OK)
