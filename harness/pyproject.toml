@@ -31,6 +31,7 @@ bench = "soliton_harness.bench:add_command"
 eval = "soliton_harness.eval:add_command"
 placement = "soliton_harness.placement:add_command"
 probe = "soliton_harness.probes:add_command"
+speculate = "soliton_harness.speculate:add_command"
 store = "soliton_harness.store:add_command"
 
 [tool.setuptools.packages.find]

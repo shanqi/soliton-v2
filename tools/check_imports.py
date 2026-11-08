@@ -62,6 +62,7 @@ MODULES = {
         "soliton_harness.placement": ({"*", "soliton_runtime"}, {"coremltools"}),
         "soliton_harness.energy": ({"*"}, set()),
         "soliton_harness.eval": ({"*", "soliton_runtime"}, {"mlx", "mlx_lm", "numpy"}),
+        "soliton_harness.speculate": ({"*", "soliton_runtime"}, set()),
         "soliton_harness.stats": ({"*"}, {"numpy"}),
         "soliton_harness.records": ({"*"}, {"numpy"}),
         "soliton_harness.schemas": ({"*"}, {"jsonschema"}),
