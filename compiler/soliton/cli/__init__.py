@@ -1,6 +1,7 @@
 """The compiler's `soliton` subcommands, registered under the `soliton.commands` entry points (compiler/pyproject.toml):
-`soliton author`, `soliton trace`, `soliton lower` and `soliton package` (the stages of 02-workflow.md), `soliton
-inspect`, `soliton verify` and `soliton run` (a bundle), and `soliton models`."""
+`soliton author`, `soliton trace`, `soliton lower` and `soliton package` (the stages of 02-workflow.md) and `soliton
+convert` (all of them in turn), `soliton inspect`, `soliton verify` and `soliton run` (a bundle), and `soliton
+models`."""
 import argparse
 import dataclasses
 import importlib.metadata
@@ -158,6 +159,17 @@ def add_lower(subparsers):
                                             "segments, head shards and step programs, the device's precision, and "
                                             "the back end's packages")
     p.add_argument("work", type=pathlib.Path, help="the conversion's workspace directory")
+    lower_options(p)
+    p.add_argument("--backend", choices=["coreml", "none"], default="coreml",
+                   help="the back end whose packages and compiled models lowered/ holds (default coreml; none: the "
+                        "IR alone)")
+    p.add_argument("--checkpoint", help="the checkpoint the workspace was authored from, whose weights the back end "
+                                        "reads (default: the source authored/spec.json names)")
+    p.set_defaults(handler=lower)
+
+
+def lower_options(p):
+    """The options of the lowering that `soliton lower` and `soliton convert` share."""
     p.add_argument("--mode", choices=["exact", "fp16", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc"], default="exact",
                    help="the fidelity mode of the weights (08-weights.md)")
     p.add_argument("--int8", action="append", choices=["lm_head"], metavar="WEIGHTS",
@@ -173,12 +185,17 @@ def add_lower(subparsers):
     p.add_argument("--verify-states", action="store_true",
                    help="also lower each verify module as its `states` variant, which returns every row's DeltaNet "
                         "states for a rollback (verify_states_t<T>; ADR-042's experiment S-3)")
-    p.add_argument("--backend", choices=["coreml", "none"], default="coreml",
-                   help="the back end whose packages and compiled models lowered/ holds (default coreml; none: the "
-                        "IR alone)")
-    p.add_argument("--checkpoint", help="the checkpoint the workspace was authored from, whose weights the back end "
-                                        "reads (default: the source authored/spec.json names)")
-    p.set_defaults(handler=lower)
+
+
+def lower_problem(args, backend="coreml"):
+    """What is wrong with a lowering's options (lower_options()), or None."""
+    if args.head_shards < 1 or args.periods < 1:
+        return "--head-shards and --periods take a positive number"
+    if args.calibration is not None and not args.mode.startswith("lut"):
+        return f"--calibration weights a lut4 mode's tables; {args.mode} takes none"
+    if args.calibration is not None and backend == "none":
+        return "--calibration weights the back end's tables; --backend none writes none"
+    return None
 
 
 def weight_store(work, checkpoint=None):
@@ -282,15 +299,8 @@ def lower(args):
     from soliton import authoring
     from soliton.lower import stage
 
-    if args.head_shards < 1 or args.periods < 1:
-        print("soliton lower: --head-shards and --periods take a positive number", file=sys.stderr)
-        return 2
-    if args.calibration is not None and not args.mode.startswith("lut"):
-        print(f"soliton lower: --calibration weights a lut4 mode's tables; {args.mode} takes none", file=sys.stderr)
-        return 2
-    if args.calibration is not None and args.backend == "none":
-        print("soliton lower: --calibration weights the back end's tables; --backend none writes none",
-              file=sys.stderr)
+    if problem := lower_problem(args, args.backend):
+        print(f"soliton lower: {problem}", file=sys.stderr)
         return 2
     try:
         statistics = calibration(args.calibration) if args.calibration is not None else None
@@ -419,6 +429,124 @@ def verify(args):
         print(f"{args.bundle}: the manifest matches its schema and every path it names exists; the content hash "
               f"matches ({manifest['content_hash']})")
     return 1 if problems else 0
+
+
+def capacities(text):
+    """T[,T…] as the sorted, distinct KV capacities it names."""
+    try:
+        values = sorted({int(t) for t in text.split(",")})
+    except ValueError:
+        values = []
+    if not values or min(values) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a comma-separated list of positive KV capacities")
+    return values
+
+
+def add_convert(subparsers):
+    p = subparsers.add_parser("convert", help="convert a checkpoint into a bundle, every stage in turn: author, trace, "
+                                              "lower, every function's planned residency (soliton placement "
+                                              "--plan-all, in a process of its own), package and verify")
+    p.add_argument("checkpoint", help="a checkpoint directory, or a Hugging Face repo id (repo or repo@revision) in "
+                                      "the local cache")
+    p.add_argument("-o", "--out", type=pathlib.Path, required=True, help="the bundle directory to write (….soliton)")
+    p.add_argument("-w", "--work", type=pathlib.Path,
+                   help="the conversion's workspace directory (default: work/<the bundle's name>, which each stage "
+                        "rewrites)")
+    p.add_argument("--component", type=component, action="append", metavar="NAME=CHECKPOINT",
+                   help="also convert component NAME from a checkpoint of its own, as soliton author takes it "
+                        "(repeatable)")
+    p.add_argument("--buckets", type=capacities, metavar="T[,T…]",
+                   help="the KV capacities to trace each entry point that has one at (default: the spec's)")
+    p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="the device MLX traces on")
+    lower_options(p)
+    p.add_argument("--allow-degraded", action="store_true",
+                   help="write the bundle even when it is degraded (a function off the Neural Engine), with the "
+                        "reasons in its manifest")
+    p.set_defaults(handler=convert)
+
+
+def stages():
+    """The staged commands, as `soliton convert` runs them: from their own command lines."""
+    parser = argparse.ArgumentParser(prog="soliton")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    for add in (add_author, add_trace, add_lower, add_package, add_verify, add_inspect):
+        add(subparsers)
+    return parser
+
+
+def plan_residency(coreml, out):
+    """Every function's planned residency in a back end's output (lowered/coreml), written to `out` by the harness's
+    planner, `soliton placement --plan-all`, in a process of its own on this interpreter: the compiler never imports
+    the harness, the judge of its bundles. Returns the planner's exit status."""
+    argv = [sys.executable, "-m", "soliton_harness.cli", "placement", "--plan-all", str(coreml), "--out", str(out)]
+    return subprocess.run(argv, check=False, close_fds=False).returncode   # posix_spawn: no fork of this process
+
+
+def bucket_shapes(checkpoint, components, buckets):
+    """The --shape arguments of every entry point the checkpoint's spec declares, each that has a KV capacity at each
+    of `buckets` and each head at its rows (soliton.trace.stage.shapes_of with the buckets replaced)."""
+    from soliton import authoring, models  # noqa: F401  (importing models registers every family)
+    from soliton.trace import stage
+
+    spec = authoring.author(checkpoint_directory(checkpoint),
+                            components={name: checkpoint_directory(ref) for name, ref in components})
+    shapes = []
+    for entry, S, T in stage.shapes_of(spec):
+        for t in (buckets if T is not None else [None]):
+            if (entry, S, t) not in shapes:
+                shapes.append((entry, S, t))
+    return [f"{entry}={S}" + (f",{T}" if T is not None else "") for entry, S, T in shapes]
+
+
+def convert(args):
+    """`soliton convert`: author, trace, lower, plan, package and verify on one workspace, each stage run from the
+    command line its own command takes, so a conversion is the staged commands' (02-workflow.md); the first stage
+    that fails stops it with its status. Every stage writes its output anew: there is no stage cache."""
+    if problem := lower_problem(args):
+        print(f"soliton convert: {problem}", file=sys.stderr)
+        return 2
+    if args.out.suffix != ".soliton":
+        print(f"soliton convert: {args.out}: a bundle's path ends in .soliton", file=sys.stderr)
+        return 2
+    work = args.work if args.work is not None else pathlib.Path("work") / args.out.stem
+    parser, ref = stages(), str(args.checkpoint)
+    components = [("--component", f"{name}={target}") for name, target in args.component or []]
+
+    def run(name, *argv):
+        print(f"soliton convert: {name}", flush=True)
+        given = parser.parse_args([name, *map(str, argv)])
+        return given.handler(given)
+
+    status = run("author", ref, "-w", work, *(a for pair in components for a in pair))
+    if status:
+        return status
+    shapes = []
+    if args.buckets is not None:
+        try:
+            shapes = bucket_shapes(ref, args.component or [], args.buckets)
+        except (OSError, ValueError) as e:
+            print(f"soliton convert: {e}", file=sys.stderr)
+            return 1
+    lowering = ["--mode", args.mode, "--head-shards", args.head_shards, "--periods", args.periods,
+                *(a for w in dict.fromkeys(args.int8 or ()) for a in ("--int8", w)),
+                *(("--calibration", args.calibration) if args.calibration is not None else ()),
+                *(("--verify-states",) if args.verify_states else ())]
+    residency = work / "residency.json"
+    steps = [("trace", ref, "-w", work, "--device", args.device, *(a for s in shapes for a in ("--shape", s))),
+             ("lower", work, *lowering, "--checkpoint", ref)]
+    for step in steps:
+        if status := run(*step):
+            return status
+    print("soliton convert: plan (soliton placement --plan-all)", flush=True)
+    if status := plan_residency(work / "lowered" / "coreml", residency):
+        print(f"soliton convert: planning the residency failed (status {status})", file=sys.stderr)
+        return status
+    for step in (("package", work, "-o", args.out, "--residency", residency, "--checkpoint", ref,
+                  *(("--allow-degraded",) if args.allow_degraded else ())),
+                 ("verify", args.out), ("inspect", args.out)):
+        if status := run(*step):
+            return status
+    return 0
 
 
 def add_run(subparsers):
