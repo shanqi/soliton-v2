@@ -140,7 +140,7 @@
           "first_divergence": {"type": ["integer", "null"], "minimum": 0},
           "detail": {"type": "string", "minLength": 1},
           "inputs": {
-            "description": "What the speculative exactness oracle judged: the streams file's SHA-256, what the invocation asked the streams to hold, how many streams there were and the tie margin it was given.",
+            "description": "What the speculative exactness oracle judged: the streams file's SHA-256, what the invocation asked the streams to hold, how many streams there were, the tie margin it was given and, when a first divergence lay at or above the margin, the exact model that judged it on appeal (ADR-051).",
             "type": "object",
             "additionalProperties": false,
             "required": ["streams_sha256", "prompts", "generate_tokens", "stop_at_eos", "streams", "tie_margin"],
@@ -150,7 +150,18 @@
               "generate_tokens": {"type": "integer", "minimum": 1, "maximum": 1024},
               "stop_at_eos": {"type": "boolean"},
               "streams": {"type": "integer", "minimum": 1},
-              "tie_margin": {"type": "number", "minimum": 0}
+              "tie_margin": {"type": "number", "minimum": 0},
+              "appeal": {
+                "description": "The exact model that judged the appeals: the reference checkpoint as the evaluation named it, its revision and its content hash; run in MLX at float32 activations, TF32 off.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["checkpoint", "revision", "content_hash"],
+                "properties": {
+                  "checkpoint": {"type": "string", "minLength": 1},
+                  "revision": {"$ref": "#/$defs/revision"},
+                  "content_hash": {"$ref": "#/$defs/sha256"}
+                }
+              }
             }
           }
         },

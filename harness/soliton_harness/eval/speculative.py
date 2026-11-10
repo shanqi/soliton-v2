@@ -26,6 +26,13 @@ outside the trust lock (and $SOLITON_SCHEMAS), so no rule that decides the verdi
 - a stream without a divergence passes; one whose first divergence has a gap under the tie margin passes as a tie, and
   one whose gap is at or above it fails, both logged with the position, the two tokens, the margin and the gap; the
   tokens after a first divergence are not compared, since the two streams then continue different texts;
+- a first divergence at or above the margin is judged again on appeal (ADR-051): plain decode is itself an fp16
+  program that drifts from the exact model along a run (EXP-0062), so its gap holds its own error as well as the
+  stream's. The exact model is the reference checkpoint in MLX at float32 activations, TF32 off (exact.py), run over
+  the prompt and the stream's tokens before the divergence, in a process of its own, after the oracle has released
+  the bundle (the two may not fit in memory together). The stream passes as a tie on appeal when the exact model ranks
+  its token within the same margin of its first choice, and fails otherwise; both gaps are logged, and the result's
+  `inputs` names the checkpoint that judged the appeals;
 - a stream that ends where plain decode goes on, or goes on past plain decoding's end of text, the tokens equal until
   there, fails.
 
@@ -51,14 +58,15 @@ import re
 
 import numpy as np
 
-from .. import schemas
-from . import runner
+from .. import checkpoints, schemas
+from . import exact, runner
 
 NAME = "speculative_exactness"
 FORMAT = "soliton-token-streams"
 MAX_TOKENS = 1024
 SHOWN = 3                       # ties and failures named in the oracle's detail; the samples keep every stream
 GIVEN = "given"                 # --stream-prompts for prompts given as ids, judged as given
+APPEAL = "tie_on_appeal"        # a first divergence at or above the margin that the exact model ranks within it
 UNITS = ("cpu_and_ne", "cpu_only")
 KEYS = frozenset({"format", "format_version", "bundle_hash", "driver", "sampling", "units", "generate_tokens",
                   "stop_at_eos", "prompt_set", "recorder", "streams"})
@@ -390,14 +398,61 @@ def describe(row, margin):
         return f"ends after {i} tokens where plain decode goes on (equal until then): fails"
     if row["verdict"] == "ran_past_end":
         return f"goes on at token {i}, after plain decoding's end of text (equal until then): fails"
-    what = "a tie, passes" if row["passed"] else "above the tie margin, fails"
-    return (f"diverges at token {i}, {what}: plain decode's {row['plain_token']} against the stream's {row['token']}, "
+    what = {"tie": "a tie, passes", APPEAL: "a tie on appeal, passes"}.get(row["verdict"],
+                                                                           "above the tie margin, fails")
+    said = (f"diverges at token {i}, {what}: plain decode's {row['plain_token']} against the stream's {row['token']}, "
             f"which lies {row['gap']:.4g} below it (its top two {row['top_two_margin']:.4g} apart; tie margin "
             f"{margin:g})")
+    if row.get("exact_gap") is not None:
+        said += (f"; the exact model puts the stream's token {row['exact_gap']:.4g} below its first choice "
+                 f"{row['exact_top1']}")
+    return said
 
 
-def oracle(run, bundle, prepared, margin, log=print):
-    """The oracle over every stream of a prepared file (prepare): its result and its samples."""
+class ExactModel:
+    """The appeal's exact model (ADR-051): the reference checkpoint, resolved, run by exact.run in a process of its
+    own; `identity` is what the result's `inputs` records."""
+
+    def __init__(self, checkpoint, revision=None, run=None):
+        self.path = checkpoints.resolve(checkpoint, revision)
+        self.identity = {"checkpoint": str(checkpoint), "revision": revision,
+                         "content_hash": checkpoints.content_hash(self.path)}
+        self.run = run or exact.run
+
+    def answers(self, cases):
+        result = self.run(self.path, cases)
+        self.identity = {**self.identity, "versions": result["versions"]}
+        return result["answers"]
+
+
+def appeal(rows, streams, margin, model, log=print):
+    """ADR-051: each row whose first divergence lies at or above the margin in plain decode's logits, judged again by
+    the exact model (`model`: ExactModel or alike) over the prompt and the stream's tokens before it; a row the exact
+    model ranks within the margin becomes a tie on appeal and passes. Every appealed row keeps both gaps."""
+    pending = [r for r in rows if r["verdict"] == "above_margin"]
+    if not pending:
+        return
+    by_id = {s["prompt_id"]: s for s in streams}
+    cases = [{"ids": by_id[r["prompt_id"]]["prompt_tokens"] + by_id[r["prompt_id"]]["tokens"][:r["first_divergence"]],
+              "tokens": [r["token"], r["plain_token"]]} for r in pending]
+    found = model.answers(cases)
+    if len(found) != len(pending):
+        raise runner.RunError(f"the exact model answered {len(found)} of {len(pending)} appeals")
+    for row, answer in zip(pending, found, strict=True):
+        top, (token, plain) = answer["top1_logit"], answer["logits"]
+        if not all(math.isfinite(v) for v in (top, token, plain)):
+            raise runner.RunError(f"{row['prompt_id']}: the exact model gave non-finite logits on appeal")
+        row.update(exact_top1=int(answer["top1"]), exact_gap=float(top - token), exact_gap_plain=float(top - plain))
+        if row["exact_gap"] < margin:
+            row.update(verdict=APPEAL, passed=True)
+        log(f"  {NAME}: {row['prompt_id']}: on appeal: {describe(row, margin)}")
+
+
+def oracle(run, bundle, prepared, margin, log=print, exact_model=None):
+    """The oracle over every stream of a prepared file (prepare): its result and its samples. `exact_model`, a
+    callable that gives the appeal's exact model (ExactModel), is called only when a first divergence lies at or above
+    the margin; the bundle is released first (`run.close()`), since nothing runs on it after this oracle, the last,
+    and the exact model may not fit beside it. Without it, such a divergence fails without appeal."""
     document = prepared["document"]
     stop = set(bundle.stop_ids()) if document["stop_at_eos"] else set()
     rows = []
@@ -405,19 +460,32 @@ def oracle(run, bundle, prepared, margin, log=print):
         row = judge(run, stream, document["generate_tokens"], stop, margin)
         rows.append(row)
         log(f"  {NAME}: {row['prompt_id']}: {describe(row, margin)}")
-    ties = [r for r in rows if r["verdict"] == "tie"]
+    appealed = None
+    if exact_model is not None and any(r["verdict"] == "above_margin" for r in rows):
+        close = getattr(run, "close", None)
+        if close is not None:
+            close()
+        model = exact_model()
+        appeal(rows, document["streams"], margin, model, log)
+        appealed = model.identity
+    ties = [r for r in rows if r["verdict"] in ("tie", APPEAL)]
+    on_appeal = sum(r["verdict"] == APPEAL for r in rows)
     failed = [r for r in rows if not r["passed"]]
     firsts = [r["first_divergence"] for r in rows if r["first_divergence"] is not None]
     detail = (f"{len(rows)} streams of {prepared['prompts']}, {document['generate_tokens']} tokens asked for each"
               + (" (stopping at end of text)" if document["stop_at_eos"] else "")
               + f", tie margin {margin:g} (given): {sum(r['verdict'] == 'identical' for r in rows)} identical, "
-              f"{len(ties)} ties passed, {len(failed)} failed")
+              f"{len(ties)} ties passed" + (f" ({on_appeal} on appeal)" if on_appeal else "")
+              + f", {len(failed)} failed")
     for label, chosen in (("failed", failed), ("tie", ties)):
         detail += "".join(f"; {label}: {r['prompt_id']} {describe(r, margin)}" for r in chosen[:SHOWN])
         if len(chosen) > SHOWN:
             detail += f"; {len(chosen) - SHOWN} more {label} in the samples"
+    if appealed is not None:
+        detail += (f"; appeals judged by the exact model, {appealed['checkpoint']} at float32"
+                   + (f" ({appealed['revision']})" if appealed["revision"] else ""))
     samples = {"file": prepared["path"], "sha256": prepared["sha256"], "prompts": prepared["prompts"],
-               "tie_margin": margin,
+               "tie_margin": margin, "appeal": appealed,
                "generate_tokens": document["generate_tokens"], "stop_at_eos": document["stop_at_eos"],
                "stop_ids": sorted(stop), "units": document["units"], "recorder": document["recorder"],
                "drafter": document.get("drafter"), "streams": rows}
@@ -425,6 +493,8 @@ def oracle(run, bundle, prepared, margin, log=print):
     inputs = {"streams_sha256": prepared["sha256"], "prompts": prepared["asked"],
               "generate_tokens": document["generate_tokens"], "stop_at_eos": document["stop_at_eos"],
               "streams": len(rows), "tie_margin": margin}
+    if appealed is not None:
+        inputs["appeal"] = {k: appealed[k] for k in ("checkpoint", "revision", "content_hash")}
     found = {"name": NAME, "passed": not failed, "first_divergence": min(firsts, default=None), "detail": detail,
              "inputs": inputs}
     return found, samples

@@ -2,8 +2,11 @@
 speculative streams judged against plain decode of a fixed model whose every logit is in
 fixtures/speculative/plain-decode.json, each case with its tie margin and the verdict the oracle must give. Divergences
 whose gap is under the margin pass as ties and those at or above it fail, and both are logged; so are streams that end
-early or run past plain decoding's end of text. Then: what a streams file must hold (refused before anything runs),
-the pinned prompt set, the oracle inside `soliton eval oracles`, and the tiny model's bundle through a real runtime.
+early or run past plain decoding's end of text. A divergence at or above the margin goes on appeal to the exact model
+(ADR-051), here a fake, after the bundle is released, and passes when the exact model ranks the stream's token within
+the margin. Then: what a streams file must hold (refused before anything runs), the pinned prompt set, the oracle
+inside `soliton eval oracles`, the tiny model's bundle through a real runtime, and the exact model on the tiny
+checkpoint in MLX.
 
 This module and its fixtures are protected with the oracle (tools/check_trust_policy.py)."""
 import argparse
@@ -51,13 +54,16 @@ class Plain:
     runtime = "swift"
 
     def __init__(self, fault=None):
-        self.steps, self.sessions, self.nonfinite = 0, 0, 0
+        self.steps, self.sessions, self.nonfinite, self.closed = 0, 0, 0, False
         self.fault = fault or (lambda step, logits: (logits, int(np.argmax(logits))))
 
     def open_session(self, prefill="program", sampling=None):
-        assert prefill == "program" and sampling is None
+        assert prefill == "program" and sampling is None and not self.closed
         self.sessions += 1
         return Replay(self)
+
+    def close(self):
+        self.closed = True
 
     def session(self, prefill="program", sampling=None):
         return runner.Session(self, prefill, sampling)
@@ -67,7 +73,9 @@ class Plain:
 
 
 class Bundle:
-    """What the oracle reads from a bundle: its hash, vocabulary, KV capacity, stop ids, tokenizer and mode."""
+    """What the oracle reads from a bundle: its hash, vocabulary, KV capacity, stop ids, tokenizer and mode, and the
+    checkpoint it was converted from (the appeal's reference)."""
+    manifest = {"model": {"source": "the-reference"}}
 
     def __init__(self, vocab=FIXTURE["vocab"], capacity=64, tokenizer=None, mode="exact"):
         self.content_hash, self.vocab, self.capacity, self.mode = HASH, vocab, capacity, mode
@@ -192,6 +200,75 @@ def test_the_detail_names_a_few_and_the_samples_keep_every_stream(tmp_path):
     assert found["detail"].count("; failed: far-") == speculative.SHOWN
     assert "; 2 more failed in the samples" in found["detail"]
     assert len(samples["streams"]) == speculative.SHOWN + 2
+
+
+class Exact:
+    """A fake exact model for the appeal (ADR-051): it puts each case's stream token `gaps[len(case ids)]` below its
+    first choice, plain decode's token, records the cases, and fails if the bundle was not released before it ran."""
+    identity = {"checkpoint": "the-reference", "revision": None, "content_hash": "sha256:" + "ab" * 32}
+
+    def __init__(self, fake, gaps):
+        self.fake, self.gaps, self.cases = fake, gaps, []
+
+    def answers(self, cases):
+        assert self.fake.closed, "the exact model ran before the bundle was released"
+        self.cases += cases
+        return [{"top1": c["tokens"][1], "top1_logit": 2.0, "logits": [2.0 - self.gaps[len(c["ids"])], 2.0]}
+                for c in cases]
+
+
+def appealed(tmp_path, doc, margin, gaps):
+    fake, made, bundle, lines = Plain(), [], Bundle(), []
+
+    def exact_model():
+        made.append(Exact(fake, gaps))
+        return made[-1]
+
+    prepared = given(bundle, write(tmp_path, doc), margin, doc)
+    found, samples = speculative.oracle(fake, bundle, prepared, margin, log=lines.append, exact_model=exact_model)
+    return found, samples, lines, fake, made
+
+
+def test_a_divergence_above_the_margin_passes_on_appeal_when_the_exact_model_ranks_its_token_within_it(tmp_path):
+    """Plain decode puts the stream's token 7 at token 1 far below its top; the exact model, over the prompt and the
+    stream's tokens before the divergence, ranks it 0.01 below its first choice: a tie on appeal, both gaps logged,
+    and the appeal's model named in the result."""
+    found, samples, lines, fake, (model,) = appealed(tmp_path, document([stream([4, 7, 0], "far")]), 0.0625, {4: 0.01})
+    (row,) = samples["streams"]
+    assert found["passed"] and row["verdict"] == speculative.APPEAL and row["passed"]
+    assert row["gap"] >= 0.0625 and row["exact_gap"] == pytest.approx(0.01) and row["exact_top1"] == 5
+    assert row["exact_gap_plain"] == 0.0 and model.cases == [{"ids": PROMPT + [4], "tokens": [7, 5]}]
+    assert "0 identical, 1 ties passed (1 on appeal), 0 failed" in found["detail"]
+    assert "; appeals judged by the exact model, the-reference at float32" in found["detail"]
+    assert found["inputs"]["appeal"] == {"checkpoint": "the-reference", "revision": None,
+                                         "content_hash": "sha256:" + "ab" * 32}
+    assert samples["appeal"] == Exact.identity
+    assert SAID["above_margin"] in lines[0]
+    assert "on appeal: diverges at token 1, a tie on appeal, passes" in lines[1]
+    assert "the exact model puts the stream's token 0.01 below its first choice 5" in lines[1]
+
+
+def test_a_divergence_the_exact_model_also_puts_at_or_above_the_margin_fails(tmp_path):
+    found, samples, _, _, _ = appealed(tmp_path, document([stream([4, 7, 0], "far")]), 0.0625, {4: 0.0625})
+    (row,) = samples["streams"]
+    assert not found["passed"] and row["verdict"] == "above_margin" and not row["passed"]
+    assert row["exact_gap"] == pytest.approx(0.0625)
+    assert "0 identical, 0 ties passed, 1 failed" in found["detail"]
+    assert "the exact model puts the stream's token 0.0625 below its first choice 5" in found["detail"]
+
+
+def test_only_divergences_at_or_above_the_margin_go_to_the_exact_model_after_the_bundle_is_released(tmp_path):
+    doc = document([stream([4, 5, 2, 1, 3, 7], "same"), stream([4, 6, 0], "tie"), stream([4, 7, 0], "far")])
+    found, samples, _, fake, (model,) = appealed(tmp_path, doc, 0.0625, {4: 0.03})
+    assert found["passed"] and fake.closed and [c["ids"] for c in model.cases] == [PROMPT + [4]]
+    assert [r["verdict"] for r in samples["streams"]] == ["identical", "tie", speculative.APPEAL]
+    assert "exact_gap" not in samples["streams"][1]
+    doc = document([stream([4, 5, 2, 1, 3, 7], "same"), stream([4, 6, 0], "tie")])
+    found, samples, _, fake, made = appealed(tmp_path, doc, 0.0625, {})
+    assert found["passed"] and made == [] and not fake.closed
+    assert samples["appeal"] is None and "appeal" not in found["inputs"]
+    found, _, _ = judged(tmp_path, document([stream([4, 7, 0], "far")]), 0.0625)
+    assert not found["passed"] and "on appeal" not in found["detail"]          # no exact model: no appeal
 
 
 @pytest.mark.parametrize("fault, message", [
@@ -486,11 +563,25 @@ def test_check_inputs_keeps_the_prepared_streams_and_refuses_a_margin_alone(tmp_
     assert taken.speculative_streams["path"] == str(path)
 
 
+class Agreeing:
+    """An exact model that agrees with plain decode: it puts every appealed token a full logit below its first choice,
+    plain decode's token, so that an appeal changes no verdict (the measure tests' exact model unless one says)."""
+    identity = {"checkpoint": "the-reference", "revision": None, "content_hash": "sha256:" + "ef" * 32}
+
+    def __init__(self, checkpoint, revision=None):
+        pass
+
+    def answers(self, cases):
+        return [{"top1": c["tokens"][1], "top1_logit": 1.0, "logits": [0.0, 1.0]} for c in cases]
+
+
 @pytest.fixture
 def only_speculative(monkeypatch):
-    """`oracles.measure` with the eight bundle-run oracles left out, so that the speculative one runs alone."""
+    """`oracles.measure` with the eight bundle-run oracles left out, so that the speculative one runs alone, and an
+    exact model that agrees with plain decode."""
     monkeypatch.setattr(oracles, "NAMES", ())
     monkeypatch.setattr(oracles, "tokenizer_mismatches", lambda bundle, entry: [])
+    monkeypatch.setattr(speculative, "ExactModel", Agreeing)
 
 
 def test_measure_runs_the_oracle_after_the_eight(tmp_path, monkeypatch):
@@ -525,6 +616,32 @@ def test_measure_gates_the_oracle_in_every_mode(tmp_path, only_speculative, mode
     assert lines[0].startswith("  speculative_exactness: case: diverges at token")
     assert lines[-1].startswith(f"  speculative_exactness: {'pass' if passed else 'FAIL'}: 1 streams")
     assert "reported, not gated" not in results[0]["detail"]
+
+
+def test_measure_appeals_to_the_evaluations_own_reference(tmp_path, only_speculative, monkeypatch):
+    """`oracles.measure` gives the oracle the evaluation's reference as its exact model (refs.bundle_source):
+    --reference and --revision when given, else the checkpoint the bundle was converted from, at its revision."""
+    seen = []
+
+    class Reference:
+        identity = {"checkpoint": "src", "revision": None, "content_hash": "sha256:" + "cd" * 32}
+
+        def __init__(self, checkpoint, revision=None):
+            seen.append((checkpoint, revision))
+
+        def answers(self, cases):
+            return [{"top1": c["tokens"][1], "top1_logit": 1.0, "logits": [0.99, 1.0]} for c in cases]
+
+    monkeypatch.setattr(speculative, "ExactModel", Reference)
+    bundle = Bundle()
+    bundle.manifest = {"model": {"source": "src", "revision": "a" * 40}}       # this bundle's own source
+    for reference, revision, want in ((None, None, ("src", "a" * 40)), ("other", "b" * 40, ("other", "b" * 40))):
+        opts = given_options(write(tmp_path, document([stream([4, 7, 0], "far")])), tie_margin=0.0625,
+                             reference=reference, revision=revision)
+        oracles.check_inputs(bundle, opts)
+        results, _, samples = oracles.measure(bundle, (None, None), Plain(), opts, log=lambda line: None)
+        assert results[0]["passed"] and seen[-1] == want
+        assert samples["speculative_exactness"]["streams"][0]["verdict"] == speculative.APPEAL
 
 
 def test_measure_leaves_the_oracle_out_without_streams(only_speculative):
@@ -707,3 +824,42 @@ def test_the_oracle_stops_at_the_bundles_own_end_of_text_ids(stopping, tmp_path)
         _, samples = speculative.oracle(run, bundle, given(bundle, write(tmp_path, running, "running.json"), 0.0,
                                                            running), 0.0, log=lambda line: None)
         assert samples["streams"][0]["verdict"] == "ended_early" and samples["streams"][0]["first_divergence"] == k + 1
+
+
+@pytest.fixture(scope="module")
+def tiny_checkpoint(tmp_path_factory):
+    import mlx.core as mx
+
+    from soliton.models.qwen3_5.tests.configs import write_tiny
+
+    return write_tiny(tmp_path_factory.mktemp("exact"), mx.bfloat16)
+
+
+def test_the_exact_model_reads_a_cases_end_through_its_chunks_as_one_pass_does(tiny_checkpoint):
+    """exact.answers runs a case in chunks of CHUNK through a prompt cache and keeps its last position: for a case
+    longer than a chunk, the first choice and the asked tokens' logits one pass over the whole case gives."""
+    import mlx.core as mx
+    from mlx_lm.utils import load_model
+
+    from soliton_harness.eval import exact
+
+    model, _ = load_model(tiny_checkpoint)
+    model.set_dtype(mx.float32)
+    ids = [int(t) for t in np.random.default_rng(0).integers(2, 1024, exact.CHUNK + 37)]
+    (answer,) = exact.answers(model, [{"ids": ids, "tokens": [5, 9]}])
+    whole = np.asarray(model(mx.array([ids]))[0, -1].astype(mx.float32), np.float64)
+    assert answer["top1"] == int(np.argmax(whole))
+    assert answer["top1_logit"] == pytest.approx(float(whole.max()), abs=5e-3)
+    assert answer["logits"] == pytest.approx([float(whole[5]), float(whole[9])], abs=5e-3)
+
+
+def test_the_exact_model_runs_in_a_process_of_its_own_with_tf32_off(tiny_checkpoint, monkeypatch):
+    from soliton_harness.eval import exact
+
+    result = exact.run(tiny_checkpoint, [{"ids": [5, 17, 23, 9], "tokens": [1, 2]}])
+    (answer,) = result["answers"]
+    assert 0 <= answer["top1"] < 1024 and np.isfinite([answer["top1_logit"], *answer["logits"]]).all()
+    assert answer["top1_logit"] >= max(answer["logits"]) and set(result["versions"]) == {"mlx", "mlx_lm"}
+    monkeypatch.setenv("MLX_ENABLE_TF32", "1")
+    with pytest.raises(exact.ExactError, match="MLX_ENABLE_TF32=0"):
+        exact.main([str(tiny_checkpoint), "cases.json", "answers.json"])

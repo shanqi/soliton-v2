@@ -28,9 +28,10 @@ render as the reference rendered it (`oracles.tokenizer_mismatches` = 0).
 
 With `--speculative STREAMS --tie-margin M`, a ninth oracle follows the eight: speculative_exactness (speculative.py,
 plan step 2.6), recorded speculative token streams judged against the bundle's own plain decode, a first divergence
-under the bundle's tie margin passing as a tie, logged. It is gated in every fidelity mode, since it compares the
-bundle with itself. Its file is checked against the bundle before anything runs (check_inputs), so a file that does
-not hold what it claims stops the evaluation, which then cannot run.
+under the bundle's tie margin passing as a tie, logged, and one at or above it judged again on appeal by the exact
+model, the evaluation's reference checkpoint in MLX at float32 (ADR-051). It is gated in every fidelity mode, since it
+compares the bundle with itself. Its file is checked against the bundle before anything runs (check_inputs), so a file
+that does not hold what it claims stops the evaluation, which then cannot run.
 
 `first_divergence` is the earliest token index at which two token streams part (pins, determinism, fresh context,
 speculative exactness; for the seams the greedy tokens after the seam, reported, not gated), or for teacher-forced
@@ -402,8 +403,12 @@ def measure(bundle, entries, run, options, log=print):
     streams = getattr(options, "speculative_streams", None)
     table = dict(ORACLES)
     if streams is not None:
-        table[speculative.NAME] = lambda run, bundle, entry, log: speculative.oracle(run, bundle, streams,
-                                                                                    options.tie_margin, log)
+        def exact_model():          # the appeal's (ADR-051): the reference the evaluation's entries came from
+            return speculative.ExactModel(*refs.bundle_source(bundle.manifest, getattr(options, "reference", None),
+                                                               getattr(options, "revision", None)))
+
+        table[speculative.NAME] = lambda run, bundle, entry, log: speculative.oracle(
+            run, bundle, streams, options.tie_margin, log, exact_model=exact_model)
     results, samples = [], {}
     for name in NAMES + ((speculative.NAME,) if streams is not None else ()):
         before = getattr(run, "nonfinite", 0)
