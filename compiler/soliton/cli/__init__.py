@@ -190,8 +190,7 @@ def lower_options(p):
                         "states for a rollback (verify_states_t<T>; ADR-042's experiment S-3)")
     p.add_argument("--decay", choices=["plain", "two-part"], default="plain",
                    help="how DeltaNet recurrent states decay: plain (one fp16 state, g applied in fp16) or two-part "
-                        "(each state held as two fp16 halves, 1 - g taken to fp16's relative precision; ADR-052, "
-                        "proposed)")
+                        "(each state held as two fp16 halves, 1 - g taken to fp16's relative precision; ADR-052)")
 
 
 def lower_problem(args, backend="coreml"):
