@@ -118,6 +118,15 @@ def speculating(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
+def speculating_two_part(tmp_path_factory):
+    """`speculating`'s bundle with its DeltaNet recurrent states in two halves (`--decay two-part`, ADR-052): the bundle
+    and its workspace."""
+    path, work, _ = packaged(tmp_path_factory.mktemp("speculating_two_part"), verify=True, drafter=True,
+                             decay="two-part")
+    return path, work
+
+
+@pytest.fixture(scope="module")
 def two_segments(tmp_path_factory):
     """The tiny model at 8 layers, two periods of its schedule and so two segments, each with a prefill function,
     packaged at KV capacity 256."""

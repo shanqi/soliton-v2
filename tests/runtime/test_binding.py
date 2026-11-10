@@ -8,7 +8,15 @@ import os
 
 import numpy as np
 import pytest
-from test_prototype import PROMPT, drafted, speculating, tiny, two_segments, verifying  # noqa: F401 - fixtures
+from test_prototype import (  # noqa: F401 - fixtures
+    PROMPT,
+    drafted,
+    speculating,
+    speculating_two_part,
+    tiny,
+    two_segments,
+    verifying,
+)
 
 from soliton_runtime import binding, prototype
 
@@ -332,7 +340,22 @@ def test_rows_a_step_rejected_leave_nothing_behind(lib, speculating):  # noqa: F
     """Rollback (iii) with the KV masks: a step whose last draft is rejected leaves the next step, which replays the
     accepted rows from the snapshot, bit for bit the same whatever the rejected token was. The rejected rows' KV
     columns lie past that step's position, and its DeltaNet states come back from the snapshot."""
-    path, _ = speculating
+    rejected_rows_leave_nothing(speculating[0])
+
+
+def test_a_two_part_bundle_rolls_both_halves_back(lib, speculating_two_part):  # noqa: F811
+    """ADR-052 under rollback (iii): the snapshot holds each recurrent state's low half as it holds the high half, so
+    the step after a rejected draft is bit for bit the same whatever the rejected token was, as for one fp16 half."""
+    import json
+
+    path, _ = speculating_two_part
+    states = json.loads((path / "manifest.json").read_text())["components"][0]["states"]
+    recurrent = next(s for s in states if s["kind"] == "recurrent")
+    assert recurrent["decay"] == "two_part" and recurrent["names"] == ["recurrent", "recurrent_lo"]
+    rejected_rows_leave_nothing(path)
+
+
+def rejected_rows_leave_nothing(path):
     prompt = PROMPT[:30]
     with binding.open(path, units="cpu_only") as bundle:
         with bundle.session(driver="speculative", drafter="caller") as probe:
