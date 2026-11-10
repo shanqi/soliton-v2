@@ -188,6 +188,10 @@ def lower_options(p):
     p.add_argument("--verify-states", action="store_true",
                    help="also lower each verify module as its `states` variant, which returns every row's DeltaNet "
                         "states for a rollback (verify_states_t<T>; ADR-042's experiment S-3)")
+    p.add_argument("--decay", choices=["plain", "two-part"], default="plain",
+                   help="how DeltaNet recurrent states decay: plain (one fp16 state, g applied in fp16) or two-part "
+                        "(each state held as two fp16 halves, 1 - g taken to fp16's relative precision; ADR-052, "
+                        "proposed)")
 
 
 def lower_problem(args, backend="coreml"):
@@ -308,10 +312,11 @@ def lower(args):
     try:
         statistics = calibration(args.calibration) if args.calibration is not None else None
         int8 = tuple(dict.fromkeys(args.int8 or ()))
-        backend = coreml_backend(args.work, args.checkpoint, statistics, {"mode": args.mode, "int8": list(int8)}) \
-            if args.backend == "coreml" else None
+        decay = args.decay.replace("-", "_")
+        fidelity = {"mode": args.mode, "int8": list(int8), **({"decay": decay} if decay != "plain" else {})}
+        backend = coreml_backend(args.work, args.checkpoint, statistics, fidelity) if args.backend == "coreml" else None
         stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend, int8=int8,
-                    verify_states=args.verify_states)
+                    verify_states=args.verify_states, decay=decay)
     except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton lower: {e}", file=sys.stderr)
         return 1
@@ -535,7 +540,8 @@ def convert(args):
     lowering = ["--mode", args.mode, "--head-shards", args.head_shards, "--periods", args.periods,
                 *(a for w in dict.fromkeys(args.int8 or ()) for a in ("--int8", w)),
                 *(("--calibration", args.calibration) if args.calibration is not None else ()),
-                *(("--verify-states",) if args.verify_states else ())]
+                *(("--verify-states",) if args.verify_states else ()),
+                *(("--decay", args.decay) if args.decay != "plain" else ())]
     steps = [("author", COMPILER, "author", ref, "-w", work,
               *(a for name, target in args.component or [] for a in ("--component", f"{name}={target}"))),
              ("trace", COMPILER, "trace", ref, "-w", work, "--device", args.device,

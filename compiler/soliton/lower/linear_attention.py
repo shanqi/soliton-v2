@@ -36,6 +36,20 @@ scale. A padded row's recurrent state is the last real row's; its window would h
 the window of row min(t, length − 1). The variant writes the last row's recurrent state, the same sum as the plain
 chunk's (EXP-0012's rule: every read of the state precedes its write); its conv window is the plain one.
 
+With `decay` "two_part" (ADR-052; EXP-0065's V3) each recurrent state S is held as two fp16 halves: hi, the state as
+plain decay holds it, and lo, a state `<name>_lo[i]` of the same shape, dtype and scale; S = hi + lo. The decay applies
+as S − c·S with c = 1 − g carried at 2^K from the rate itself (2^K·rate = softplus·(2^K·exp(A_log)), at most
+RATE_CAP), so that fp16 resolves c relative to c rather than to 1, where it rounds g to 1 below 1 − g = 2.4e-4: for
+rates up to SERIES_TOP c = r(1 − r/2(1 − r/3(… (1 − r/7)))), above them 2^K·(1 − g), blended over [1, 1 + 1/64]. A
+step's update U = k⊗δ − c·hi + g·lo enters hi as a TwoSum: s = hi + U, and lo keeps its rounding error err. The value
+written back to hi is s + err, which is s bit for bit in fp16 and is computed after every read of hi: a TwoSum that
+wrote s itself back read hi after its write, which the Neural Engine refuses (EXP-0012's rule; EXP-0065). Every
+other read of the state reads hi + lo, the state itself in float32 and hi bit for bit in fp16 (lo is at most half an
+ulp of hi): decode's recall and δ, from g·(hi + lo), and a chunk's recall; decode's output reads the value written. A
+chunk applies its decay over its rows, γ_S, in the same form, c_S from the sum of its rows' scaled rates (each at most
+SERIES_TOP's, so that the sum stays an fp16 number); its `states` variant returns hi's rows as plain decay does and
+writes the last row with γ_S·lo added as a TwoSum, so that its rows stay the written value's ancestors.
+
 The gates β = sigmoid(b) and g = exp(−exp(A_log)·softplus(a + dt_bias)) are computed in float32, as mlx-lm's recurrence
 is (it takes sigmoid and softplus in the input dtype), with the composed sigmoid, SiLU and softplus of activations.py
 (EXP-0012). EXP-0012's rules hold: a next state is
@@ -44,6 +58,7 @@ last output from the written states: the last real row's, the same value when th
 state is an ancestor of its write; matmuls are rank 4 on equal batch axes (constants are tiled per head). The one
 transpose is prefill's channels-first view of the window's last K − 1 rows. The check is fp32 tolerance, the states
 compared through their realizations."""
+import dataclasses
 import math
 
 from soliton import ir
@@ -56,6 +71,10 @@ PASS = "P8b"
 TAPS, MMGY, ROWS, HEADS = "taps", "mmgy", "bc1s", "bc1s_heads"
 BLOCK = 16
 SCORE_SCALE = 2.0 ** 8
+DECAYS = ("plain", "two_part")     # how a recurrent state decays (ADR-052): one fp16 state, or hi + lo
+K = 8                              # two_part: c and the rate are carried at 2^K (fp16 normal down to rate 2.4e-7)
+RATE_CAP = 30000.0                 # two_part: 2^K·rate's bound, below fp16's largest number
+SERIES_TOP = 1.0625                # two_part: the series' largest rate; 1 − g above it
 
 
 def filled(shape, at):
@@ -66,11 +85,15 @@ def filled(shape, at):
 
 
 class DeltaNet:
-    def __init__(self, f, block=BLOCK, scales=None, positions=False):
+    def __init__(self, f, block=BLOCK, scales=None, positions=False, decay="plain"):
+        if decay not in DECAYS:
+            raise ValueError(f"no decay {decay!r}: one of {', '.join(DECAYS)}")
         self.f, self.g, self.block, self.scales, self.positions = f, Graph(f), block, scales or {}, positions
+        self.decay = decay
         self.values, self.ops, self.n = dict(self.g.values), [], 0
         self.args, self.results, self.selects, self.masks = {}, {}, {}, {}
         self.rows = []                                  # (value, role): each row's states, with `positions`
+        self.lo = {}                                    # two_part: a standard state → (its lo argument, lo written)
 
     def new(self, shape, dtype, layout, hint):
         self.n += 1
@@ -106,6 +129,51 @@ class DeltaNet:
         if std not in self.args:
             self.args[std] = self.new(shape, dtype, layout, std)
         return self.args[std]
+
+    def lo_arg(self, std, shape, dtype, layout):
+        """two_part: the argument holding the low half of the standard state `std`, of its realized shape."""
+        if std not in self.lo:
+            self.lo[std] = [self.new(shape, dtype, layout, f"{std}.lo"), None]
+        return self.lo[std][0]
+
+    def complement(self, rate_s, g, origin, layout="std"):
+        """two_part: 2^K·(1 − g) to fp16's relative precision, from the rate carried at 2^K (`rate_s`, at most
+        RATE_CAP) and g = exp(−rate) itself: the series r·(1 − r/2·(1 − r/3·(… (1 − r/7)))) for rates up to
+        SERIES_TOP (truncated at r^8/8!, under 4e-5 of c), 2^K·(1 − g) above them, blended over [1, 1 + 1/64] as
+        (1 − m)·series + m·(1 − g), which is exactly the second where m = 1."""
+        one, c = self.one, (lambda x: self.const(x, origin))
+        r = one("ne.mul", [one("ne.minimum", [rate_s, c(SERIES_TOP * 2.0 ** K)], {}, origin, layout), c(2.0 ** -K)],
+                {}, origin, layout)
+        t = one("ne.sub", [c(1.0), one("ne.mul", [r, c(1 / 7)], {}, origin, layout)], {}, origin, layout)
+        for k in (6, 5, 4, 3, 2):
+            t = one("ne.sub", [c(1.0), one("ne.mul", [one("ne.mul", [r, c(1 / k)], {}, origin, layout), t], {}, origin,
+                                            layout)], {}, origin, layout)
+        series = one("ne.mul", [rate_s, t], {}, origin, layout)
+        direct = one("ne.mul", [one("ne.sub", [c(1.0), g], {}, origin, layout), c(2.0 ** K)], {}, origin, layout)
+        ramp = one("ne.mul", [one("ne.sub", [rate_s, c(2.0 ** K)], {}, origin, layout), c(64 / 2.0 ** K)], {}, origin,
+                   layout)
+        m = one("ne.minimum", [one("ne.maximum", [ramp, c(0.0)], {}, origin, layout), c(1.0)], {}, origin, layout)
+        rest = one("ne.sub", [c(1.0), m], {}, origin, layout)
+        return one("ne.add", [one("ne.mul", [rest, series], {}, origin, layout),
+                              one("ne.mul", [m, direct], {}, origin, layout)], {}, origin, layout)
+
+    def two_sum(self, a, b, origin, layout):
+        """(s, err): s = a + b rounded and err its rounding error, exactly, in any rounding to nearest (Knuth's
+        TwoSum: no order between |a| and |b| assumed)."""
+        one = self.one
+        s = one("ne.add", [a, b], {}, origin, layout)
+        bb = one("ne.sub", [s, a], {}, origin, layout)
+        err = one("ne.add", [one("ne.sub", [a, one("ne.sub", [s, bb], {}, origin, layout)], {}, origin, layout),
+                             one("ne.sub", [b, bb], {}, origin, layout)], {}, origin, layout)
+        return s, err
+
+    def two_part_write(self, hi, u, state, lo_st, origin):
+        """two_part: the next (hi, lo) for hi + U, hi read from the state: (s, err) = TwoSum(hi, U), hi's next value
+        s + err (s in fp16, computed after every read of hi), lo's err. Returns hi's written value."""
+        s, err = self.two_sum(hi, u, origin, MMGY)
+        written = self.as_state(self.one("ne.add", [s, err], {}, origin, MMGY), state, origin, MMGY)
+        self.lo[state][1] = self.as_state(err, state, origin, MMGY)
+        return written
 
     def emitter(self, origin, layout="std"):
         """(emit, const) for the composed activations."""
@@ -268,15 +336,29 @@ class DeltaNet:
         v_row = self.one("ne.reshape", [v], {"shape": [1, hk, 1, r * dv]}, op, MMGY)
         beta = self.expanded(activations.sigmoid(*self.emitter(op), b), hk, r, dv, op)
         softplus = activations.softplus(*self.emitter(op), self.one("ne.add", [a, dt_bias], {}, op))
-        rate = self.one("ne.mul", [softplus, self.one("ne.exp", [a_log], {}, op)], {}, op)
-        decay = self.expanded(self.one("ne.exp", [self.one("ne.mul", [rate, self.const(-1.0, op)], {}, op)], {}, op),
-                              hk, r, dv, op)
-        decayed = self.one("ne.mul", [st, decay], {}, op, MMGY)
+        e_a = self.one("ne.exp", [a_log], {}, op)
+        rate = self.one("ne.mul", [softplus, e_a], {}, op)
+        g = self.one("ne.exp", [self.one("ne.mul", [rate, self.const(-1.0, op)], {}, op)], {}, op)
+        decay = self.expanded(g, hk, r, dv, op)
+        lo_st = self.lo_arg(state, (1, hk, dk, r * dv), self.values[state].dtype, MMGY) \
+            if self.decay == "two_part" else None
+        whole = st if lo_st is None else self.one("ne.add", [st, lo_st], {}, op, MMGY)   # hi + lo: hi itself in fp16
+        decayed = self.one("ne.mul", [whole, decay], {}, op, MMGY)
         recalled = self.one("ne.matmul", [k_row, decayed], {}, op, MMGY)
         delta = self.one("ne.mul", [self.one("ne.sub", [v_row, recalled], {}, op, MMGY), beta], {}, op, MMGY)
-        updated = self.one("ne.add", [decayed, self.one("ne.matmul", [k_row, delta], {"transpose_x": True}, op,
-                                                        MMGY)], {}, op, MMGY)
-        written = self.as_state(updated, state, op, MMGY)
+        outer = self.one("ne.matmul", [k_row, delta], {"transpose_x": True}, op, MMGY)
+        if lo_st is not None:
+            scaled = self.one("ne.mul", [softplus, self.one("ne.mul", [e_a, self.const(2.0 ** K, op)], {}, op)], {},
+                              op)                                     # 2^K·exp(A_log) folds with the weight
+            rate_s = self.one("ne.minimum", [scaled, self.const(RATE_CAP, op)], {}, op)
+            c = self.expanded(self.complement(rate_s, g, op), hk, r, dv, op)          # 2^K·(1 − g)
+            hc = self.one("ne.mul", [self.one("ne.mul", [st, self.const(2.0 ** -K, op)], {}, op, MMGY), c], {}, op,
+                          MMGY)                                       # c·hi
+            u = self.one("ne.add", [self.one("ne.sub", [outer, hc], {}, op, MMGY),
+                                    self.one("ne.mul", [lo_st, decay], {}, op, MMGY)], {}, op, MMGY)
+            written = self.two_part_write(st, u, state, lo_st, op)
+        else:
+            written = self.as_state(self.one("ne.add", [decayed, outer], {}, op, MMGY), state, op, MMGY)
         read = self.one("ne.reduce_sum", [self.one("ne.mul", [written, q4], {}, op, MMGY)],
                         {"axes": [2], "keep_dims": True}, op, MMGY)
         self.one("ne.reshape", [read], {"shape": [1, 1, hv, dv]}, op, into=op.results[0])
@@ -284,18 +366,25 @@ class DeltaNet:
         return True
 
     def gates(self, op, a, b, a_log, dt_bias, real):
-        """β and log g for S rows, (1, hv, 1, S) in float32, zero on the rows `real` (the row mask) leaves out."""
+        """β, log g and (two_part, else None) each row's 2^K·rate, at most SERIES_TOP's so that a chunk's sum of them
+        stays an fp16 number, for S rows, (1, hv, 1, S) in float32, zero on the rows `real` (the row mask) leaves
+        out."""
         hv = self.values[a_log].shape[0]
         emit, const = self.emitter(op, HEADS)
         a, b = (self.fp32(self.bc(t, op), op) for t in (a, b))
         bias, log_rate = (self.weight_as(t, (1, hv, 1, 1), layout=HEADS) for t in (dt_bias, a_log))
         beta = activations.sigmoid(emit, const, b)
-        rate = emit("ne.mul", [activations.softplus(emit, const, emit("ne.add", [a, bias], {})),
-                               emit("ne.exp", [log_rate], {})], {})
-        log_g = emit("ne.mul", [rate, const(-1.0)], {})
+        softplus = activations.softplus(emit, const, emit("ne.add", [a, bias], {}))
+        e_a = emit("ne.exp", [log_rate], {})
+        log_g = emit("ne.mul", [emit("ne.mul", [softplus, e_a], {}), const(-1.0)], {})
+        scaled = None
+        if self.decay == "two_part":
+            scaled = emit("ne.minimum", [emit("ne.mul", [softplus, emit("ne.mul", [e_a, const(2.0 ** K)], {})], {}),
+                                         const(SERIES_TOP * 2.0 ** K)], {})
         if real is None:
-            return beta, log_g
-        return emit("ne.mul", [beta, real], {}), emit("ne.mul", [log_g, real], {})
+            return beta, log_g, scaled
+        return (emit("ne.mul", [beta, real], {}), emit("ne.mul", [log_g, real], {}),
+                None if scaled is None else emit("ne.mul", [scaled, real], {}))
 
     def chunk(self, op):
         """gated_delta over S > 1 rows: the WY form on the mmGy layout."""
@@ -310,7 +399,7 @@ class DeltaNet:
         one = self.one
         st = self.state_arg(state, (1, hk, dk, r * dv), self.values[state].dtype, MMGY)
         qh, kh, vh = (self.bc(t, op) for t in (q, k, v))                     # (1, hk, dk, S), (1, hv, dv, S)
-        beta, log_g = self.gates(op, a, b, a_log, dt_bias, self.row_mask(lengths, s, op) if mask else None)
+        beta, log_g, scaled = self.gates(op, a, b, a_log, dt_bias, self.row_mask(lengths, s, op) if mask else None)
         incl = self.filled((1, 1, s, s), lambda i: i[3] <= i[2], op)                    # s ≤ t
         below = self.filled((1, 1, s, s), lambda i: i[3] < i[2], op)                    # s < t
         incl_h, below_h = self.tiled(incl, hv, op), self.tiled(below, hv, op)
@@ -329,8 +418,11 @@ class DeltaNet:
                              op)                                              # c · q_t · k_s
         coupling = one("ne.mul", [one("ne.mul", [keys, one("ne.mul", [decays, below], {}, op, HEADS)], {}, op, HEADS),
                                   one("ne.reshape", [beta], {"shape": [1, hv, s, 1]}, op, HEADS)], {}, op, HEADS)
-        recall = one("ne.matmul", [st, one("ne.concat", [qh, kh], {"axis": 3}, op, HEADS)], {"transpose_x": True}, op,
-                     MMGY)                                                    # S·q_t and S·k_t, (1, hk, r·dv, 2S)
+        lo_st = self.lo_arg(state, (1, hk, dk, r * dv), self.values[state].dtype, MMGY) \
+            if self.decay == "two_part" else None
+        whole = st if lo_st is None else one("ne.add", [st, lo_st], {}, op, MMGY)   # hi + lo: hi itself in fp16
+        recall = one("ne.matmul", [whole, one("ne.concat", [qh, kh], {"axis": 3}, op, HEADS)], {"transpose_x": True},
+                     op, MMGY)                                                # S·q_t and S·k_t, (1, hk, r·dv, 2S)
         halves = (one("ne.slice", [recall], {"begin": [0, 0, 0, i * s], "end": [1, hk, r * dv, (i + 1) * s]}, op,
                       MMGY) for i in (0, 1))
         read_q, read_k = (one("ne.reshape", [h], {"shape": [1, hv, dv, s]}, op, HEADS) for h in halves)
@@ -346,12 +438,27 @@ class DeltaNet:
             updated = one("ne.slice", [rows], {"begin": [0, 0, 0, (s - 1) * r * dv], "end": [1, hk, dk, s * r * dv]},
                           op, MMGY)
             self.rows.append((self.as_state(rows, state, op, MMGY), "recurrent_rows"))
+            if lo_st is None:
+                written = self.as_state(updated, state, op, MMGY)
+            else:                       # the last row, γ_S·lo added: its rows stay the written value's ancestors
+                lo_decayed = one("ne.mul", [lo_st, self.expanded(gamma_s, hk, r, dv, op)], {}, op, MMGY)
+                written = self.two_part_write(updated, lo_decayed, state, lo_st, op)
         else:
             grouped = one("ne.reshape", [one("ne.mul", [u, to_end], {}, op, HEADS)], {"shape": [1, hk, r * dv, s]},
                           op, MMGY)
-            updated = one("ne.add", [one("ne.mul", [st, self.expanded(gamma_s, hk, r, dv, op)], {}, op, MMGY),
-                                     one("ne.matmul", [kh, grouped], {"transpose_y": True}, op, MMGY)], {}, op, MMGY)
-        written = self.as_state(updated, state, op, MMGY)
+            decay_s = self.expanded(gamma_s, hk, r, dv, op)                  # γ_S, (1, hk, 1, r·dv)
+            if lo_st is None:
+                kept = one("ne.mul", [st, decay_s], {}, op, MMGY)
+                added = one("ne.matmul", [kh, grouped], {"transpose_y": True}, op, MMGY)
+                written = self.as_state(one("ne.add", [kept, added], {}, op, MMGY), state, op, MMGY)
+            else:                       # c_S = 1 − γ_S from the rows' summed rates, as decode takes c from one rate
+                added = one("ne.matmul", [kh, grouped], {"transpose_y": True}, op, MMGY)
+                total = one("ne.reduce_sum", [scaled], {"axes": [3], "keep_dims": True}, op, HEADS)
+                c_s = self.expanded(self.complement(total, gamma_s, op, HEADS), hk, r, dv, op)
+                hc = one("ne.mul", [one("ne.mul", [st, self.const(2.0 ** -K, op)], {}, op, MMGY), c_s], {}, op, MMGY)
+                u_s = one("ne.add", [one("ne.sub", [added, hc], {}, op, MMGY),
+                                     one("ne.mul", [lo_st, decay_s], {}, op, MMGY)], {}, op, MMGY)
+                written = self.two_part_write(st, u_s, state, lo_st, op)
         q_last = one("ne.slice", [qh], {"begin": [0, 0, 0, s - 1], "end": [1, hk, dk, s]}, op, HEADS)
         y_last = one("ne.reduce_sum", [one("ne.mul", [written, q_last], {}, op, MMGY)],
                      {"axes": [2], "keep_dims": True}, op, MMGY)             # the last row from the written state
@@ -439,19 +546,62 @@ class DeltaNet:
                 self.ops.append(op)
         if not self.args:
             return f, {}
-        args = [ir.Port(self.args.get(p.value, p.value), p.role, p.state) for p in f.args]
-        results = [ir.Port(self.results.get(p.value, p.value), p.role, p.state) for p in f.results] + \
-            [ir.Port(v, role) for v, role in self.rows]
-        out = ir.Function(f.name, f.entry, args, results, f.states, list(self.values.values()), self.ops, f.regions)
+        args, results, names = [], [], list(f.states)
+        for p in f.args:                                # each two_part state's low half right after it
+            args.append(ir.Port(self.args.get(p.value, p.value), p.role, p.state))
+            if p.value in self.lo:
+                args.append(ir.Port(self.lo[p.value][0], f"{p.role}_lo", low_half(p.state)))
+                if low_half(p.state) not in names:
+                    names.insert(names.index(p.state) + 1 if p.state in names else len(names), low_half(p.state))
+        for p in f.results:
+            results.append(ir.Port(self.results.get(p.value, p.value), p.role, p.state))
+            std = next((q.value for q in f.args if p.state is not None and q.state == p.state), None)
+            if std in self.lo:
+                results.append(ir.Port(self.lo[std][1], p.role.replace("_out", "_lo_out"), low_half(p.state)))
+        results += [ir.Port(v, role) for v, role in self.rows]
+        out = ir.Function(f.name, f.entry, args, results, names, list(self.values.values()), self.ops, f.regions)
         states = {q.state: tuple(self.values[self.args[q.value]].shape) for q in f.args if q.value in self.args}
+        states.update({low_half(q.state): states[q.state] for q in f.args if q.value in self.lo})
         return substitute(out, out.ops, {}), states
 
 
-def run(module, block=BLOCK, positions=False):
+def low_half(state):
+    """two_part: the state holding the low half of `state`: `recurrent[3]` → `recurrent_lo[3]`."""
+    base, _, rest = state.partition("[")
+    return f"{base}_lo[{rest}"
+
+
+def declared_halves(module, changed):
+    """The module's StateDecls with each two_part state's low half declared beside its high half, as the high half's
+    copy (kind, dtype, capacity, update, scale): `changed` names them as restated() takes it, a template function's
+    ports naming its first instance's states."""
+    have = {s.name: s for s in module.states}
+    added = []
+    for name, states in changed.items():
+        template = next((t for t in module.templates if t.function == name), None)
+        blocks = [i.name.removeprefix("layer") for i in template.instances] if template else [None]
+        for state in states:
+            base = state.split("[")[0]
+            if not base.endswith("_lo"):
+                continue
+            for j in blocks:
+                lo = state if j is None else f"{base}[{j}]"
+                hi = lo.replace("_lo[", "[")
+                if lo not in have and hi in have:
+                    have[lo] = dataclasses.replace(have[hi], name=lo)
+                    added.append(have[lo])
+    return [*module.states, *added]
+
+
+def run(module, block=BLOCK, positions=False, decay="plain"):
     """P8b over every function of the module but the composites' reference functions, prefill's solve in diagonal
     blocks of up to `block` rows; every block's DeltaNet states take their realized shapes, and reference functions no
     composite names any more go. Each recurrent state's `scale` (P4's) bounds its chunk's score scale. With
-    `positions`, a block over S > 1 rows also returns each row's states (`conv_rows`, `recurrent_rows`)."""
+    `positions`, a block over S > 1 rows also returns each row's states (`conv_rows`, `recurrent_rows`). With `decay`
+    "two_part" every recurrent state gains its low half, declared as its copy, and the module's metadata records the
+    decay under `lowering`."""
+    if decay not in DECAYS:
+        raise ValueError(f"no decay {decay!r}: one of {', '.join(DECAYS)}")
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
     scales = {s.name: s.scale for s in module.states}
     functions, changed = [], {}
@@ -459,11 +609,16 @@ def run(module, block=BLOCK, positions=False):
         if f.name in references:
             functions.append(f)
             continue
-        g, states = DeltaNet(f, block, scales, positions).run()
+        g, states = DeltaNet(f, block, scales, positions, decay).run()
         functions.append(g)
         if states:
             changed[f.name] = states
-    out = ir.Module(module.stage, module.metadata, module.functions, module.weights, restated(module, changed),
+    declared = ir.Module(module.stage, module.metadata, module.functions, module.weights,
+                         declared_halves(module, changed), module.templates)
+    halves = any("_lo[" in name for states in changed.values() for name in states)
+    metadata = {**module.metadata, "lowering": {**module.metadata.get("lowering", {}), "decay": decay}} if halves \
+        else module.metadata                            # a module without a recurrence records none
+    out = ir.Module(module.stage, metadata, module.functions, module.weights, restated(declared, changed),
                     module.templates)
     out = consistent(out, functions)
     used = {op.composite["reference"] for f in out.functions for op in f.ops if op.composite}

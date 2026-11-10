@@ -91,6 +91,18 @@ func theRuntimeRefusesWhatItDoesNotImplement(change: String, message: String) th
     }
 }
 
+@Test func aTwoPartDecayIsReadAsTheDevicesAlone() throws {
+    // ADR-052: a recurrent state held as two fp16 halves, both ordinary bindings; the runtime has nothing to do for it
+    let scratch = try Scratch()
+    let url = try syntheticBundle(scratch) { text in
+        text.replacingOccurrences(of: #""states": [{"kind": "kv""#, with:
+            #""states": [{"kind": "recurrent", "layers": [0], "shape_per_layer": [1], "dtype": "fp16", "names": ["r", "r_lo"], "update": "overwrite", "decay": "two_part"}, {"kind": "kv""#)
+    }
+    let bundle = try BundleManifest(url: url)
+    let recurrent = try #require(bundle.states.first { $0.kind == "recurrent" })
+    #expect(recurrent.bindings == ["r[0]", "r_lo[0]"])
+}
+
 @Test func aBundleNeedingANewerOSIsRefusedAsSuch() throws {
     let scratch = try Scratch()
     let url = try syntheticBundle(scratch, minOS: "99.1")

@@ -181,8 +181,8 @@ def test_a_conversion_is_the_staged_commands(checkpoint, staged, stand_in, tmp_p
 
 def test_every_option_reaches_its_stage(checkpoint, spawned, tmp_path):
     """Each option on the command line of the stage that takes it: the component to author; the device and the
-    buckets' shapes to trace; the mode, int8 selectors (once each), calibration, shards, periods and states variant to
-    lower; the checkpoint to lower and package; leave to package a degraded bundle."""
+    buckets' shapes to trace; the mode, int8 selectors (once each), calibration, shards, periods, states variant and
+    decay to lower; the checkpoint to lower and package; leave to package a degraded bundle."""
     calls, _ = spawned
     stats = tmp_path / "stats.safetensors"
     save_file({"w": np.ones(4, np.float32)}, str(stats), metadata={"format": "soliton-calibration",
@@ -191,14 +191,15 @@ def test_every_option_reaches_its_stage(checkpoint, spawned, tmp_path):
     ref = str(checkpoint)
     assert soliton("convert", ref, "-o", out, "-w", work, "--buckets", "256,128,128", "--device", "cpu", "--mode",
                    "lut4-g32", "--int8", "lm_head", "--int8", "lm_head", "--calibration", stats, "--head-shards", "8",
-                   "--periods", "2", "--verify-states", "--allow-degraded") == 0
+                   "--periods", "2", "--verify-states", "--decay", "two-part", "--allow-degraded") == 0
     harness, compiler = "soliton_harness.cli", "soliton.cli"
     assert calls == [
         (harness, ["placement", "--ready"]),
         (compiler, ["author", ref, "-w", str(work)]),
         (compiler, ["trace", ref, "-w", str(work), "--device", "cpu", "--buckets", "128,256"]),
         (compiler, ["lower", str(work), "--mode", "lut4-g32", "--head-shards", "8", "--periods", "2", "--int8",
-                    "lm_head", "--calibration", str(stats), "--verify-states", "--checkpoint", ref]),
+                    "lm_head", "--calibration", str(stats), "--verify-states", "--decay", "two-part", "--checkpoint",
+                    ref]),
         (harness, ["placement", "--plan-all", str(work / "lowered" / "coreml"), "--out", str(work / "residency.json")]),
         (compiler, ["package", str(work), "-o", str(out), "--residency", str(work / "residency.json"), "--checkpoint",
                     ref, "--allow-degraded"]),

@@ -222,13 +222,16 @@ class Runtime:
                 del self.models[key]
 
 
+DECAYS = ("plain", "two_part")   # decays the device does alone: two_part's halves are ordinary states (ADR-052)
+
+
 def unsupported(component):
     """What a component asks that the prototype runtime does not do, though the bundle reader accepts it."""
     out = set()
     for s in component["states"]:
         if s["kind"] == "kv" and s.get("pattern") != "readonly_io":
             out.add(f"KV pattern {s.get('pattern')}")
-        if s["kind"] == "recurrent" and s.get("decay") != "plain":
+        if s["kind"] == "recurrent" and s.get("decay") not in DECAYS:
             out.add(f"{s.get('decay')} decay")
     for steps in component["step_programs"].values():
         for step in steps:

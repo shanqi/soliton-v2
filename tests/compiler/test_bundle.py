@@ -508,3 +508,30 @@ def test_the_fidelity_mode_leaves_out_a_drafter_by_its_kind(drafted, tmp_path):
                             log=lambda *a: None)
     assert manifest["fidelity"]["mode"] == "mixed"
     assert json.loads((drafted / "manifest.json").read_text())["fidelity"]["mode"] == "exact"
+
+
+def test_a_two_part_bundle_records_its_decay_and_both_halves(tmp_path):
+    """`soliton lower --decay two-part` (ADR-052): functions.json's lowering record and the manifest say `two_part`,
+    each recurrent state's two halves are its bindings, every function that holds them names both, and the manifest
+    still matches the schema; a component whose modules decay both ways is refused."""
+    work, _ = workspace(tmp_path / "two", "decode=1,128", "prefill=64,128", "head=1", lower=("--decay", "two-part"))
+    assert json.loads((work / "lowered" / "coreml" / "functions.json").read_text())["fidelity"]["decay"] == "two_part"
+    out = tmp_path / "two.soliton"
+    assert package(work, out, residency(work)) == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    jsonschema.validate(manifest, SCHEMA)
+    component = manifest["components"][0]
+    recurrent = next(s for s in component["states"] if s["kind"] == "recurrent")
+    assert recurrent["decay"] == "two_part" and recurrent["names"] == ["recurrent", "recurrent_lo"]
+    for f in component["functions"]:
+        names = {s["name"] for s in f.get("states", [])}
+        if f["package"].endswith("sb00.mlpackage"):
+            assert {f"recurrent_lo_{i}" for i in range(3)} <= names, (f["name"], names)
+    assert bundle.verify(out) == []
+    modules = {p.name: ir.loads(p.read_text()) for p in (work / "lowered" / "text").glob("*.ir.json")}
+    decode = next(k for k in modules if k.startswith("decode"))
+    plain = ir.Module(modules[decode].stage, {k: v for k, v in modules[decode].metadata.items() if k != "lowering"},
+                      modules[decode].functions, modules[decode].weights, modules[decode].states,
+                      modules[decode].templates)
+    with pytest.raises(ValueError, match="plain and two_part"):
+        bundle._states({**modules, decode: plain})
