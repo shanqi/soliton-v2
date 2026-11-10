@@ -392,7 +392,10 @@ public struct BundleManifest: Sendable {
         }
         let component = (manifest["components"]?.array ?? []).first { $0["name"]?.string == self.component }
         for s in component?["states"]?.array ?? [] where s["kind"]?.string == "recurrent" {
-            if s["decay"]?.string != "plain" { out.insert("\(BundleSchema.python(s["decay"])) decay") }
+            // two_part (ADR-052) is the device's alone: its low halves are ordinary recurrent bindings
+            if !["plain", "two_part"].contains(s["decay"]?.string ?? "") {
+                out.insert("\(BundleSchema.python(s["decay"])) decay")
+            }
         }
         let raw = component?["step_programs"]?.object ?? [:]
         for (name, steps) in programs {

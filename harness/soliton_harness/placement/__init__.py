@@ -168,7 +168,8 @@ def hello(fingerprint, digest):
 
 def add_command(subparsers):
     """Register `soliton placement (<model.mlpackage> | --probe) [--function F] [--levels plan,trace]
-    [--iterations N]`, and `soliton placement --plan-all <lowered/coreml> --out <residency.json>`."""
+    [--iterations N]`, `soliton placement --plan-all <lowered/coreml> --out <residency.json>`, and `soliton placement
+    --ready` (whether --plan-all can run here)."""
     parser = subparsers.add_parser("placement", help="verify where a model's functions run")
     parser.add_argument("model", nargs="?", type=pathlib.Path, help="a Core ML model package (.mlpackage)")
     parser.add_argument("--probe", action="store_true", help="verify EXP-0013's probe model")
@@ -181,10 +182,31 @@ def add_command(subparsers):
                         help="plan every function of a back end's output (lowered/coreml) and write their residency "
                              "to --out, for soliton package")
     parser.add_argument("--out", type=pathlib.Path, help="the residency file --plan-all writes")
+    parser.add_argument("--ready", action="store_true",
+                        help="only check that --plan-all can run here (the bench driver is built), as soliton convert "
+                             "does before its first stage")
     parser.set_defaults(handler=run_command)
 
 
+def ready():
+    """Why --plan-all cannot run here (it asks the bench driver for each function's plan), or None."""
+    try:
+        path = hardware.driver_path()
+    except hardware.HardwareError as exc:
+        return str(exc)
+    return None if path.is_file() else f"no bench driver at {path}"
+
+
 def run_command(args):
+    if args.ready:
+        if args.model is not None or args.probe or args.plan_all is not None:
+            print("error: --ready checks the planner alone; give it nothing else")
+            return 2
+        if problem := ready():
+            print(f"error: the planner cannot run here: {problem}")
+            return 1
+        print(f"the planner can run here: the bench driver at {hardware.driver_path()}")
+        return 0
     if args.plan_all is not None:
         if args.out is None or not args.out.parent.is_dir():
             print("error: --plan-all takes --out, the residency file to write, in a folder that exists")

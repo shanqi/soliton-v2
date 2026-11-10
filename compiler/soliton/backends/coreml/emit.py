@@ -182,13 +182,21 @@ FOLD = {"ne.add": np.add, "ne.sub": np.subtract, "ne.mul": np.multiply, "ne.real
 
 
 def _fold(op, args):
-    """The op's value when every operand is a constant (a NumPy array), else None."""
+    """The op's value when every operand is a constant (a NumPy array), else None. EmitError for a fold that
+    overflows its dtype from finite operands (P8b's 2^K·exp(A_log) for a model whose decay rate is that large, say):
+    the program would hold an infinity where the IR holds a number."""
     if not all(isinstance(x, np.ndarray) for x in args):
         return None
     k, a = op.kind, op.attrs
     dtype = args[0].dtype
     if k in FOLD:
-        return np.asarray(FOLD[k](*(x.astype(np.float32) for x in args))).astype(dtype)
+        with np.errstate(over="ignore"):
+            out = np.asarray(FOLD[k](*(x.astype(np.float32) for x in args))).astype(dtype)
+        if np.issubdtype(dtype, np.floating) and not np.isfinite(out).all() and \
+                all(np.isfinite(x).all() for x in args if np.issubdtype(x.dtype, np.floating)):
+            raise EmitError(f"op {op.id} ({k}) folds its constants to a value {np.dtype(dtype).name} cannot hold "
+                            f"(largest {float(np.nanmax(np.abs(FOLD[k](*(x.astype(np.float64) for x in args))))):g})")
+        return out
     if k == "ne.reshape":
         return args[0].reshape(a["shape"])
     if k == "ne.transpose":

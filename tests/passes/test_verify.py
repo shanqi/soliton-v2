@@ -115,7 +115,7 @@ def after_prefill(traced, variant, mode, rounding, chunk):
 
 
 LIVE = range(1, VERIFY + 1)
-CHECKPOINTS = ["", "/gdn", "/deep", "/slow", "/gdn/slow", "/hd256", "/bf16"]
+CHECKPOINTS = ["", "/gdn", "/deep", "/slow", "/gdn/slow", "/hd256", "/bf16", "/ratio2", "/ratio2/slow"]
 
 
 @pytest.mark.parametrize("mode, rounding, budget", MODES)

@@ -39,10 +39,10 @@ def from_mmgy(state, hv, dv):
     return state.reshape(1, hk, dk, hv // hk, dv).transpose(0, 1, 3, 4, 2).reshape(1, hv, dv, dk)
 
 
-@pytest.mark.parametrize("entry", ["decode", "decode/bf16", "decode/gdn"])
+@pytest.mark.parametrize("entry", ["decode", "decode/bf16", "decode/gdn", "decode/ratio2"])
 def test_the_decode_formulation_matches_on_its_realized_states(traced, entry):
     """Within 1e-6 of each result's largest value: the tiny model (3 value heads per key head, dk = dv), in bfloat16,
-    and with one value head per key head and dv < dk."""
+    with one value head per key head and dv < dk, and with two value heads per key head (Qwen3.5-9B's ratio)."""
     tolerance = 1e-6
     module, _ = traced[entry]
     before = lowered(module)
@@ -100,7 +100,8 @@ def realized(by_role, g, hk):
             if q.role == "recurrent" else by_role[q.role] for q in g.args}
 
 
-@pytest.mark.parametrize("entry", ["prefill", "prefill/bf16", "prefill/gdn", "prefill/slow", "prefill/gdn/slow"])
+@pytest.mark.parametrize("entry", ["prefill", "prefill/bf16", "prefill/gdn", "prefill/slow", "prefill/gdn/slow",
+                                   "prefill/ratio2", "prefill/ratio2/slow"])
 @pytest.mark.parametrize("n, block", [(16, 16), (16, 4), (13, 4), (13, 16), (13, 5), (5, 8), (1, 4), (0, 16),
                                       (17, 4), (-1, 16)])
 def test_the_chunked_formulation_matches_on_real_rows_and_realized_states(traced, entry, n, block):

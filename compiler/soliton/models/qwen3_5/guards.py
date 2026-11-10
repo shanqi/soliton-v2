@@ -125,6 +125,41 @@ def both_kinds(config, checkpoint):
             f"{a.full_attention_interval}); mlx-lm's forward needs both kinds" if missing else None)
 
 
+def linear_heads(config, checkpoint):
+    """mlx-lm's Gated DeltaNet serves each key head's group of value heads (it repeats q and k by num_v_heads //
+    num_k_heads), and Soliton's recurrent layout keeps a group's states side by side (P8b's mmGy): the value heads
+    must be a whole number of groups, one or more per key head (1:1 in Qwen3.5-0.8B, 2:1 in Qwen3.5-9B, 3:1 in
+    Qwen3.8-27B). mlx-lm refuses a ratio that is not whole only when it builds the model; this names the refusal at
+    authoring, and refuses no value heads at all, which mlx-lm would build."""
+    a = effective(config)
+    hv, hk = a.linear_num_value_heads, a.linear_num_key_heads
+    if hk < 1 or hv < hk or hv % hk:
+        return (f"{hv} DeltaNet value heads for {hk} key heads: each key head serves a whole number of value heads, "
+                "at least one")
+    return None
+
+
+HEAD, TABLE = "language_model.lm_head.weight", "language_model.model.embed_tokens.weight"
+
+
+def head_weights(config, checkpoint):
+    """mlx-lm's TextModel reads the embedding table as the LM head when the embeddings are tied, and builds a head of
+    its own otherwise: the checkpoint holds the table, and a head weight exactly when it is untied, as mlx-lm's
+    strict loader requires only after authoring. (Its text model's sanitize drops a tied checkpoint's `lm_head.weight`
+    by that name, but the wrapper has prefixed it by then, so the loader refuses it: EXP-0060.) Passes without
+    tensors (a config alone)."""
+    if not checkpoint.tensors:
+        return None
+    _, tensors = _sanitized(*_key(config, checkpoint))
+    tied = effective(config).tie_word_embeddings
+    if TABLE not in tensors:
+        return f"no {TABLE} in the checkpoint"
+    if (HEAD in tensors) == tied:
+        return (f"tie_word_embeddings is {str(tied).lower()} and the checkpoint holds "
+                f"{'an LM head of its own' if tied else 'no LM head'} ({HEAD}): mlx-lm's loader refuses it")
+    return None
+
+
 def output_gate(config, checkpoint):
     t = text(config)
     if t.get("output_gate_type", "swish") != "swish":
@@ -225,17 +260,27 @@ def quantized_layers(config, checkpoint):
     mlx-lm infers from its tensors; else False for a quantizable layer stored unquantized. Empty without tensors."""
     if not checkpoint.tensors:
         return {}
-    shapes = tuple(sorted((k, v[0], tuple(v[1])) for k, v in checkpoint.tensors.items()))
-    return dict(_quantized_layers(json.dumps(config, sort_keys=True), shapes))
+    return dict(_quantized_layers(*_key(config, checkpoint)))
+
+
+def _key(config, checkpoint):
+    return json.dumps(config, sort_keys=True), tuple(sorted((k, v[0], tuple(v[1])) for k, v in
+                                                            checkpoint.tensors.items()))
+
+
+@functools.lru_cache(maxsize=4)
+def _sanitized(config_json, shapes):
+    """mlx-lm's model for the config, built lazily (no weights are made), and the checkpoint's tensors as its sanitize
+    names them: the names mlx-lm's loader loads and quantizes by."""
+    model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(json.loads(config_json)))
+    headers = {name: TensorHeader(shape, SAFETENSORS_DTYPES.get(dtype)) for name, dtype, shape in shapes}
+    return model, model.sanitize(headers)
 
 
 @functools.lru_cache(maxsize=4)
 def _quantized_layers(config_json, shapes):
-    config = json.loads(config_json)
-    q = config.get("quantization") or {}
-    model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(copy.deepcopy(config)))     # lazy: no weights are made
-    headers = {name: TensorHeader(shape, SAFETENSORS_DTYPES.get(dtype)) for name, dtype, shape in shapes}
-    tensors = model.sanitize(headers)                          # the names mlx-lm's loader quantizes by
+    q = json.loads(config_json).get("quantization") or {}
+    model, tensors = _sanitized(config_json, shapes)
     found = []
     for path, module in model.named_modules():
         if path in q:
@@ -272,7 +317,8 @@ def outer_copies(config, checkpoint):
 
 
 GUARDS = [Guard("resolves-to-qwen3-5", resolves), Guard("layer-types-match-interval", layer_types),
-          Guard("both-layer-kinds", both_kinds),
+          Guard("both-layer-kinds", both_kinds), Guard("linear-heads-grouped", linear_heads),
           Guard("output-gate-swish", output_gate), Guard("hidden-act-silu", hidden_act), Guard("dense-mlp", dense),
           Guard("rope-supported", rope), Guard("quantization-understood", quantization),
+          Guard("head-matches-tying", head_weights),
           Guard("components-match-config", components), Guard("outer-copies-agree", outer_copies)]

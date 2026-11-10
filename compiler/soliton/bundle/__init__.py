@@ -234,8 +234,14 @@ def _io(f, names, ports):
 
 def _states(modules):
     """The component's states by kind, from the lowered modules' declarations: the layers, the bindings' names, the
-    KV caches' capacities (their last axis, ADR-034) and the recurrent states' scales, one number when every layer
-    has the same."""
+    KV caches' capacities (their last axis, ADR-034), the recurrent states' scales, one number when every layer has the
+    same, and how they decay: `two_part` when P8b held each recurrent state as two halves (the modules' `lowering`
+    record; ADR-052), else `plain`. Its modules lowered one way or the other alike, or ValueError."""
+    decays = {m.metadata.get("lowering", {}).get("decay", "plain") for m in modules.values()
+              if any(s.kind == "recurrent" for s in m.states)}
+    if len(decays) > 1:
+        raise ValueError(f"the component's modules hold their recurrent states as {' and '.join(sorted(decays))}: "
+                         "lower them all with one --decay")
     kinds, buckets = {}, set()
     for module in modules.values():
         capacity = module.metadata.get("trace", {}).get("capacity")
@@ -258,7 +264,8 @@ def _states(modules):
             entry["update"] = "overwrite"
         if kind == "recurrent":
             scales = [found["layers"][layer] for layer in layers]
-            entry.update(decay="plain", scale=scales[0] if len(set(scales)) == 1 else scales)
+            entry.update(decay=decays.pop() if decays else "plain",
+                         scale=scales[0] if len(set(scales)) == 1 else scales)
         out.append(entry)
     return out
 
@@ -307,7 +314,7 @@ def _lowered(work, key):
     return pathlib.Path(work) / "lowered" / (key if "/" in key else f"{COMPONENT}/{key}")
 
 
-def _destination(out):
+def destination(out):
     """`out`, which must end in `.soliton` and, when it exists, be a bundle: packaging replaces it whole."""
     out = pathlib.Path(out)
     if out.suffix != ".soliton":
@@ -329,7 +336,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
     lookup reads, `residency` a residency file as `soliton placement --plan-all` writes it for these packages,
     `toolchain` and `device` what provenance records. A degraded bundle is refused unless `allow_degraded`. Returns
     the manifest."""
-    work, out = pathlib.Path(work), _destination(out)
+    work, out = pathlib.Path(work), destination(out)
     coreml = work / "lowered" / "coreml"
     if not (coreml / "functions.json").is_file():
         raise BundleError(f"{coreml} holds no back end output: run soliton lower with the Core ML back end first")

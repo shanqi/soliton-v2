@@ -5,14 +5,15 @@ import numpy as np
 import pytest
 
 from soliton import interp
-from soliton.lower import PIPELINE, partition, stage
+from soliton.lower import PIPELINE, linear_attention, partition, stage
 from soliton.lower import weights as P5
 
 
-def partitioned(module, mode):
+def partitioned(module, mode, decay="plain"):
     """The module through the pipeline and P10, before the device's precision (which holds constants in fp16)."""
     for pid, run in PIPELINE:
-        module = P5.run(module, mode) if pid == "P5" else run(module)
+        module = P5.run(module, mode) if pid == "P5" else linear_attention.run(module, decay=decay) \
+            if run is linear_attention.run else run(module)
     return partition.run(module)
 
 
@@ -53,16 +54,41 @@ def rows(x):
 
 @pytest.mark.parametrize("mode, rounding, budget", [("exact", None, 1e-5), ("fp16", None, 2e-3),
                                                     ("exact", "declared", 2e-2), ("fp16", "declared", 2e-2)])
-@pytest.mark.parametrize("variant, n", [("", 16), ("", 13), ("/gdn", 13), ("/deep", 16)])
+@pytest.mark.parametrize("variant, n", [("", 16), ("", 13), ("/gdn", 13), ("/deep", 16), ("/ratio2", 13)])
 def test_prefill_then_decode_through_the_lowered_programs(traced, variant, n, mode, rounding, budget):
     """The real rows of the chunk, then each decode step, relative to the largest value. Before the device's precision:
     in `exact` mode with the checkpoint's own weights within 1e-5 (the passes reorder sums only), in fp16 mode within
     P5's budget for its fp16 weights (2e-3). After it, every value rounded to its declared dtype: within the fp16
     budget (2e-2)."""
+    through_the_programs(traced, variant, n, mode, rounding, budget)
+
+
+@pytest.mark.parametrize("mode, rounding, budget", [("exact", None, 1e-5), ("exact", "declared", 2e-2),
+                                                    ("fp16", "declared", 2e-2)])
+def test_eight_periods_through_the_lowered_programs(traced, mode, rounding, budget):
+    """Qwen3.5-9B's eight superblocks at the tiny widths (32 blocks), as above. fp16 weights without the declared
+    rounding are left out: P5's 2e-3 is a budget for a few blocks, and over 32 blocks of random weights their rounding
+    compounds past it (2.8e-3 on the prefill chunk), as the declared rounding's budget allows."""
+    through_the_programs(traced, "/eight", 13, mode, rounding, budget)
+
+
+@pytest.mark.parametrize("mode, rounding, budget", [("exact", None, 1e-5), ("exact", "declared", 2e-2),
+                                                    ("fp16", "declared", 2e-2)])
+@pytest.mark.parametrize("variant, n", [("", 16), ("", 13), ("/gdn", 13), ("/ratio2", 13)])
+def test_two_part_states_through_the_lowered_programs(traced, variant, n, mode, rounding, budget):
+    """As above with the recurrent states in two halves (ADR-052), which both entry points share and carry: in exact
+    arithmetic the same function, within the same budgets."""
+    through_the_programs(traced, variant, n, mode, rounding, budget, decay="two_part")
+
+
+def through_the_programs(traced, variant, n, mode, rounding, budget, decay="plain"):
     prefill, decode = traced["prefill" + variant][0], traced["decode" + variant][0]
     store = traced["store" + variant]
-    lower = stage.lower_module if rounding == "declared" else partitioned
-    lp, ld = lower(prefill, mode), lower(decode, mode)
+    if rounding == "declared":
+        lp, ld = (stage.lower_module(m, mode, decay=decay) for m in (prefill, decode))
+    else:
+        lp, ld = (partitioned(m, mode, decay) for m in (prefill, decode))
+    assert decay == "plain" or any("_lo[" in s.name for s in lp.states)
     stage.shared_states({"prefill": lp, "decode": ld})
     rng = np.random.default_rng(7)
     D = prefill.function("block_linear").value_map()[prefill.function("block_linear").args[0].value].shape[2]

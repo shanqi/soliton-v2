@@ -40,10 +40,11 @@ def unlowered(module):
     return [(k, len(v), v[:2]) for k, v in sorted(left.items())]
 
 
-def lower_module(module, mode, head_shards=1, periods=1, int8=(), variant=None):
-    """One traced module lowered: the passes (P5 in `mode`, the weights the `int8` selectors choose int8-pc), the
-    partition and the device's precision. `variant` "states" lowers a verify module so that it also returns each row's
-    DeltaNet states (P8b's `positions`; ADR-042's S-3), recorded in its metadata's `lowering`. ValueError for a module
+def lower_module(module, mode, head_shards=1, periods=1, int8=(), variant=None, decay="plain"):
+    """One traced module lowered: the passes (P5 in `mode`, the weights the `int8` selectors choose int8-pc; P8b's
+    DeltaNet states decaying as `decay` says, ADR-052), the partition and the device's precision. `variant` "states"
+    lowers a verify module so that it also returns each row's DeltaNet states (P8b's `positions`; ADR-042's S-3),
+    recorded in its metadata's `lowering`, beside a decay other than plain. ValueError for a module
     traced on the CPU, a variant of another entry point, ops the passes leave that no device runs (named with the
     parameters they read), or a module that fails the verifier."""
     trace = module.metadata.get("trace", {})
@@ -56,11 +57,12 @@ def lower_module(module, mode, head_shards=1, periods=1, int8=(), variant=None):
         raise ValueError(f"the {variant} variant is a verify module's, not {trace.get('entry')}'s")
     for pid, run in PIPELINE:
         module = P5.run(module, mode, int8) if pid == "P5" else layout.run(module, head_shards=head_shards) \
-            if run is layout.run else linear_attention.run(module, positions=variant == "states") \
+            if run is layout.run else linear_attention.run(module, positions=variant == "states", decay=decay) \
             if run is linear_attention.run else run(module)
     if variant:
-        module = ir.Module(module.stage, {**module.metadata, "lowering": {"variant": variant}}, module.functions,
-                           module.weights, module.states, module.templates)
+        module = ir.Module(module.stage, {**module.metadata, "lowering": {**module.metadata.get("lowering", {}),
+                                                                          "variant": variant}},
+                           module.functions, module.weights, module.states, module.templates)
     left = unlowered(module)
     if left:
         raise ValueError("the passes left ops no device runs: " + "; ".join(
@@ -150,8 +152,10 @@ def encoding_of(kind, entry, mode, int8):
     return (DRAFT_HEAD if entry == "head" else mode), ()
 
 
-def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None, int8=(), verify_states=False):
-    """Stage 3 for the workspace `work` in fidelity mode `mode`, the weights the `int8` selectors choose int8-pc (P5):
+def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None, int8=(), verify_states=False,
+          decay="plain"):
+    """Stage 3 for the workspace `work` in fidelity mode `mode`, the weights the `int8` selectors choose int8-pc (P5),
+    the DeltaNet states decaying as `decay` says (P8b; ADR-052):
     each head in `head_shards` vocabulary shards, each stack in segments of `periods` schedule periods; with
     `verify_states`, each verify module a second time as its `states` variant (variant_file); then
     `backend(directory, modules)`, if given, writes the back end's output for the lowered modules (by key,
@@ -181,7 +185,7 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None,
                 key = module_key(component, name)
                 try:
                     module = lower_module(traced_module, own_mode, head_shards if entry == "head" else 1, periods,
-                                          own_int8, variant)
+                                          own_int8, variant, decay)
                 except ValueError as e:
                     raise ValueError(f"{key}: {e}") from None
                 (partial / component / name).write_text(ir.dumps(module))

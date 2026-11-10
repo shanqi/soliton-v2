@@ -80,7 +80,8 @@ def assert_runs_the_blocks(before, after, weights, entry):
                                             ("prefill/bf16", 1), ("decode/hd256", 1), ("prefill/hd256", 1),
                                             ("decode/gdn", 1), ("prefill/gdn", 1), ("prefill/mixed", 1),
                                             ("mtp.prefill", 1), ("mtp.extend", 1), ("mtp.draft", 1),
-                                            ("mtp.extend/bf16", 1)])
+                                            ("mtp.extend/bf16", 1), ("decode/eight", 1), ("prefill/eight", 1),
+                                            ("decode/eight", 2), ("decode/ratio2", 1), ("prefill/ratio2", 1)])
 def test_the_step_program_runs_the_blocks_exactly(traced, entry, periods, mode):
     """Bit for bit, each block's weights moved apart from the others', and the module valid against the format's
     schema; its calls are consecutive, the host's work after them."""
@@ -252,20 +253,21 @@ def test_the_verifier_checks_each_calls_instance(traced, change, message):
     assert any(message in p for p in ir.verify(after)), ir.verify(after)
 
 
-@pytest.mark.parametrize("entry", ["decode/deep", "prefill/deep"])
-def test_segments_follow_the_schedule_and_hold_only_device_work(traced, entry):
-    """Two schedule periods give two instances of one 4-block segment; the program computes the RoPE tables, the
-    mask and each row mask and selection once, stores each block's K and V after its segment's call, and calls each
-    segment for its instance, whose bindings are its blocks' weights."""
+@pytest.mark.parametrize("entry, periods", [("decode/deep", 2), ("prefill/deep", 2), ("decode/eight", 8),
+                                            ("prefill/eight", 8)])
+def test_segments_follow_the_schedule_and_hold_only_device_work(traced, entry, periods):
+    """Two schedule periods give two instances of one 4-block segment, and eight (Qwen3.5-9B's superblocks) eight; the
+    program computes the RoPE tables, the mask and each row mask and selection once, stores each block's K and V
+    after its segment's call, and calls each segment for its instance, whose bindings are its blocks' weights."""
     before = lowered(traced[entry][0])
     after = partition.run(before)
     (template,) = after.templates
-    assert [i.name for i in template.instances] == ["segment0", "segment1"]
+    assert [i.name for i in template.instances] == [f"segment{s}" for s in range(periods)]
     seg = after.function(template.function)
     assert not [op.kind for op in seg.ops if op.kind.startswith("host.")]
     program = after.function(entry.split("/")[0])
     kinds = Counter(op.kind for op in program.ops)
-    assert kinds["host.predict"] == 2 and kinds["host.kv_store"] == 4, kinds
+    assert kinds["host.predict"] == periods and kinds["host.kv_store"] == 2 * periods, kinds
     assert kinds["host.rope_tables"] == 1 and kinds["host.make_mask"] == 1, kinds
     if entry.startswith("prefill"):
         assert kinds["host.conv_select"] == 1 and kinds["host.row_mask"] == 1, kinds     # P3's and P8b's: fp32

@@ -1,6 +1,7 @@
 """The compiler's `soliton` subcommands, registered under the `soliton.commands` entry points (compiler/pyproject.toml):
-`soliton author`, `soliton trace`, `soliton lower` and `soliton package` (the stages of 02-workflow.md), `soliton
-inspect`, `soliton verify` and `soliton run` (a bundle), and `soliton models`."""
+`soliton author`, `soliton trace`, `soliton lower` and `soliton package` (the stages of 02-workflow.md) and `soliton
+convert` (all of them in turn), `soliton inspect`, `soliton verify` and `soliton run` (a bundle), and `soliton
+models`."""
 import argparse
 import dataclasses
 import importlib.metadata
@@ -123,6 +124,9 @@ def add_trace(subparsers):
     p.add_argument("--shape", type=shape, action="append", metavar="ENTRY=S[,T]",
                    help="trace this entry point at this shape instead of the spec's (repeatable; another component's "
                         "entry points by its name, mtp.draft=1,8192)")
+    p.add_argument("--buckets", type=capacities, metavar="T[,T…]",
+                   help="trace every entry point that has a KV capacity at each of these instead of the spec's "
+                        "buckets, each head at its rows (not with --shape)")
     p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="the device MLX traces on")
     p.add_argument("--no-check", action="store_true", help="skip replaying each template and the head against MLX")
     p.set_defaults(handler=trace)
@@ -145,7 +149,7 @@ def trace(args):
 
     try:
         stage.trace(checkpoint_directory(args.checkpoint), args.work, args.shape, args.device, not args.no_check,
-                    components=authored_components(args.work))
+                    components=authored_components(args.work), buckets=args.buckets)
     except (OSError, ValueError, LookupError, RuntimeError) as e:
         print(f"soliton trace: {e}", file=sys.stderr)
         return 1
@@ -158,6 +162,17 @@ def add_lower(subparsers):
                                             "segments, head shards and step programs, the device's precision, and "
                                             "the back end's packages")
     p.add_argument("work", type=pathlib.Path, help="the conversion's workspace directory")
+    lower_options(p)
+    p.add_argument("--backend", choices=["coreml", "none"], default="coreml",
+                   help="the back end whose packages and compiled models lowered/ holds (default coreml; none: the "
+                        "IR alone)")
+    p.add_argument("--checkpoint", help="the checkpoint the workspace was authored from, whose weights the back end "
+                                        "reads (default: the source authored/spec.json names)")
+    p.set_defaults(handler=lower)
+
+
+def lower_options(p):
+    """The options of the lowering that `soliton lower` and `soliton convert` share."""
     p.add_argument("--mode", choices=["exact", "fp16", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc"], default="exact",
                    help="the fidelity mode of the weights (08-weights.md)")
     p.add_argument("--int8", action="append", choices=["lm_head"], metavar="WEIGHTS",
@@ -173,12 +188,20 @@ def add_lower(subparsers):
     p.add_argument("--verify-states", action="store_true",
                    help="also lower each verify module as its `states` variant, which returns every row's DeltaNet "
                         "states for a rollback (verify_states_t<T>; ADR-042's experiment S-3)")
-    p.add_argument("--backend", choices=["coreml", "none"], default="coreml",
-                   help="the back end whose packages and compiled models lowered/ holds (default coreml; none: the "
-                        "IR alone)")
-    p.add_argument("--checkpoint", help="the checkpoint the workspace was authored from, whose weights the back end "
-                                        "reads (default: the source authored/spec.json names)")
-    p.set_defaults(handler=lower)
+    p.add_argument("--decay", choices=["plain", "two-part"], default="plain",
+                   help="how DeltaNet recurrent states decay: plain (one fp16 state, g applied in fp16) or two-part "
+                        "(each state held as two fp16 halves, 1 - g taken to fp16's relative precision; ADR-052)")
+
+
+def lower_problem(args, backend="coreml"):
+    """What is wrong with a lowering's options (lower_options()), or None."""
+    if args.head_shards < 1 or args.periods < 1:
+        return "--head-shards and --periods take a positive number"
+    if args.calibration is not None and not args.mode.startswith("lut"):
+        return f"--calibration weights a lut4 mode's tables; {args.mode} takes none"
+    if args.calibration is not None and backend == "none":
+        return "--calibration weights the back end's tables; --backend none writes none"
+    return None
 
 
 def weight_store(work, checkpoint=None):
@@ -282,23 +305,17 @@ def lower(args):
     from soliton import authoring
     from soliton.lower import stage
 
-    if args.head_shards < 1 or args.periods < 1:
-        print("soliton lower: --head-shards and --periods take a positive number", file=sys.stderr)
-        return 2
-    if args.calibration is not None and not args.mode.startswith("lut"):
-        print(f"soliton lower: --calibration weights a lut4 mode's tables; {args.mode} takes none", file=sys.stderr)
-        return 2
-    if args.calibration is not None and args.backend == "none":
-        print("soliton lower: --calibration weights the back end's tables; --backend none writes none",
-              file=sys.stderr)
+    if problem := lower_problem(args, args.backend):
+        print(f"soliton lower: {problem}", file=sys.stderr)
         return 2
     try:
         statistics = calibration(args.calibration) if args.calibration is not None else None
         int8 = tuple(dict.fromkeys(args.int8 or ()))
-        backend = coreml_backend(args.work, args.checkpoint, statistics, {"mode": args.mode, "int8": list(int8)}) \
-            if args.backend == "coreml" else None
+        decay = args.decay.replace("-", "_")
+        fidelity = {"mode": args.mode, "int8": list(int8), **({"decay": decay} if decay != "plain" else {})}
+        backend = coreml_backend(args.work, args.checkpoint, statistics, fidelity) if args.backend == "coreml" else None
         stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend, int8=int8,
-                    verify_states=args.verify_states)
+                    verify_states=args.verify_states, decay=decay)
     except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton lower: {e}", file=sys.stderr)
         return 1
@@ -421,6 +438,136 @@ def verify(args):
     return 1 if problems else 0
 
 
+def capacities(text):
+    """T[,T…] as the sorted, distinct KV capacities it names."""
+    try:
+        values = sorted({int(t) for t in text.split(",")})
+    except ValueError:
+        values = []
+    if not values or min(values) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a comma-separated list of positive KV capacities")
+    return values
+
+
+def add_convert(subparsers):
+    p = subparsers.add_parser("convert", help="convert a checkpoint into a bundle, every stage in turn: author, trace, "
+                                              "lower, every function's planned residency (soliton placement "
+                                              "--plan-all, in a process of its own), package and verify")
+    p.add_argument("checkpoint", help="a checkpoint directory, or a Hugging Face repo id (repo or repo@revision) in "
+                                      "the local cache")
+    p.add_argument("-o", "--out", type=pathlib.Path, required=True, help="the bundle directory to write (….soliton)")
+    p.add_argument("-w", "--work", type=pathlib.Path,
+                   help="the conversion's workspace directory (default: work/<the bundle's name>, which each stage "
+                        "rewrites)")
+    p.add_argument("--component", type=component, action="append", metavar="NAME=CHECKPOINT",
+                   help="also convert component NAME from a checkpoint of its own, as soliton author takes it "
+                        "(repeatable)")
+    p.add_argument("--buckets", type=capacities, metavar="T[,T…]",
+                   help="the KV capacities to trace each entry point that has one at (default: the spec's)")
+    p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="the device MLX traces on")
+    lower_options(p)
+    p.add_argument("--allow-degraded", action="store_true",
+                   help="write the bundle even when it is degraded (a function off the Neural Engine), with the "
+                        "reasons in its manifest")
+    p.set_defaults(handler=convert)
+
+
+COMPILER = "soliton.cli"            # python -m soliton.cli <command> …: the compiler's own commands (__main__.py)
+HARNESS = "soliton_harness.cli"     # python -m soliton_harness.cli <command> …: the `soliton` command itself
+
+
+def spawn(module, *argv, footprint=None):
+    """`python -P -m <module> <argv>` on this interpreter, in a process of its own started by posix_spawn (this
+    process is never forked), with this process's environment and output: (its exit status, negative for a signal,
+    and its maximum resident set size in bytes). -P keeps the working directory off the child's import path. With
+    `footprint` (a path; the compiler's commands only), the child writes its peak footprint there as it exits
+    (__main__.py's --peak-footprint)."""
+    print(end="", flush=True)
+    sys.stderr.flush()
+    lead = ["--peak-footprint", str(footprint)] if footprint is not None else []
+    pid = os.posix_spawn(sys.executable, [sys.executable, "-P", "-m", module, *lead, *map(str, argv)], os.environ)
+    _, status, usage = os.wait4(pid, 0)
+    return os.waitstatus_to_exitcode(status), usage.ru_maxrss
+
+
+def peak_footprint(path):
+    """The peak footprint in bytes that a stage wrote to `path` as it exited, or None."""
+    try:
+        return json.loads(pathlib.Path(path).read_text())["peak_footprint_bytes"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def convert_problem(args):
+    """What stops a conversion before any stage runs, or None: the lowering's options, the bundle's path (a .soliton
+    path, a bundle if it exists, as packaging requires), a calibration file that is not one, or a planner that cannot
+    run here (`soliton placement --ready`, the harness's)."""
+    from soliton import bundle
+
+    if problem := lower_problem(args):
+        return problem
+    try:
+        bundle.destination(args.out)
+        if args.calibration is not None:
+            calibration(args.calibration)
+    except (OSError, ValueError) as e:
+        return str(e)
+    status, _ = spawn(HARNESS, "placement", "--ready")
+    if status:
+        return (f"the harness's planner cannot run here (soliton placement --ready exited with status {status}), and "
+                "every function's planned residency comes from it")
+    return None
+
+
+def convert(args):
+    """`soliton convert`: author, trace, lower, plan, package, verify and inspect on one workspace, each stage the
+    command line its own command takes, run in a process of its own (so that each frees its memory, as the staged
+    commands do), the plan the harness's `soliton placement --plan-all`. Everything that can be checked before the
+    first stage is (convert_problem). Each stage's time is printed, with its peak footprint (a compiler stage reads
+    its own as it exits) and its maximum resident set. The first stage that fails stops the conversion, with status
+    1 (128 + n for a stage stopped by signal n), and the commands that would finish it are printed. Every stage
+    writes its output anew: there is no stage cache."""
+    import shlex
+    import tempfile
+    import time
+
+    if problem := convert_problem(args):
+        print(f"soliton convert: {problem}", file=sys.stderr)
+        return 2
+    work = args.work if args.work is not None else pathlib.Path("work") / args.out.stem
+    ref, residency = str(args.checkpoint), work / "residency.json"
+    lowering = ["--mode", args.mode, "--head-shards", args.head_shards, "--periods", args.periods,
+                *(a for w in dict.fromkeys(args.int8 or ()) for a in ("--int8", w)),
+                *(("--calibration", args.calibration) if args.calibration is not None else ()),
+                *(("--verify-states",) if args.verify_states else ()),
+                *(("--decay", args.decay) if args.decay != "plain" else ())]
+    steps = [("author", COMPILER, "author", ref, "-w", work,
+              *(a for name, target in args.component or [] for a in ("--component", f"{name}={target}"))),
+             ("trace", COMPILER, "trace", ref, "-w", work, "--device", args.device,
+              *(("--buckets", ",".join(map(str, args.buckets))) if args.buckets is not None else ())),
+             ("lower", COMPILER, "lower", work, *lowering, "--checkpoint", ref),
+             ("plan", HARNESS, "placement", "--plan-all", work / "lowered" / "coreml", "--out", residency),
+             ("package", COMPILER, "package", work, "-o", args.out, "--residency", residency, "--checkpoint", ref,
+              *(("--allow-degraded",) if args.allow_degraded else ())),
+             ("verify", COMPILER, "verify", args.out), ("inspect", COMPILER, "inspect", args.out)]
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, (name, module, *argv) in enumerate(steps):
+            print(f"soliton convert: {name}: soliton {shlex.join(map(str, argv))}", flush=True)
+            report = pathlib.Path(tmp) / f"{name}.json" if module == COMPILER else None
+            started = time.perf_counter()
+            status, rss = spawn(module, *argv, footprint=report)
+            peak = peak_footprint(report) if report is not None else None
+            print(f"soliton convert: {name} exited with status {status} after {time.perf_counter() - started:.0f} s, "
+                  + (f"its peak footprint {peak / 1e9:.2f} GB, " if peak is not None else "")
+                  + f"its maximum resident set {rss / 1e9:.2f} GB", flush=True)
+            if status:
+                rest = "\n".join(f"  soliton {shlex.join(map(str, a))}" for _, _, *a in steps[i:])
+                print(f"soliton convert: stopped at {name}; these commands would finish the conversion:\n{rest}",
+                      file=sys.stderr)
+                return 128 - status if status < 0 else 1
+    return 0
+
+
 def add_run(subparsers):
     p = subparsers.add_parser("run", help="generate text from a bundle with the prototype runtime (its step programs "
                                           "on Core ML)")
@@ -512,3 +659,6 @@ def list_models(args):
         for checkpoint, entries, modes, status in f.support:
             print(f"  {checkpoint}: {entries}; {modes}; {status}")
     return 0
+
+
+COMMANDS = (add_author, add_trace, add_lower, add_package, add_convert, add_inspect, add_verify, add_run, add_models)

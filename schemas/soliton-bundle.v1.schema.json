@@ -150,7 +150,7 @@
         "shape_per_layer": {"$ref": "#/$defs/shape"},
         "dtype": {"$ref": "#/$defs/dtype"},
         "update": {"const": "overwrite"},
-        "decay": {"enum": ["plain", "scaled"]},
+        "decay": {"enum": ["plain", "scaled", "two_part"]},
         "scale": {"oneOf": [{"type": "number", "exclusiveMinimum": 0},
                             {"type": "array", "minItems": 1, "items": {"type": "number", "exclusiveMinimum": 0}}]},
         "names": {"$ref": "#/$defs/state_names"}

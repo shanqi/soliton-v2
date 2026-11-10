@@ -245,3 +245,18 @@ def test_functions_core_ml_cannot_hold_are_refused(case, message):
     module = _function(values, ops, [ir.Port("h", "hidden"), ir.Port("st", "state", state)], out, states)
     with pytest.raises(coreml.EmitError, match=message):
         coreml.emit(module, "f", {}, precision="fp32" if case == "fp32" else "fp16")
+
+
+def test_a_constant_fold_that_overflows_fp16_is_refused():
+    """2^8·exp(A_log) for a decay rate of 300 (P8b's two_part form, ADR-052) is 76,800, past fp16's 65,504: the
+    emitter refuses the fold rather than put an infinity where the IR holds a number."""
+    values = [ir.Value("x", (1, 4, 1, 1), "fp16", "bc1s"),
+              ir.Value("a", (1, 4, 1, 1), "fp16", const={"inline": [[[[300.0]]] * 4]}),
+              ir.Value("k", (), "fp16", const={"inline": 256.0}), ir.Value("ak", (1, 4, 1, 1), "fp16"),
+              ir.Value("y", (1, 4, 1, 1), "fp16", "bc1s")]
+    ops = [ir.Op("op0", "ne.mul", ["a", "k"], ["ak"]), ir.Op("op1", "ne.mul", ["x", "ak"], ["y"])]
+    module = _function(values, ops, [ir.Port("x", "hidden")], [ir.Port("y", "hidden_out")])
+    with pytest.raises(coreml.EmitError, match=r"op0 \(ne.mul\) folds its constants to a value float16 cannot hold"):
+        coreml.emit(module, "f", {})
+    values[1] = ir.Value("a", (1, 4, 1, 1), "fp16", const={"inline": [[[[200.0]]] * 4]})      # 51,200 fits
+    coreml.emit(_function(values, ops, [ir.Port("x", "hidden")], [ir.Port("y", "hidden_out")]), "f", {})

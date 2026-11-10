@@ -231,3 +231,40 @@ def test_the_planned_level_end_to_end(tmp_path):
     hello, plan = (json.loads(line) for line in (run / "records.jsonl").read_text().splitlines())
     assert hello["run_kind"] == "diagnostic" and plan["level"] == "L1" and plan["shares"] == {"neural_engine": 1.0}
     assert not (run / "plan.json").exists()
+
+
+@pytest.mark.parametrize("found, status, said", [
+    ("built", 0, "the planner can run here: the bench driver at"),
+    ("missing", 1, "error: the planner cannot run here: no bench driver at"),
+    ("unbuilt", 1, "error: the planner cannot run here: the bench driver is not built"),
+])
+def test_ready_says_whether_plan_all_can_run(tmp_path, monkeypatch, capsys, found, status, said):
+    """`soliton placement --ready`, which `soliton convert` runs before its first stage: the bench driver found and
+    built, a configured path with nothing there, or no build at all."""
+    from soliton_harness import hardware, placement
+
+    driver = tmp_path / "soliton-bench-driver"
+    if found == "built":
+        driver.write_text("")
+
+    def driver_path():
+        if found == "unbuilt":
+            raise hardware.HardwareError("the bench driver is not built; run `make build`")
+        return driver
+    monkeypatch.setattr(hardware, "driver_path", driver_path)
+    parser = argparse.ArgumentParser()
+    placement.add_command(parser.add_subparsers())
+    args = parser.parse_args(["placement", "--ready"])
+    assert args.handler(args) == status
+    assert said in capsys.readouterr().out
+
+
+def test_ready_takes_nothing_else(tmp_path, capsys):
+    from soliton_harness import placement
+
+    parser = argparse.ArgumentParser()
+    placement.add_command(parser.add_subparsers())
+    for extra in (["--probe"], ["--plan-all", str(tmp_path)], [str(tmp_path / "m.mlpackage")]):
+        args = parser.parse_args(["placement", "--ready", *extra])
+        assert args.handler(args) == 2
+    assert "--ready checks the planner alone" in capsys.readouterr().out

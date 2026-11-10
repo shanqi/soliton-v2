@@ -20,7 +20,7 @@ BUDGET = 2e-2      # of each output's largest value, the end-to-end test's fp16 
 @pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32", "int8-pc"])
 @pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/gdn", "prefill/gdn", "decode/hd256",
                                    "prefill/hd256", "prefill/bf16", "decode/deep", "prefill/mixed", "head/mixed",
-                                   "mtp.extend", "mtp.draft"])
+                                   "mtp.extend", "mtp.draft", "decode/ratio2", "prefill/ratio2"])
 def test_each_called_function_runs_on_the_cpu_in_fp16_as_the_declared_rounding_does(traced, entry, mode):
     runs_in_fp16_as_declared(traced, entry, mode)
 

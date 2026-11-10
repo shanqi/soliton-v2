@@ -44,11 +44,11 @@ def tokenizer_files():
     return {"tokenizer.json": tokenizer.to_str(), "tokenizer_config.json": json.dumps(config)}
 
 
-def packaged(root, capacity=128, verify=False, drafter=False, **text):
+def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", **text):
     """The tiny checkpoint (its text config changed by `text`) packaged as a bundle at KV capacity `capacity`, with
     verify (S = 8), its `states` variant and the head at eight rows when `verify`, with its MTP drafter as the `mtp`
-    component (its prefill, extend, draft and bare head) when `drafter`, its functions planned on the CPU (so
-    degraded): the bundle, its workspace and the checkpoint."""
+    component (its prefill, extend, draft and bare head) when `drafter`, its DeltaNet states decaying as `decay` says
+    (ADR-052), its functions planned on the CPU (so degraded): the bundle, its workspace and the checkpoint."""
     (root / "tiny").mkdir()
     checkpoint = write_tiny(root / "tiny", mx.bfloat16, **text)
     for name, contents in tokenizer_files().items():
@@ -63,7 +63,8 @@ def packaged(root, capacity=128, verify=False, drafter=False, **text):
               *((f"mtp.prefill=64,{capacity}", f"mtp.extend=8,{capacity}", f"mtp.draft=1,{capacity}", "mtp.head=1",
                  "mtp.head=8") if drafter else ())]
     assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s))) == 0
-    assert run("lower", work, *(("--verify-states",) if verify else ())) == 0
+    assert run("lower", work, *(("--verify-states",) if verify else ()),
+               *(("--decay", decay) if decay != "plain" else ())) == 0
     coreml = work / "lowered" / "coreml"
     index = json.loads((coreml / "functions.json").read_text())
     plan = {"format": "soliton-residency", "format_version": 1, "packages": {
@@ -79,6 +80,16 @@ def packaged(root, capacity=128, verify=False, drafter=False, **text):
 def tiny(tmp_path_factory):
     """The tiny checkpoint packaged as a bundle, its workspace, and MLX's model of it in float32."""
     path, work, checkpoint = packaged(tmp_path_factory.mktemp("runtime"))
+    model, _ = load_model(checkpoint)
+    model.set_dtype(mx.float32)
+    return path, work, model
+
+
+@pytest.fixture(scope="module")
+def two_part(tmp_path_factory):
+    """The tiny checkpoint packaged with its recurrent states in two halves (`--decay two-part`), its workspace, and
+    MLX's model of it in float32."""
+    path, work, checkpoint = packaged(tmp_path_factory.mktemp("two_part"), decay="two-part")
     model, _ = load_model(checkpoint)
     model.set_dtype(mx.float32)
     return path, work, model
@@ -689,3 +700,43 @@ def test_a_bundle_with_a_drafter_runs_its_text_as_before(tiny, drafted):
     tokens, logits = run_bundle(drafted[0])
     assert tokens == want_tokens
     assert all(np.array_equal(a, b) for a, b in zip(logits, want_logits, strict=True))
+
+
+def test_a_two_part_bundle_gives_mlxs_logits_when_the_interpreter_runs_each_call(two_part):
+    """ADR-052: the manifest's recurrent states hold both halves, `two_part`; the session carries both through the
+    prefill's chunks into decode, and in float32 the step programs give MLX's logits, as a plain bundle's do."""
+    path, work, model = two_part
+    manifest = json.loads((path / "manifest.json").read_text())
+    recurrent = state(manifest["components"][0], "recurrent")
+    assert recurrent["decay"] == "two_part" and recurrent["names"] == ["recurrent", "recurrent_lo"]
+    bound = predict(manifest["components"][0])["states"]
+    assert bound[:3] == ["conv[0]", "recurrent[0]", "recurrent_lo[0]"], bound
+    runtime = prototype.Runtime(path, "cpu_only")
+    assert not prototype.unsupported(runtime.component)
+    session = InterpretedSession(runtime, work)
+    tokens, logits = session.generate(PROMPT, 6)
+    errs, agree, _ = errors(model, PROMPT, tokens, logits)
+    assert max(errs) < 2e-3 and all(agree), (errs, agree)
+
+
+def test_core_ml_runs_a_two_part_bundle_within_fp16s_error(two_part):
+    """On Core ML's CPU in fp16, as a plain bundle (test_core_ml_runs_the_bundle_within_fp16s_error): every step
+    within 1e-1 of MLX in float32, the argmax MLX's wherever that error cannot change it."""
+    path, _, model = two_part
+    session = prototype.Session(prototype.Runtime(path, "cpu_only"))
+    tokens, logits = session.generate(PROMPT, 6)
+    errs, agree, margins = errors(model, PROMPT, tokens, logits)
+    assert max(errs) < 1e-1 and all(a or m < 2 * e for a, m, e in zip(agree, margins, errs, strict=True)), \
+        (errs, agree, margins)
+
+
+def test_the_runtime_takes_two_part_decay_and_refuses_the_others(two_part, tmp_path):
+    """two_part is the device's alone (ADR-052), so the runtime reads it; any other decay but plain it refuses."""
+    path, _, _ = two_part
+    copy = tmp_path / "copy.soliton"
+    shutil.copytree(path, copy)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    state(manifest["components"][0], "recurrent").update(decay="scaled")
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(BundleError, match="scaled decay"):
+        prototype.Runtime(copy, "cpu_only")

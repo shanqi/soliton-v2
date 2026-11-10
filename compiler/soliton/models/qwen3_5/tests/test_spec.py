@@ -54,8 +54,30 @@ def test_the_0_8b_spec():
     assert text.dims["rotary_dims"] == 64 and text.dims["linear_value_heads"] == text.dims["linear_key_heads"] == 16
 
 
-def test_the_spec_declares_what_mlx_lm_builds():
+def test_the_9b_spec():
+    """The ladder's third rung (EXP-0060): eight periods of three DeltaNet layers and one attention layer, two DeltaNet
+    value heads per key head (32 over 16), four KV heads of 256, and an LM head of its own (the text config leaves
+    tie_word_embeddings at mlx-lm's default, false)."""
+    config = real("qwen3.5-9b-4bit")
+    text = build_spec(config, Checkpoint()).component("text")
+    assert text.block_schedule == {"pattern": ["linear", "linear", "linear", "full"], "repeat": 8}
+    assert {s.kind: s.shape_per_layer for s in text.states} == {"kv": [1, 4, "T", 256], "conv": [1, 3, 8192],
+                                                                "recurrent": [1, 32, 128, 128]}
+    assert text.states[0].layers == list(range(3, 32, 4))
+    assert text.dims["rotary_dims"] == 64
+    assert (text.dims["linear_value_heads"], text.dims["linear_key_heads"]) == (32, 16)
+    assert (text.dims["hidden"], text.dims["intermediate"], text.dims["vocab"]) == (4096, 12288, 248320)
+    assert qwen3_5.TextModelArgs.from_dict(config["text_config"]).tie_word_embeddings is False
+
+
+@pytest.mark.parametrize("text", [{}, {"linear_num_key_heads": 2, "linear_num_value_heads": 4},
+                                  {"num_hidden_layers": 32,
+                                   "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 8}],
+                         ids=["tiny", "two-value-heads-per-key-head", "eight-periods"])
+def test_the_spec_declares_what_mlx_lm_builds(text):
+    """The tiny config, and with Qwen3.5-9B's 2:1 DeltaNet heads and its eight superblocks at the tiny widths."""
     config = tiny()
+    config["text_config"].update(text)
     spec = build_spec(config, Checkpoint()).component("text")
     mx.random.seed(0)
     model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(config))

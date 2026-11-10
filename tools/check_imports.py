@@ -20,6 +20,8 @@ SKIP_DIRS = {".git", ".venv", ".venv-lock", ".build", ".swiftpm", "__pycache__",
 FIX = "remove the import, or change the rule in tools/check_imports.py and the architecture documents"
 
 # Python trees: directory -> (package, Soliton packages it may import, third-party packages it may import).
+# Processes are not imports: `soliton convert` (compiler/) runs the harness's `soliton placement` in a process of its
+# own for the planned residency (ADR-050), and imports nothing of it.
 TREES = {
     "compiler": ("soliton", {"soliton", "soliton_runtime"},
                  {"mlx", "mlx_lm", "mlx_vlm", "coremltools", "numpy", "safetensors", "jsonschema"}),
