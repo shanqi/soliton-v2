@@ -227,6 +227,54 @@ def calibration(path):
     return stats, {**meta, "file": pathlib.Path(path).name, "sha256": f"sha256:{digest}"}
 
 
+def packaged_weights(work, module, function, instance, calibration_file=None, checkpoint=None):
+    """{weight id: data} of the weights that `function` of the workspace's lowered `module` reads as `instance` (None
+    for a head shard's), bound exactly as the workspace's packages hold them, for the interpreter
+    (interp.run(module, function, inputs, weights, instance=instance)): by the back end's own encoder(), with the
+    calibration statistics that lowered/coreml/functions.json records. The lowered IR does not record them, and
+    P5.bind without them fits a palettized weight other tables than its package's (EXP-0064: 9–16% apart per
+    projection on the 27B). `calibration_file` is held to the record's sha256, and is needed when the function reads a
+    palettized weight that the statistics weigh (weighs()); `checkpoint` as weight_store() takes it. ValueError when
+    the file is needed and not given, is another file, or is given where the record names none, and for a function
+    and instance that no package runs; FileNotFoundError without functions.json (lowered with --backend none, so no
+    package holds the tables)."""
+    from soliton.backends import coreml
+    from soliton.backends.coreml.build import needed
+    from soliton.ir import views
+    from soliton.lower import stage
+
+    path = pathlib.Path(work) / "lowered" / "coreml" / "functions.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} is missing: lower the workspace with its back end, whose packages the "
+                                "weights are bound as")
+    index = json.loads(path.read_text())
+    component = stage.component_of(module)
+    try:
+        pkg = coreml.package_name(function, instance, component)
+    except coreml.EmitError:            # neither a segment instance nor a head shard: no package runs it
+        pkg = None
+    described = index["packages"].get(pkg, {}).get("functions", {}).get(module.entry_name)
+    if described is None or (described["function"], described["instance"]) != (function, instance):
+        raise ValueError(f"no package in {path} runs {function} as {instance} for {module.entry_name}")
+    record = index.get("calibration")
+    given = calibration(calibration_file) if calibration_file is not None else None
+    if given is not None and record is None:
+        raise ValueError(f"{path} records no calibration statistics: the packages' tables weigh every value alike, and "
+                         f"those of {calibration_file} would fit others; bind without a calibration file")
+    if given is not None and given[1]["sha256"] != record["sha256"]:
+        raise ValueError(f"{calibration_file} ({given[1]['sha256']}) is not the calibration file the packages' tables "
+                         f"were fit with: that is {record['file']} ({record['sha256']})")
+    kinds = stage.kinds_of(work, {component, stage.COMPONENT})
+    ids = needed(module, function, instance)
+    palettized = sorted(w.path for w in module.weights if w.id in ids and views.lut_encoding(w.target_encoding))
+    if record is not None and given is None and palettized and weighs(kinds, module):
+        more = f" and {len(palettized) - 1} more" if len(palettized) > 1 else ""
+        raise ValueError(f"{function} as {instance} reads palettized weights ({palettized[0]}{more}) whose packaged "
+                         f"tables were fit with the calibration statistics {record['file']} ({record['sha256']}): "
+                         "pass that file, without which they would be fit to other tables")
+    return encoder(weight_store(work, checkpoint), given[0] if given else None, kinds)(module, ids)
+
+
 def reuse(held, wanted, encode):
     """{key: data} for the keys `wanted`: those `held` holds already, the rest from encode(missing keys). `held` keeps
     the wanted keys alone, and drops the others before encoding, so one package's weights are held at a time while a
@@ -237,44 +285,63 @@ def reuse(held, wanted, encode):
     return {k: held[k] for k in wanted}
 
 
+def weighs(kinds, module):
+    """Whether calibration statistics weigh a lowered module's palettized tables. They are the main model's own
+    inputs, so they weigh no drafter's (a component whose kind in `kinds` is `draft`: its head reads the drafter's
+    output)."""
+    from soliton.lower import stage
+
+    return kinds[stage.component_of(module)] != stage.DRAFT
+
+
+def encoder(store, importance, kinds):
+    """The back end's bind(module, weight ids), which gives each package its weights (and packaged_weights the
+    interpreter): {weight id: data} in each weight's target encoding (P5.bind), each weight held to the content hash
+    the trace recorded (the spec pins the checkpoint's path and config, not its bytes), a palettized weight's tables
+    weighted by `importance` (calibration()'s statistics; None: every value alike) in the modules they weigh (weighs(),
+    by the components' `kinds`). A package's entry points share their weights, so each is encoded once: a call keeps
+    the weights it bound for the next (reuse())."""
+    from soliton.lower import weights as P5
+
+    hashes, last = {}, {}
+
+    def bind(module, ids):
+        refs = [w for w in module.weights if w.id in ids]
+        for w in refs:
+            if w.path not in hashes:
+                hashes[w.path] = store.content_hash(w.path)
+            if hashes[w.path] != w.content_hash:
+                raise ValueError(f"{w.path}: the checkpoint's bytes are not the ones traced (its content hash "
+                                 "differs); re-run soliton author and soliton trace")
+        weighted = importance if weighs(kinds, module) else None
+        by_key = {(w.path, w.target_encoding, weighted is not None): w for w in refs}
+
+        def encode(missing):
+            made = P5.bind(dataclasses.replace(module, weights=[by_key[k] for k in missing]), store, weighted)
+            return {k: made[by_key[k].id] for k in missing}
+        data = reuse(last, list(by_key), encode)
+        return {w.id: data[w.path, w.target_encoding, weighted is not None] for w in refs}
+    return bind
+
+
 def coreml_backend(work, checkpoint=None, statistics=None, fidelity=None):
-    """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint and
-    held to the content hash the trace recorded (the spec pins the checkpoint's path and config, not its bytes); a
-    palettized weight has its tables weighted by `statistics` (calibration()'s), which functions.json records, as it
-    records `fidelity`, the lowering's mode and int8 selectors. Those statistics are the main model's own inputs, so a
-    drafter's palettized weights (a component of kind `draft`, whose head reads the drafter's output) weigh every
-    value alike, and the record names such components (`unweighted`). A package's entry points share their weights,
-    so each is encoded once."""
+    """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint by
+    encoder(); a palettized weight has its tables weighted by `statistics` (calibration()'s), which functions.json
+    records, as it records `fidelity`, the lowering's mode and int8 selectors. Those statistics are the main model's
+    own inputs, so a drafter's palettized weights weigh every value alike (weighs()), and the record names such
+    components (`unweighted`)."""
     from soliton.backends import coreml
     from soliton.lower import stage
-    from soliton.lower import weights as P5
 
     importance, record = statistics or (None, None)
 
     def write(directory, modules):
-        store, hashes, last = weight_store(work, checkpoint), {}, {}
+        store = weight_store(work, checkpoint)
         kinds = stage.kinds_of(work, {stage.component_of(m) for m in modules.values()} | {stage.COMPONENT})
-        drafted = sorted({stage.component_of(m) for m in modules.values()
-                          if kinds[stage.component_of(m)] == stage.DRAFT})
+        drafted = sorted({stage.component_of(m) for m in modules.values() if not weighs(kinds, m)})
         unweighted = {**record, "unweighted": drafted} if record is not None and drafted else record
-
-        def bind(module, ids):
-            refs = [w for w in module.weights if w.id in ids]
-            for w in refs:
-                if w.path not in hashes:
-                    hashes[w.path] = store.content_hash(w.path)
-                if hashes[w.path] != w.content_hash:
-                    raise ValueError(f"{w.path}: the checkpoint's bytes are not the ones traced (its content hash "
-                                     "differs); re-run soliton author and soliton trace")
-            weighted = None if kinds[stage.component_of(module)] == stage.DRAFT else importance
-            by_key = {(w.path, w.target_encoding, weighted is not None): w for w in refs}
-
-            def encode(missing):
-                made = P5.bind(dataclasses.replace(module, weights=[by_key[k] for k in missing]), store, weighted)
-                return {k: made[by_key[k].id] for k in missing}
-            data = reuse(last, list(by_key), encode)
-            return {w.id: data[w.path, w.target_encoding, weighted is not None] for w in refs}
-        coreml.build(modules, directory / "coreml", bind, calibration=unweighted, fidelity=fidelity)
+        coreml.build(modules, directory / "coreml", encoder(store, importance, kinds), calibration=unweighted,
+                     fidelity=fidelity)
     return write
 
 
