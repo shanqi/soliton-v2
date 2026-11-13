@@ -63,8 +63,7 @@ def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", **t
               *((f"mtp.prefill=64,{capacity}", f"mtp.extend=8,{capacity}", f"mtp.draft=1,{capacity}", "mtp.head=1",
                  "mtp.head=8") if drafter else ())]
     assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s))) == 0
-    assert run("lower", work, *(("--verify-states",) if verify else ()),
-               *(("--decay", decay) if decay != "plain" else ())) == 0
+    assert run("lower", work, *(("--verify-states",) if verify else ()), "--decay", decay) == 0     # named: ADR-053
     coreml = work / "lowered" / "coreml"
     index = json.loads((coreml / "functions.json").read_text())
     plan = {"format": "soliton-residency", "format_version": 1, "packages": {

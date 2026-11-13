@@ -188,9 +188,10 @@ def lower_options(p):
     p.add_argument("--verify-states", action="store_true",
                    help="also lower each verify module as its `states` variant, which returns every row's DeltaNet "
                         "states for a rollback (verify_states_t<T>; ADR-042's experiment S-3)")
-    p.add_argument("--decay", choices=["plain", "two-part"], default="plain",
-                   help="how DeltaNet recurrent states decay: plain (one fp16 state, g applied in fp16) or two-part "
-                        "(each state held as two fp16 halves, 1 - g taken to fp16's relative precision; ADR-052)")
+    p.add_argument("--decay", choices=["plain", "two-part"], default="two-part",
+                   help="how DeltaNet recurrent states decay: two-part, the default (each state held as two fp16 "
+                        "halves, 1 - g taken to fp16's relative precision; ADR-052, the default by ADR-053), or plain "
+                        "(one fp16 state, g applied in fp16)")
 
 
 def lower_problem(args, backend="coreml"):
@@ -312,7 +313,7 @@ def lower(args):
         statistics = calibration(args.calibration) if args.calibration is not None else None
         int8 = tuple(dict.fromkeys(args.int8 or ()))
         decay = args.decay.replace("-", "_")
-        fidelity = {"mode": args.mode, "int8": list(int8), **({"decay": decay} if decay != "plain" else {})}
+        fidelity = {"mode": args.mode, "int8": list(int8), "decay": decay}
         backend = coreml_backend(args.work, args.checkpoint, statistics, fidelity) if args.backend == "coreml" else None
         stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend, int8=int8,
                     verify_states=args.verify_states, decay=decay)
@@ -540,7 +541,7 @@ def convert(args):
                 *(a for w in dict.fromkeys(args.int8 or ()) for a in ("--int8", w)),
                 *(("--calibration", args.calibration) if args.calibration is not None else ()),
                 *(("--verify-states",) if args.verify_states else ()),
-                *(("--decay", args.decay) if args.decay != "plain" else ())]
+                "--decay", args.decay]
     steps = [("author", COMPILER, "author", ref, "-w", work,
               *(a for name, target in args.component or [] for a in ("--component", f"{name}={target}"))),
              ("trace", COMPILER, "trace", ref, "-w", work, "--device", args.device,

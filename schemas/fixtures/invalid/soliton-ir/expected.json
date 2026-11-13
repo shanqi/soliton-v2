@@ -7,6 +7,10 @@
     "path": "/functions/0/regions/1",
     "keyword": "required"
   },
+  "lowering-decay-unknown.json": {
+    "path": "/metadata/lowering/decay",
+    "keyword": "enum"
+  },
   "lowering-variant-unknown.json": {
     "path": "/metadata/lowering/variant",
     "keyword": "enum"

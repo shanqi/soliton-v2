@@ -109,7 +109,7 @@ def test_the_manifest_matches_its_schema_and_names_every_function(packaged, lowe
     assert {f["load"] for (_, name), f in functions.items() if name.startswith("prefill")} == {"on_demand"}
     assert {f["load"] for (_, name), f in functions.items() if not name.startswith("prefill")} == {"eager"}
     assert [s["name"] for s in functions["sb00.mlpackage", "decode_t128"]["states"]] == \
-        [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent")]
+        [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent", "recurrent_lo")]     # two-part, the default
     kinds = {s["kind"]: s for s in component["states"]}
     assert kinds["kv"]["names"] == ["kv_k", "kv_v"] and kinds["kv"]["shape_per_layer"][-1] == "T"
     assert kinds["kv"]["buckets"] == [128] and kinds["recurrent"]["scale"] == 256
@@ -135,7 +135,8 @@ def test_step_programs_bind_every_value_before_it_is_read(packaged):
             f = functions[p["function"]]
             assert set(p["in"]) == {i["name"] for i in f["inputs"]}
             assert set(p["out"]) == {o["name"] for o in f["outputs"]}
-        assert predicts[0]["states"] == [f"{k}[{i}]" for i in range(3) for k in ("conv", "recurrent")]
+        assert predicts[0]["states"] == [f"{k}[{i}]" for i in range(3)                  # two-part, the default
+                                         for k in ("conv", "recurrent", "recurrent_lo")]
         if program.startswith("decode"):
             assert ops[-2:] == ["host.logits_merge", "host.sample"] and len(predicts) == 5
             assert {p["in"]["hidden"] for p in predicts[1:]} == {"h_out"}
@@ -278,7 +279,8 @@ def test_two_segments_at_two_capacities(tmp_path, capsys):
         segments = [p for p in predicts if p["function"].startswith("sb")]
         assert [p["function"] for p in segments] == [f"sb0{s}.{program}" for s in range(2)], program
         assert segments[1]["in"]["hidden"] == segments[0]["out"]["hidden_out"]
-        assert segments[1]["states"] == [f"{k}[{i}]" for i in (4, 5, 6) for k in ("conv", "recurrent")]
+        assert segments[1]["states"] == [f"{k}[{i}]" for i in (4, 5, 6)                 # two-part, the default
+                                         for k in ("conv", "recurrent", "recurrent_lo")]
         stores = [s for s in steps if s["op"] == "host.kv_store"]
         assert {s["out"][0] for s in stores} == {f"kv_{t}[{L}]" for t in "kv" for L in (3, 7)}
         if program.startswith("decode"):
@@ -523,6 +525,19 @@ def test_the_fidelity_mode_leaves_out_a_drafter_by_its_kind(drafted, tmp_path):
                             log=lambda *a: None)
     assert manifest["fidelity"]["mode"] == "mixed"
     assert json.loads((drafted / "manifest.json").read_text())["fidelity"]["mode"] == "exact"
+
+
+def test_a_plain_lowering_asked_for_records_plain(tmp_path):
+    """`soliton lower --decay plain` once two-part is the default (ADR-053): functions.json's lowering record and the
+    manifest say `plain`, and each recurrent state has one half."""
+    work, _ = workspace(tmp_path / "plain", "decode=1,128", "prefill=64,128", "head=1", lower=("--decay", "plain"))
+    assert json.loads((work / "lowered" / "coreml" / "functions.json").read_text())["fidelity"]["decay"] == "plain"
+    out = tmp_path / "plain.soliton"
+    assert package(work, out, residency(work)) == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    jsonschema.validate(manifest, SCHEMA)
+    recurrent = next(s for s in manifest["components"][0]["states"] if s["kind"] == "recurrent")
+    assert recurrent["decay"] == "plain" and recurrent["names"] == ["recurrent"]
 
 
 def test_a_two_part_bundle_records_its_decay_and_both_halves(tmp_path):

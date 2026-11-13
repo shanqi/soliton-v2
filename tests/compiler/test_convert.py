@@ -176,6 +176,8 @@ def test_a_conversion_is_the_staged_commands(checkpoint, staged, stand_in, tmp_p
     assert all(ct.utils.load_spec(str(out / p)) == ct.utils.load_spec(str(staged / p)) for p in packages)
     kv = next(s for s in manifest["components"][0]["states"] if s["kind"] == "kv")
     assert kv["buckets"] == [int(BUCKET)]
+    recurrent = next(s for s in manifest["components"][0]["states"] if s["kind"] == "recurrent")
+    assert recurrent["decay"] == "two_part"                                   # the default (ADR-053)
     assert soliton("verify", out) == 0
 
 
@@ -208,6 +210,18 @@ def test_every_option_reaches_its_stage(checkpoint, spawned, tmp_path):
     assert soliton("convert", ref, "-o", out, "-w", work, "--component", "mtp=drafter") == 0
     assert calls[1] == (compiler, ["author", ref, "-w", str(work), "--component", "mtp=drafter"])
     assert calls[2] == (compiler, ["trace", ref, "-w", str(work), "--device", "gpu"])     # the spec's shapes
+
+
+def test_the_decay_is_two_part_unless_asked_and_always_reaches_the_lowering(checkpoint, spawned, tmp_path):
+    """ADR-053: without `--decay` the lowering is given `two-part`; `--decay plain` still lowers plain states. Either
+    way the lowering's command names the decay, so a staged rerun of it lowers the same states."""
+    calls, _ = spawned
+    out, work, ref = tmp_path / "b.soliton", tmp_path / "w", str(checkpoint)
+    for asked, given in (((), "two-part"), (("--decay", "plain"), "plain"), (("--decay", "two-part"), "two-part")):
+        calls.clear()
+        assert soliton("convert", ref, "-o", out, "-w", work, *asked) == 0
+        lower = next(argv for module, argv in calls if argv[0] == "lower")
+        assert lower[lower.index("--decay") + 1] == given, (asked, lower)
 
 
 def test_the_workspace_defaults_to_work_and_the_bundle_s_name(checkpoint, spawned, tmp_path, monkeypatch):

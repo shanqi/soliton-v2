@@ -123,7 +123,7 @@ def test_a_lut_package_computes_what_its_calibrated_tables_hold(traced_work, tmp
     assert affine == {"language_model.lm_head.weight": "int8-pc" if int8 else "lut4-g32"}
     out = traced_work / "lowered" / "coreml"
     index = json.loads((out / "functions.json").read_text())
-    assert index["fidelity"] == {"mode": "lut4-g32", "int8": ["lm_head"] if int8 else []}
+    assert index["fidelity"] == {"mode": "lut4-g32", "int8": ["lm_head"] if int8 else [], "decay": "two_part"}
     store, importance = cli.weight_store(traced_work), cli.calibration(stats)[0]
     checked = 0
     for pkg, info in sorted(index["packages"].items()):
@@ -263,7 +263,8 @@ def test_lower_writes_a_core_ml_package_per_segment_instance_and_head_shard(trac
             described = package["functions"][f.name]
             assert [{p.name for p in ports} for ports in (f.input, f.output, f.state)] == \
                 [set(described[k]) for k in ("inputs", "outputs", "states")], (name, f.name)
-    assert decode["states"] == [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent")]
+    assert decode["states"] == [f"{k}_{i}" for i in range(3)                          # two-part, the CLI's default
+                                for k in ("conv", "recurrent", "recurrent_lo")]
     module = ir.loads((traced_work / "lowered" / "text" / "decode@S1,T128.ir.json").read_text())
     f = module.function("segment")
     model = ct.models.CompiledMLModel(str(out / "compiled" / "sb00.mlmodelc"), ct.ComputeUnit.CPU_ONLY,
