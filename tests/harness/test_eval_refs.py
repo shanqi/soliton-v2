@@ -5,6 +5,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tracemalloc
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -76,9 +77,10 @@ def test_the_matmul_check_sees_tf32(setting, full_fp32):
     assert (float(out.stdout) <= reference.TF32_LIMIT) == full_fp32
 
 
-def tiny_qwen3_5():
-    """A random hybrid model (three DeltaNet layers, one attention layer), quantized like the target."""
-    text = {"model_type": "qwen3_5_text", "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 4,
+def tiny_qwen3_5(layers=4, hidden=128):
+    """A random hybrid model (three DeltaNet layers, one attention layer, by default), quantized like the target."""
+    text = {"model_type": "qwen3_5_text", "hidden_size": hidden, "intermediate_size": 2 * hidden,
+            "num_hidden_layers": layers,
             "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64, "vocab_size": 256,
             "linear_num_value_heads": 2, "linear_num_key_heads": 1, "linear_key_head_dim": 64,
             "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4, "full_attention_interval": 4,
@@ -99,6 +101,189 @@ def test_teacher_forced_and_greedy_agree_on_a_hybrid_model():
     continuation, margins = reference.greedy(model, tokens, 6)
     assert len(continuation) == len(margins) == 6 and min(margins) >= 0
     assert continuation[0] == mx.argmax(logprobs[-1]).item()
+
+
+def traced_peak(run):
+    """What `run()` returns and the peak of the memory Python's allocators trace while it runs (numpy's included)."""
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        result = run()
+        return result, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def long_text():
+    """A tiny hybrid model in reference precision and a text long enough for many chunks."""
+    model = tiny_qwen3_5()
+    reference.to_reference_precision(model)
+    return model, [int(t) for t in np.random.default_rng(1).integers(0, 256, 1100)]
+
+
+def test_a_chunked_pass_holds_its_rows_once():
+    """EXP-0070: each chunk's rows go into one array as the chunk finishes, rather than a list concatenated at the
+    end, which held them twice (at the 27B's long-v1, 1,280 x 248,320 per text, 1.27 GB more)."""
+    model, tokens = long_text()
+    rows = list(range(100, 1100))
+    (lp, hidden), peak = traced_peak(lambda: reference.chunked(model, tokens, rows, 64))
+    assert lp.shape == (1000, 256) and lp.dtype == np.float32 and hidden is None
+    assert peak < 1.5 * lp.nbytes, (peak, lp.nbytes)
+    again = np.concatenate([v for v, _ in reference.chunks(model, tokens, rows, 64) if v is not None])
+    assert np.array_equal(lp, again)                                 # the same rows, bit for bit
+
+
+def test_the_repeat_is_compared_chunk_by_chunk():
+    """EXP-0070: the reproducibility repeat of a chunked pass is compared with the first pass as it goes, holding one
+    chunk, not a second copy of every row; its value is the one comparison of the two arrays gives, NaN included."""
+    model, tokens = long_text()
+    rows = list(range(100, 1100))
+    lp, _ = reference.chunked(model, tokens, rows, 64)
+    repeat, peak = traced_peak(lambda: reference.repeat_difference(model, tokens, rows, 64, lp))
+    assert repeat == float(np.abs(lp - reference.chunked(model, tokens, rows, 64)[0]).max()) == 0.0
+    assert peak < 0.5 * lp.nbytes, (peak, lp.nbytes)
+    shifted = lp.copy()
+    shifted[500, 7] += 0.25
+    assert reference.repeat_difference(model, tokens, rows, 64, shifted) == pytest.approx(0.25)
+    shifted[999, 0] = np.nan
+    assert np.isnan(reference.repeat_difference(model, tokens, rows, 64, shifted))
+
+
+def via_generate_step(model, tokens, count, prefill_step_size=2048):
+    """mlx-lm's generate_step's greedy continuation and margins, as the builder took them before EXP-0070."""
+    from mlx_lm.generate import generate_step
+
+    continuation, margins = [], []
+    for token, logprobs in generate_step(mx.array(tokens), model, max_tokens=count,
+                                         prefill_step_size=prefill_step_size):
+        top = mx.sort(mx.topk(logprobs, 2))
+        continuation.append(token)
+        margins.append((top[1] - top[0]).item())
+    return continuation, margins
+
+
+def test_greedy_prefills_layer_by_layer_with_generate_steps_values(monkeypatch):
+    """EXP-0070: greedy's prompt prefill is evaluated one decoder layer at a time, holding about two thirds of what
+    generate_step's one-step prefill holds at 32 layers (at the 27B that one step ran out of Metal memory on a
+    1,482-token prompt); its continuation and margins are generate_step's, bit for bit, over several prefill steps
+    too."""
+    model = tiny_qwen3_5(layers=32, hidden=256)
+    reference.to_reference_precision(model)
+    tokens = [int(t) for t in np.random.default_rng(2).integers(0, 256, 1500)]
+    mx.synchronize()
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    base = mx.get_active_memory()
+    mine = reference.greedy(model, tokens, 2)
+    layered = mx.get_peak_memory() - base
+    mx.synchronize()
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    theirs = via_generate_step(model, tokens, 2)
+    whole = mx.get_peak_memory() - base
+    assert mine == theirs
+    assert layered < 0.8 * whole, (layered, whole)
+    monkeypatch.setattr(reference, "PREFILL_STEP", 256)
+    assert reference.greedy(model, tokens, 3) == via_generate_step(model, tokens, 3, prefill_step_size=256)
+    assert reference.greedy(model, tokens[:1], 3) == via_generate_step(model, tokens[:1], 3)
+
+
+def chunked_as_before(model, tokens, rows, chunk):
+    """The chunk loop as the builder ran it before EXP-0070, each chunk evaluated as one graph."""
+    from mlx_lm.models.cache import make_prompt_cache
+
+    cache, out = make_prompt_cache(model), []
+    for start in range(0, len(tokens), chunk):
+        part = tokens[start:start + chunk]
+        keep = [p - start for p in rows if start <= p < start + len(part)]
+        logits = model(mx.array(part)[None], cache=cache)[0]
+        kept = []
+        if keep:
+            selected = logits[mx.array(keep)]
+            kept = [selected - mx.logsumexp(selected, axis=-1, keepdims=True)]
+        mx.eval(*kept, [c.state for c in cache])
+        if kept:
+            out.append(np.array(kept[0]))
+        del logits, kept
+        mx.clear_cache()
+    return np.concatenate(out), None
+
+
+def test_a_chunked_pass_is_evaluated_one_layer_at_a_time():
+    """EXP-0070: each chunk of a chunked pass is evaluated one decoder layer at a time, holding about half of what the
+    chunk evaluated as one graph holds at 32 layers (at the 27B, long-v1's chunks ran out of Metal memory); its rows
+    are the one-graph loop's, bit for bit."""
+    model = tiny_qwen3_5(layers=32, hidden=256)
+    reference.to_reference_precision(model)
+    tokens = [int(t) for t in np.random.default_rng(4).integers(0, 256, 1500)]
+    rows = list(range(900, 1500))
+    mx.synchronize()
+    mx.clear_cache()
+    base = mx.get_active_memory()
+    lp, peak = {}, {}
+    for name, run in (("layered", reference.chunked), ("one graph", chunked_as_before)):
+        mx.synchronize()
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        lp[name] = run(model, tokens, rows, 512)[0]
+        peak[name] = mx.get_peak_memory() - base
+    assert np.array_equal(lp["layered"], lp["one graph"])           # bit for bit
+    assert peak["layered"] < 0.75 * peak["one graph"], peak
+
+
+def build_tiny(monkeypatch, tmp_path, model, texts, protocol):
+    """reference.build with `model` loaded in place of a checkpoint, on `texts` given as token ids. TF32 is not
+    checked: every value compared is computed in this process."""
+    import mlx_lm
+
+    monkeypatch.setattr(mlx_lm, "load", lambda path: (model, None))
+    monkeypatch.setattr(reference, "tf32_error", lambda: 0.0)
+    job = {"items": [{"mode": "ids", "ids": t} for t in texts], "protocol": protocol}
+    return reference.build(tmp_path, job, tmp_path, log=lambda line: None)
+
+
+def test_a_chunked_sets_build_holds_one_texts_log_probabilities_at_a_time(monkeypatch, tmp_path):
+    """EXP-0070: building a chunked set (the document sets) holds one text's fp32 log-probabilities at a time, about
+    once, with their float16 copy: a pass writes them into one array, the first text's repeat is compared chunk by
+    chunk, and a text's arrays are released before the next text's pass. Before, the first text's pass and repeat held
+    them about four times, and the next text's pass ran beside them (at the 27B's long-v1, 1.27 GB a text). The values
+    are unchanged."""
+    model, tokens = long_text()
+    texts = [tokens, [int(t) for t in np.random.default_rng(3).integers(0, 256, 1100)]]
+    protocol = refs.document_protocol([100, 100], 1000, chunk=64)
+    build, peak = traced_peak(lambda: build_tiny(monkeypatch, tmp_path, model, texts, protocol))
+    lp = [reference.chunked(model, t, list(range(100, 1100)), 64)[0] for t in texts]
+    assert peak < 2.2 * lp[0].nbytes, (peak, lp[0].nbytes)
+    assert [p["repeat_max_abs_diff"] for p in build["prompts"]] == [0.0, None]
+    assert np.array_equal(np.load(tmp_path / "logprobs.npy"), np.stack(lp).astype(np.float16))
+
+
+def test_each_greedy_continuation_starts_with_the_buffer_cache_empty(monkeypatch, tmp_path):
+    """EXP-0070: a text evaluated from one pass (the oracle prompts) has its two passes' buffers released before its
+    greedy continuation, and the next text the continuation's; before, the continuation ran beside both passes'
+    cached buffers (at the 27B, on a 1,482-token prompt, out of Metal memory). The values are unchanged."""
+    model, tokens = long_text()
+    texts = [tokens[:400], tokens[400:800]]
+    mx.synchronize()
+    mx.clear_cache()
+    first = reference.teacher_forced(model, texts[0], 1)            # the two passes as build ran them before
+    mx.eval(first)
+    mx.abs(first - reference.teacher_forced(model, texts[0], 1)).max().item()
+    mx.synchronize()
+    left = mx.get_cache_memory()
+    mx.clear_cache()
+    seen, original = [], reference.greedy
+
+    def watched(model, tokens, count):
+        seen.append(mx.get_cache_memory())
+        return original(model, tokens, count)
+
+    monkeypatch.setattr(reference, "greedy", watched)
+    build = build_tiny(monkeypatch, tmp_path, model, texts, refs.oracle_protocol(2))
+    assert len(seen) == 2 and max(seen) <= left // 10, (seen, left)
+    assert [p["repeat_max_abs_diff"] for p in build["prompts"]] == [0.0, 0.0]
+    assert [p["continuation"] for p in build["prompts"]] == [via_generate_step(model, t, 2)[0] for t in texts]
+    assert np.array_equal(np.load(tmp_path / "logprobs.npy")[0], np.array(first).astype(np.float16))
 
 
 def fake_reference(argv):

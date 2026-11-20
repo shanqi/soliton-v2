@@ -85,13 +85,31 @@ def teacher_forced(model, tokens, positions):
     return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
 
 
-def greedy(model, tokens, count):
-    """A greedy continuation of `count` tokens and each step's top-1 margin."""
-    import mlx.core as mx
-    from mlx_lm.generate import generate_step
+PREFILL_STEP = 2048     # mlx-lm generate_step's prefill step, kept so that greedy's continuations stay its own
 
+
+def greedy(model, tokens, count):
+    """A greedy continuation of `count` tokens and each step's top-1 margin: mlx-lm's generate_step, its prompt
+    prefilled in generate_step's own steps on its stream, each step evaluated one decoder layer at a time, then its
+    last-token step and the generation. The values are generate_step's, bit for bit; one step's graph held whole ran
+    out of Metal memory on a 1,482-token prompt at the 27B (EXP-0070)."""
+    import mlx.core as mx
+    from mlx_lm.generate import generate_step, generation_stream
+    from mlx_lm.models.cache import make_prompt_cache
+
+    cache = make_prompt_cache(model)
+    with mx.stream(generation_stream):
+        each = EvalEachLayer(model)
+        try:
+            for start in range(0, len(tokens) - 1, PREFILL_STEP):
+                model(mx.array(tokens[start:min(start + PREFILL_STEP, len(tokens) - 1)])[None], cache=cache)
+                mx.eval([c.state for c in cache])
+                empty_cache()
+        finally:
+            each.close()
     continuation, margins = [], []
-    for token, logprobs in generate_step(mx.array(tokens), model, max_tokens=count):  # greedy: no sampler
+    for token, logprobs in generate_step(mx.array(tokens[-1:]), model, prompt_cache=cache,
+                                         max_tokens=count):  # greedy: no sampler
         top = mx.sort(mx.topk(logprobs, 2))
         continuation.append(token)
         margins.append((top[1] - top[0]).item())
@@ -155,20 +173,72 @@ class LayerTap:
         self.restore = []
 
 
-def chunked(model, tokens, rows, chunk, tap=None, boundary_rows=()):
-    """One teacher-forced pass over `tokens` in chunks of `chunk` through a prompt cache: fp32 log-probabilities at
-    the positions `rows` (sorted), and with `tap`, the hidden states it keeps at the positions `boundary_rows`."""
+def _arrays(value):
+    import mlx.core as mx
+
+    if isinstance(value, mx.array):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return [a for v in value for a in _arrays(v)]
+    return []
+
+
+class EvalEachLayer:
+    """While open, each decoder layer's output and its cache's state are evaluated as the layer returns, so that a
+    forward pass holds one layer's work at a time; the values are those of the pass evaluated whole (EXP-0070).
+    It wraps the `__call__` of the layers' classes, as LayerTap does; `close` restores them."""
+
+    def __init__(self, model):
+        import mlx.core as mx
+
+        self.restore = []
+        for cls in {type(layer) for layer in model.layers}:
+            original = cls.__call__
+
+            def call(layer, *args, _original=original, **kwargs):
+                out = _original(layer, *args, **kwargs)
+                c = kwargs.get("cache")
+                mx.eval(out, *(_arrays(c.state) if c is not None else []))
+                return out
+
+            cls.__call__ = call
+            self.restore.append((cls, original))
+
+    def close(self):
+        for cls, original in reversed(self.restore):
+            cls.__call__ = original
+        self.restore = []
+
+
+def empty_cache():
+    """Empty MLX's buffer cache once the GPU's work is done: a command buffer's buffers return to the cache when it
+    completes, so emptying it before then can leave them held (EXP-0070)."""
+    import mlx.core as mx
+
+    mx.synchronize()
+    mx.clear_cache()
+
+
+def chunks(model, tokens, rows, chunk, tap=None, boundary_rows=()):
+    """One teacher-forced pass over `tokens` in chunks of `chunk` through a prompt cache, yielding chunk by chunk the
+    fp32 log-probabilities at the positions of `rows` (sorted) it holds (None if none) and, with `tap`, the hidden
+    states it keeps at the positions `boundary_rows` (None if none). Each chunk's layers are evaluated one at a time,
+    so that a chunk holds one layer's work at a time (EXP-0070)."""
     import mlx.core as mx
     import numpy as np
     from mlx_lm.models.cache import make_prompt_cache
 
-    cache, out, hidden = make_prompt_cache(model), [], []
+    cache = make_prompt_cache(model)
     for start in range(0, len(tokens), chunk):
         part = tokens[start:start + chunk]
         keep = [p - start for p in rows if start <= p < start + len(part)]
         if tap is not None:
             tap.select([p - start for p in boundary_rows if start <= p < start + len(part)])
-        logits = model(mx.array(part)[None], cache=cache)[0]
+        each = EvalEachLayer(model)
+        try:
+            logits = model(mx.array(part)[None], cache=cache)[0]
+        finally:
+            each.close()
         if logits.dtype != mx.float32:
             raise PrecisionError(f"the logits are {logits.dtype}, not float32")
         kept = []
@@ -176,13 +246,68 @@ def chunked(model, tokens, rows, chunk, tap=None, boundary_rows=()):
             selected = logits[mx.array(keep)]
             kept = [selected - mx.logsumexp(selected, axis=-1, keepdims=True)]
         mx.eval(*kept, *(tap.arrays() if tap is not None else []), [c.state for c in cache])
-        if kept:
-            out.append(np.array(kept[0]))
-        if tap is not None and (h := tap.take()) is not None:
-            hidden.append(h)
+        values = np.array(kept[0]) if kept else None
+        hidden = tap.take() if tap is not None else None
         del logits, kept
-        mx.clear_cache()
-    return np.concatenate(out), (np.concatenate(hidden) if hidden else None)
+        empty_cache()
+        yield values, hidden
+
+
+def chunked(model, tokens, rows, chunk, tap=None, boundary_rows=()):
+    """One teacher-forced pass over `tokens` in chunks of `chunk` through a prompt cache: fp32 log-probabilities at
+    the positions `rows` (sorted), and with `tap`, the hidden states it keeps at the positions `boundary_rows`. Each
+    chunk's rows go into one array as the chunk finishes, so that a long document's pass holds them once (EXP-0070)."""
+    import numpy as np
+
+    out, hidden, filled = None, [], 0
+    for values, h in chunks(model, tokens, rows, chunk, tap, boundary_rows):
+        if values is not None:
+            if out is None:
+                out = np.empty((len(rows), values.shape[-1]), np.float32)
+            out[filled:filled + len(values)] = values
+            filled += len(values)
+        if h is not None:
+            hidden.append(h)
+    if filled != len(rows):
+        raise ValueError(f"the pass kept {filled} of {len(rows)} positions")
+    return out, (np.concatenate(hidden) if hidden else None)
+
+
+def repeat_difference(model, tokens, rows, chunk, first):
+    """The largest absolute difference between `first`, a chunked pass's log-probabilities at `rows`, and a second
+    such pass's, compared chunk by chunk as the second pass goes, so that it never holds a second copy (EXP-0070).
+    A NaN in either pass makes it NaN, as one comparison of the two arrays would."""
+    import numpy as np
+
+    largest, filled = [], 0
+    for values, _ in chunks(model, tokens, rows, chunk):
+        if values is not None:
+            largest.append(np.abs(first[filled:filled + len(values)] - values).max())
+            filled += len(values)
+    if filled != len(rows):
+        raise ValueError(f"the repeat kept {filled} of {len(rows)} positions")
+    return float(np.max(largest))
+
+
+def teacher_forced_pass(model, tokens, positions, tap=None, boundary_rows=()):
+    """The last `positions` positions' fp32 log-probabilities from one pass over `tokens`, with `tap` the hidden
+    states at the positions `boundary_rows`, and the largest difference from a second such pass: (log-probabilities,
+    hidden states or None, difference). MLX's buffer cache is emptied after each pass, so that a long prompt's two
+    passes do not leave their buffers held through what follows (EXP-0070)."""
+    import mlx.core as mx
+    import numpy as np
+
+    if tap is not None:
+        tap.select(list(boundary_rows))
+    current = teacher_forced(model, tokens, positions)
+    mx.eval(current, *(tap.arrays() if tap is not None else []))
+    hidden = tap.take() if tap is not None else None
+    empty_cache()
+    repeat = mx.abs(current - teacher_forced(model, tokens, positions)).max().item()
+    lp = np.array(current)
+    del current
+    empty_cache()
+    return lp, hidden, repeat
 
 
 def top_two(lp):
@@ -258,16 +383,9 @@ def build(path, job, out, log=print):
                     lp, hidden = chunked(model, tokens, rows, chunk, tap, b_rows)
                     repeat = None
                     if repeat_all or index == 0:
-                        again, _ = chunked(model, tokens, rows, chunk)
-                        repeat = float(np.abs(lp - again).max())
+                        repeat = repeat_difference(model, tokens, rows, chunk, lp)
                 else:
-                    if tap is not None:
-                        tap.select([p for p in b_rows])
-                    current = teacher_forced(model, tokens, len(rows))
-                    mx.eval(current, *(tap.arrays() if tap is not None else []))
-                    hidden = tap.take() if tap is not None else None
-                    repeat = mx.abs(current - teacher_forced(model, tokens, len(rows))).max().item()
-                    lp = np.array(current)
+                    lp, hidden, repeat = teacher_forced_pass(model, tokens, len(rows), tap, b_rows)
                 row = lp.astype(np.float16)
                 if not (np.isfinite(row).all() and np.isfinite(lp).all()):
                     raise PrecisionError(f"text {index}: log-probabilities that are not finite")
@@ -290,6 +408,9 @@ def build(path, job, out, log=print):
                 margin = min(entry["continuation_margins"]) if continuation else None
                 log(f"  text {index}: {len(tokens)} tokens, {len(rows)} positions"
                     + (f", continuation margin min {margin:.3g}" if margin is not None else ""))
+                del lp, row, hidden             # the next text's passes run without this text's arrays, with its
+                logprobs.flush()                # rows written out and MLX's buffer cache empty (EXP-0070)
+                empty_cache()
     finally:
         if tap is not None:
             tap.close()
