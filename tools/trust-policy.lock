@@ -2,7 +2,7 @@
   "format": "soliton-trust-lock",
   "format_version": 1,
   "approved_by": "shanqi",
-  "approved_on": "2026-11-10",
+  "approved_on": "2026-11-15",
   "files": {
     "harness/soliton_harness/eval/__init__.py": "sha256:620d1b64e5246241e1b5f4934085f9c807aefa7e6153156042a762131a38c541",
     "harness/soliton_harness/eval/documents.py": "sha256:0bea282011bb914ea4e6b105e5b1b8a30bdc3395007d52a867517d4728851b3a",
@@ -13,7 +13,7 @@
     "harness/soliton_harness/eval/oracles.py": "sha256:188a498ccc20e3f5a591e7f4157218eca8245064d5d53d3170e727a66bd3f7a1",
     "harness/soliton_harness/eval/parity.py": "sha256:111fb876874f08c12efc16c076ba5bee79b1789fb679600ec40271743e539a21",
     "harness/soliton_harness/eval/prompts.py": "sha256:500cd4f830f4b69625eac219958765143d2c25f85f50fb39ea02fb1a61103fca",
-    "harness/soliton_harness/eval/reference.py": "sha256:c6268f41d06ba8abfe83b188a329146acfc435bb8d923f05ff6a7caaeb827132",
+    "harness/soliton_harness/eval/reference.py": "sha256:ad4af7ad7a01eb91b97261a7c21969f01f76fd8dd9bef342bb66cf3444008e37",
     "harness/soliton_harness/eval/refs.py": "sha256:af09132a70a0302e6ff0bc4374d64436b6a1781ead6deec5425d356b6e24dabb",
     "harness/soliton_harness/eval/report.py": "sha256:c054f34e2b9ed09fab503f79a936532442a5aba9cf802cac67d2fb600a1db06b",
     "harness/soliton_harness/eval/runner.py": "sha256:55bb602f3163297cc37380a75a62ce705a89526d588345dd9b4ed842ac25af87",
