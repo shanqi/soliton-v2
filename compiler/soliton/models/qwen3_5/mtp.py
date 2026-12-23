@@ -18,7 +18,11 @@ release (`mlx-community/Qwen3.8-27B-MTP-4bit`, the maintainer's choice in ADR-04
 zero-centered norms already shifted, every projection MLX affine. The release's own layout (`mtp.` names, norms
 centered at zero) sanitizes as mlx-vlm sanitizes it: the prefix dropped and 1 added to those norms. The guards refuse
 a drafter that is not the main model's: another text config, more than one layer, embeddings of its own, a
-projection left unquantized (P6 lowers quantized projections), or tensors other than the head's."""
+projection left unquantized (P6 lowers quantized projections), or tensors other than the head's.
+
+`MTPHead` and `sanitize` follow mlx-vlm 0.7.11 (https://github.com/Blaizzy/mlx-vlm, MIT License, Copyright © 2025
+Prince Canuma): the head's structure, parameter names and forward pass, and the drafter's weight sanitizing. Its
+license text is in THIRD_PARTY_NOTICES.md at the repository's root."""
 import json
 import pathlib
 from dataclasses import fields, replace

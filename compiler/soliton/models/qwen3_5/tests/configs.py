@@ -1,6 +1,8 @@
 """Configs for the qwen3_5 package tests: the tiny random model (the 27B's 3:1 DeltaNet head ratio at 4 layers and
 256 hidden), written as a checkpoint when a test needs one, and its MTP head as a drafter checkpoint; and the real
-checkpoints' config.json files in configs/, the drafters' in configs/drafters/ (public, Apache-2.0)."""
+checkpoints' config.json files in configs/, the drafters' in configs/drafters/: unmodified copies from the
+mlx-community conversions of Qwen's models on Hugging Face, Apache-2.0 (THIRD_PARTY_NOTICES.md at the repository's root
+names each file's source)."""
 import copy
 import json
 import pathlib
