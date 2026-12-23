@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the interface rules of the clean-room policy (standard library only).
+"""Check the interface rules: documented, public interfaces only (standard library only).
 
 Source scan (default). Python is read with `ast`; Swift, C and Objective-C as text with comments
 removed. It refuses: loading code dynamically or looking it up by string; binding to symbols by name;

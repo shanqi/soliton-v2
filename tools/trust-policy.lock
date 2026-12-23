@@ -2,7 +2,7 @@
   "format": "soliton-trust-lock",
   "format_version": 1,
   "approved_by": "shanqi",
-  "approved_on": "2026-11-15",
+  "approved_on": "2026-12-24",
   "files": {
     "harness/soliton_harness/eval/__init__.py": "sha256:620d1b64e5246241e1b5f4934085f9c807aefa7e6153156042a762131a38c541",
     "harness/soliton_harness/eval/documents.py": "sha256:0bea282011bb914ea4e6b105e5b1b8a30bdc3395007d52a867517d4728851b3a",
@@ -45,7 +45,7 @@
     "schemas/fixtures/valid/soliton-token-streams/given-prompts.json": "sha256:de57e7118562966833365b69d74e915acaf6a8ba6f7ef4542e5b9fedd1712105",
     "schemas/soliton-token-streams.v1.schema.json": "sha256:18fa0249b09cae82d3c793e16a11be63b66af68b767b1d6e0284153979158f00",
     "tasks/README.md": "sha256:ca9efa08222ecc5a6a04b6f42d5b5251a62bca206d10123ef0073a2f576dab82",
-    "tasks/m1-qwen38-27b-4bit-exact/OBJECTIVE.md": "sha256:ed0c358111fdeef7030e80a733508f0000b4817ade5047e1a23ab960e721074f",
+    "tasks/m1-qwen38-27b-4bit-exact/OBJECTIVE.md": "sha256:f55b0532ab63c5ea93944a2f394c3416065e572f4a676be5004e0bdc78298594",
     "tasks/m1-qwen38-27b-4bit-exact/objectives.toml": "sha256:a179fd87dc6ebf99d34d76256642c72f5f0fd7dbccbb5049e2cf016b5e3a379a",
     "tasks/m1-qwen38-27b-4bit-exact/reference/meta.json": "sha256:168627303efad4a1784218f3660ebb7caaffd6056d8aa903e764bfc383a3514a",
     "tasks/m1-qwen38-27b-4bit-exact/task.toml": "sha256:8e32265f1f1824364ae912c23a237cfa18ec20cd3b61f81fc6727cce47fa6dbe",

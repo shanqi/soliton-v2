@@ -7,8 +7,8 @@ committed; paths below that start with `knowledge/` exist only in a full working
 ## Repository scope
 - Commit code, schemas, tests, tools and task contracts only; never commit anything under `knowledge/`. — `.gitignore` + `.githooks/pre-commit`
 
-## Clean room
-- Follow the source and interface rules of the clean-room policy, `knowledge/CLEAN_ROOM.md`. — `tools/check_interfaces.py` (sources; `--binaries` on build products) + review checklist
+## Interfaces and names
+- Use documented, public interfaces only: no code loaded dynamically or looked up by string, no symbols bound by name, no underscore-prefixed members of third-party packages, and no frameworks, headers or build flags the SDK does not provide. — `tools/check_interfaces.py` (sources; `--binaries` on build products) + review checklist
 - Record every environment variable, settings key and entitlement the code uses in `tools/interfaces-allowlist.toml`, with where it is documented. — `tools/check_interfaces.py`
 - Never write a denylisted term, in code or in documents; the denylist lives outside the working copy. — `tools/check_names.py --denylist <file>` (also run by the pre-commit hook when configured)
 - Tag every technical claim in `knowledge/docs/` and `knowledge/kb/` with `[S:id]`, `[E:EXP-NNNN]` or `[H]`, and register new sources in `knowledge/kb/SOURCES.md`. — review checklist; `knowledge/tools/check_docs.py` checks that every tag resolves

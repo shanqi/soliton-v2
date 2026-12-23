@@ -13,9 +13,9 @@ the GPU. The plan is `knowledge/docs/01-first-target.md`.
 
 ## Sources and code
 
-- **Allowed:** what `knowledge/CLEAN_ROOM.md` allows; MLX, mlx-lm, coremltools and the system
-  frameworks at the pinned versions; the knowledge base and its experiment scripts.
-- **Disallowed:** anything `knowledge/CLEAN_ROOM.md` rules out; re-implementing the model outside its MLX
+- **Allowed:** MLX, mlx-lm, coremltools and the system frameworks at the pinned versions, through their
+  documented public interfaces (`tools/check_interfaces.py`); the knowledge base and its experiment scripts.
+- **Disallowed:** undocumented or private interfaces; re-implementing the model outside its MLX
   definition; model-specific code outside `compiler/soliton/models/qwen3_5/`; editing this directory.
 
 ## Scope (paths implementers may edit)
