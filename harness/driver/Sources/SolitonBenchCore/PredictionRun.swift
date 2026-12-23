@@ -50,7 +50,7 @@ public enum PredictionRun {
         guard let computeUnits = computeUnits[units] else { throw PredictionRunError.unknownComputeUnits(units) }
         var timebase = mach_timebase_info_data_t()
         mach_timebase_info(&timebase)
-        let signposter = OSSignposter(subsystem: "dev.soliton.harness", category: .pointsOfInterest)
+        let signposter = OSSignposter(subsystem: "soliton.harness", category: .pointsOfInterest)
         let configuration = MLModelConfiguration()
         configuration.computeUnits = computeUnits
         configuration.modelDisplayName = displayName

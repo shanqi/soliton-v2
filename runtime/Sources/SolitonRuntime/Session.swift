@@ -10,7 +10,7 @@ public final class Runtime {
     /// Shared with the runtime of the drafter component opened beside it, so that the step programs of one bundle's
     /// sessions run one at a time.
     let lock: NSRecursiveLock
-    let signposter = OSSignposter(subsystem: "dev.soliton.runtime", category: .pointsOfInterest)
+    let signposter = OSSignposter(subsystem: "soliton.runtime", category: .pointsOfInterest)
     /// The step executor's tests replace host ops with their own here (a nil result runs the runtime's op).
     var hostOverride: ((Session, Step, [Tensor]) throws -> [Tensor]?)?
     public let kvBuffers: KVBuffers

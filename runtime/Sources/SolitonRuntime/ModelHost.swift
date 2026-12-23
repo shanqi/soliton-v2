@@ -283,7 +283,7 @@ final class ModelHost {
     private(set) var generation = 0
     private var generations: [String: Int] = [:]
     private var sessions: [WeakSession] = []
-    private let queue = DispatchQueue(label: "dev.soliton.runtime.load", qos: .userInitiated, attributes: .concurrent)
+    private let queue = DispatchQueue(label: "soliton.runtime.load", qos: .userInitiated, attributes: .concurrent)
     /// The step executor's tests observe residency here: called on the run's thread as each load starts, with the
     /// functions then resident, the one starting included.
     var onLoad: ((Set<String>) -> Void)?
