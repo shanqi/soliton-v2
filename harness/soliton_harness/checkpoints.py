@@ -9,14 +9,21 @@ import re
 
 CHUNK = 1 << 24
 BLOB_NAME = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")   # a git blob id (small files) or a SHA-256 (LFS files)
+REPO_ID = re.compile(r"[\w.-]+/[\w.-]+")                # a Hugging Face repo id: org/name
 MAX_HOPS = 40
 
 
 def resolve(checkpoint, revision=None):
-    """A local checkpoint directory: the path as given, or a Hugging Face repo's snapshot (downloaded if needed)."""
+    """A local checkpoint directory: the path as given, or a Hugging Face repo's snapshot (downloaded if needed).
+    FileNotFoundError for a name that is neither: a bundle converted from a directory records the directory's name
+    alone, never its path, so whoever runs such a bundle names the checkpoint."""
     path = pathlib.Path(checkpoint).expanduser()
     if path.exists():
         return path
+    if not REPO_ID.fullmatch(str(checkpoint)):
+        raise FileNotFoundError(f"{checkpoint} is neither a directory here nor a Hugging Face repo id (org/name): "
+                                "name the checkpoint's directory with --reference (soliton eval) or --checkpoint "
+                                "(soliton bench)")
     from huggingface_hub import snapshot_download
 
     return pathlib.Path(snapshot_download(checkpoint, revision=revision))

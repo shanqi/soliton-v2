@@ -474,6 +474,31 @@ def test_the_drafter_is_a_component_of_its_own_that_no_pipeline_runs(drafted, ca
     assert run("verify", drafted) == 0
 
 
+def test_a_bundle_names_a_local_checkpoint_by_its_directory_and_holds_no_path_to_it(drafted):
+    """A checkpoint read from a directory is recorded by the directory's name, in the manifest and in provenance/, and
+    no text file of the bundle holds its path on the author's machine; the workspace keeps the path, for the later
+    stages. A Hugging Face repo id, or a relative path, is recorded as given."""
+    root = drafted.parent
+    manifest = json.loads((drafted / "manifest.json").read_text())
+    assert (manifest["model"]["source"], manifest["model"]["revision"]) == ("tiny", None)
+    spec = json.loads((drafted / "provenance" / "spec.json").read_text())
+    source = json.loads((drafted / "provenance" / "source.json").read_text())
+    assert spec["source"]["repo"] == source["repo"] == "tiny"
+    assert [c["source"]["repo"] for c in spec["components"] if "source" in c] == ["drafter"]
+    assert source["components"]["mtp"]["repo"] == "drafter"
+    authored = (root / "w" / "authored" / "spec.json").read_text()
+    assert json.loads(authored)["source"]["repo"] == str(root / "tiny")
+    assert (drafted / "provenance" / "spec.json").read_text() == authored.replace(
+        json.dumps(str(root / "tiny")), '"tiny"').replace(json.dumps(str(root / "drafter")), '"drafter"')
+    texts = [p for p in drafted.rglob("*") if p.is_file() and p.suffix in (".json", ".jinja", ".txt", ".plist")]
+    assert drafted / "manifest.json" in texts
+    for file in texts:
+        assert str(root) not in file.read_text(errors="replace"), file.relative_to(drafted)
+    assert bundle.shared_repo("mlx-community/Qwen3.8-27B-4bit", "ab" * 20) == "mlx-community/Qwen3.8-27B-4bit"
+    assert bundle.shared_repo("tests/fixtures/qwen3_5-tiny-4bit", None) == "tests/fixtures/qwen3_5-tiny-4bit"
+    assert bundle.shared_repo("/", None) == "checkpoint"
+
+
 def test_a_speculative_pipeline_names_the_text_and_its_drafter_where_the_text_verifies():
     """ABI 2's `speculative` pipeline (ADR-048) lists the text first and its drafter after it, and is written only
     when the text has a verify program and the bundle a drafter component; `chat` runs the text alone as before."""

@@ -6,7 +6,8 @@ bundle directory.
   component authored from a checkpoint of its own (ADR-045's `mtp` drafter) its own; `host/embedding/` the
   embedding table as the checkpoint stores it (an affine weight's codes, scales and biases, byte for byte);
   `tokenizer/` the checkpoint's tokenizer files and chat template; `provenance/` the authored source and spec, the
-  toolchain, the device and the calibration statistics palettized weights were weighted by; `reports/` the planned
+  toolchain, the device and the calibration statistics palettized weights were weighted by, a checkpoint read from
+  a directory named by the directory's name and never by its path on the author's machine; `reports/` the planned
   residency and each weight's encoding; the manifest's sampling defaults come from the checkpoint's
   `generation_config.json`, and its end-of-text ids from there or `config.json`. All of it must still be the
   authored checkpoint's (the digests `authored/source.json` records).
@@ -100,6 +101,36 @@ def _link_or_copy(src, dst):
         if e.errno != errno.EXDEV:
             raise
         shutil.copy2(src, dst)
+
+
+def shared_repo(repo, revision):
+    """A checkpoint's `repo` as a bundle records it: a Hugging Face repo id as it is (it has a revision), and a
+    directory given by a relative path too; a directory given by an absolute path by its name alone. A bundle is made
+    to be shared, and that path says where its author keeps files. The workspace keeps the path, which the later
+    stages read; whoever evaluates such a bundle names its checkpoint (`soliton eval --reference`, `soliton bench
+    --checkpoint`)."""
+    path = pathlib.PurePath(repo)
+    return (path.name or "checkpoint") if revision is None and path.is_absolute() else repo
+
+
+def _shared(text):
+    """An authored record's text (spec.json, source.json) for a bundle's provenance: every checkpoint source in it
+    named as shared_repo names it, the text otherwise byte for byte."""
+    def sources(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("repo"), str) and "revision" in node:
+                yield node["repo"], node["revision"]
+            for value in node.values():
+                yield from sources(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from sources(value)
+
+    for repo, revision in sorted(set(sources(json.loads(text))), key=lambda s: -len(s[0])):
+        named = shared_repo(repo, revision)
+        for ascii_only in (True, False):
+            text = text.replace(json.dumps(repo, ensure_ascii=ascii_only), json.dumps(named, ensure_ascii=ascii_only))
+    return text
 
 
 def _authored(source, path):
@@ -396,7 +427,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
         provenance = partial / "provenance"
         provenance.mkdir()
         for name in ("source.json", "spec.json"):
-            shutil.copy2(work / "authored" / name, provenance / name)
+            (provenance / name).write_text(_shared((work / "authored" / name).read_text()))
         (provenance / "toolchain.json").write_text(json.dumps(toolchain, indent=2, sort_keys=True) + "\n")
         if index.get("calibration"):
             (provenance / "calibration.json").write_text(json.dumps(index["calibration"], indent=2, sort_keys=True)
@@ -431,7 +462,8 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
         manifest = {
             "format": FORMAT, "format_version": 1, "status": "degraded" if reasons else "converted",
             **({"degraded_reasons": reasons} if reasons else {}),
-            "model": {"family": spec["family"], "source": spec["source"]["repo"],
+            "model": {"family": spec["family"],
+                      "source": shared_repo(spec["source"]["repo"], spec["source"]["revision"]),
                       "revision": spec["source"]["revision"]},
             "backend": {"kind": "coreml", "min_os": MIN_OS},
             "fidelity": {"mode": _mode([e for e in encodings.values()

@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 
+import pytest
+
 from soliton_harness import checkpoints
 
 
@@ -48,6 +50,13 @@ def test_a_plain_folder_hashes_contents_and_names(tmp_path):
 def test_resolve_keeps_a_local_folder(tmp_path):
     folder = plain(tmp_path / "ckpt", FILES)
     assert checkpoints.resolve(folder) == folder
+
+
+@pytest.mark.parametrize("name", ["qwen3.5-0.8b-4bit", "/nowhere/qwen3.5-0.8b-4bit", "a/b/c"])
+def test_resolve_refuses_a_name_that_is_no_directory_and_no_repo_id(name):
+    """A bundle converted from a directory records the directory's name alone: nothing is asked of the hub for it."""
+    with pytest.raises(FileNotFoundError, match="neither a directory here nor a Hugging Face repo id .*--reference"):
+        checkpoints.resolve(name)
 
 
 def test_vocab_size_reads_the_top_level_or_the_text_config(tmp_path):
