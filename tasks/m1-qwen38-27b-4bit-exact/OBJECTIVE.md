@@ -40,7 +40,7 @@ locally, `knowledge/kb/` for new pages and experiment records only (never commit
 | Check | Gate |
 |---|---|
 | Placement | every function `ne_verified` (L1: 100% planned Neural Engine by cost; L2: one labeled interval per call, Neural Engine share ≥ 95% *(frozen at M0 exit)*; CPU-only and GPU controls pass) |
-| Boundary parity | cosine ≥ 0.9999 at every superblock boundary *(frozen after the 0.8B and 9B rungs)* |
+| Boundary parity | worst-position cosine ≥ 0.9995 and PSNR ≥ 40 dB at every superblock boundary, the values `soliton eval` enforces (`harness/soliton_harness/eval/gates.py`) *(frozen after the 0.8B and 9B rungs)* |
 | Logit parity (teacher-forced, 2,048 positions) | mean KL ≤ 1e-3; top-1 ≥ 99% with near-ties (reference margin < 1e-3) logged, not failed; p99.9 KL reported *(frozen after the 0.8B and 9B rungs)* |
 | Long context | the logit gates hold in every position band up to 8,192 |
 | Oracles | greedy pins (≥ 90% exact over 32 tokens; others diverge no earlier than token 8); determinism; fresh-context equivalence; chunk-seam equivalence (64-token chunks with a right-padded last chunk vs 16-token chunks vs token-by-token); turn-seam equivalence (a second turn prefilled after decoding vs the conversation prefilled at once); sentinel echo (≥ 90%); known answers (≥ 75%) |

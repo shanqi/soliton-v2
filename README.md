@@ -27,6 +27,34 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 | `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` | the license (Apache-2.0) and the notices of third-party material |
 | `AGENTS.md` | rules for contributors and coding agents (`CLAUDE.md` links to it) |
 
+## Where the M1 contract stands
+
+The contract in `tasks/m1-qwen38-27b-4bit-exact/` is a draft: its thresholds freeze after the 0.8B and 9B
+rungs. The rungs' state, as `compiler/soliton/models/qwen3_5/__init__.py` records it:
+
+| Rung | State |
+|---|---|
+| tiny random config | the fixture of the authoring, lowering and conversion tests |
+| Qwen3.5-0.8B 4-bit | converted in `exact`; parity, the oracles and long context pass on the Neural Engine |
+| Qwen3.5-9B 4-bit | converted and placed on the Neural Engine; **three eval gates fail** (one boundary position, two greedy pins and the last long-context band), where an fp16 MLX run of the same weights passes |
+| Qwen3.8-27B 4-bit | converts, every function `ne_planned`; not yet run against the contract, since the 9B rung must pass first |
+
+Three gates differ from the contract's first draft. Each change was the maintainer's, and the trust lock
+(`tools/trust-policy.lock`) records its approval:
+
+- **Boundary parity.** The first draft asked for cosine ≥ 0.9999 at every superblock boundary. `soliton eval`
+  has judged the worst position of every boundary at cosine ≥ 0.9995 and PSNR ≥ 40 dB since it was written
+  (`harness/soliton_harness/eval/gates.py`), the budget for a Neural Engine function in fp16 against MLX, and
+  the contract now states the same values. Every recorded evaluation was judged by them.
+- **Decode speed.** The first draft had a decode floor, to be set from the first experiments. It was removed
+  before a value was set: `exact` is the correctness milestone, decode speed is reported against `mlx/gpu`
+  with its interval and verdict, and performance gates start with the native 4-bit encodings of M2.
+- **Speculative exactness (M2).** The oracle first failed every stream whose first divergence from plain
+  decode was at or above the bundle's tie margin. Two of the 0.8B's streams failed that rule, and the oracle
+  now takes such a divergence to appeal: the checkpoint in MLX at float32 judges it, and the stream passes as a
+  tie when that model ranks its token within the same margin of its first choice. A report records every tie
+  on appeal with both gaps (`harness/soliton_harness/eval/speculative.py`).
+
 ## What is not in this repository
 
 Design documents and the knowledge base live in `knowledge/`, a folder kept in the same working tree
