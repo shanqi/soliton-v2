@@ -5,7 +5,8 @@ oracle draw prompts of four content types, not only random ids:
 
 - `prose`: English prose to continue, as raw text (no chat template);
 - `code_copy`: a chat request to return a file of this repository with a small edit, so that most of the answer
-  copies the prompt (each entry names its file and commit);
+  copies the prompt (each entry names its file and commit). The entry holds the file's text at that commit, a
+  snapshot that is prompt text and is never refreshed from the tree (`prompt_data/README.md`);
 - `chat`: chat requests that ask for long answers;
 - `random`: token ids drawn uniformly from the vocabulary by `workloads.prompt_tokens` (ADR-040's rule), the floor.
 

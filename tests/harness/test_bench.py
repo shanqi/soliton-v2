@@ -1146,7 +1146,7 @@ def test_w8_results_are_indexed_by_content_type(tmp_path):
 
 def test_plans_of_random_prompt_workloads_are_what_they_were():
     """Content points changed how the bench keys its points; the plans of the other workloads are byte for byte those
-    of the code before them (main at 4383658, whose bench last changed in 25379bc), keys in the order they are
+    of the code before them (main at 66024f7, whose bench last changed in de520ee), keys in the order they are
     written, so the same inputs still expand to the same plan."""
     root = pathlib.Path("/x")
     info = soliton_coreml.BundleInfo(path=root / "fake.soliton", content_hash=HASH, vocab=1024, buckets=(2048,),

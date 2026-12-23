@@ -232,7 +232,7 @@ def test_the_stats_hold_only_the_fields_the_library_wrote():
     out = binding.StepStats(ctypes.sizeof(binding.StepStats))
     out.loads, out.kv_handovers, out.load_wait_ns = 3, 4, 5
     assert binding.written(out)["load_wait_ns"] == 5 and len(binding.written(out)) == 21
-    out.size = binding.StepStats.load_wait_ns.offset              # as the library at d2babc0 writes it
+    out.size = binding.StepStats.load_wait_ns.offset              # as the library at 851c668 writes it
     fields = binding.written(out)
     assert fields["loads"] == 3 and fields["kv_handovers"] == 4
     assert "load_wait_ns" not in fields and "prefill_decode_tokens" not in fields

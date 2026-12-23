@@ -1,7 +1,9 @@
 """soliton_harness.content_prompts: the content-type prompt sets (ADR-042, plan step 2.5)."""
 import hashlib
 import json
+import pathlib
 import re
+import subprocess
 
 import pytest
 
@@ -12,6 +14,9 @@ PINNED = {"content-v1": "soliton-prompts/content-v1@sha256:f61a5db897b8857a"}
 # The revision covers the definition, not the random-id rule, which is pinned here at the 27B's vocabulary
 # (checkpoints.vocab_size).
 RANDOM_IDS = {"content-v1": (248320, "f54fb86706e07bb8")}
+# content-v1 names the commit its code copies were taken at by an id from before the repository's history was
+# published; the same tree is this commit in the published history (prompt_data/README.md).
+PUBLISHED = {"25379bca039dfc32871eaea242460520d69e9343": "de520eeddd7dbe5e3b3a26ea915c965e8d493571"}
 
 
 class FakeTokenizer:
@@ -83,6 +88,23 @@ def test_every_code_copy_prompt_quotes_one_file_at_a_full_commit(name):
         assert re.fullmatch(r"[0-9a-f]{40}", commit)
         assert content.startswith(f"Here is the file `{path}` from my project:\n\n```")
         assert content.count("```") == 2 and content.endswith("with no explanation before or after it.")
+
+
+@pytest.mark.parametrize("name", content_prompts.names())
+def test_a_code_copy_prompt_holds_its_file_as_its_commit_has_it(name):
+    """A code-copy prompt is a snapshot, the file's text at the commit its source names, whatever the tree holds now.
+    Skipped where the clone has no such commit (a shallow clone, an archive without history)."""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    for e in content_prompts.prompts(name, kind="code_copy"):
+        path, commit = e["source"].split("@")
+        try:
+            shown = subprocess.run(["git", "-C", str(root), "show", f"{PUBLISHED.get(commit, commit)}:{path}"],
+                                   capture_output=True)
+        except OSError:
+            pytest.skip("git is not installed")
+        if shown.returncode != 0:
+            pytest.skip(f"this clone has no commit {PUBLISHED.get(commit, commit)}")
+        assert shown.stdout.decode().rstrip("\n") in e["messages"][0]["content"], e["id"]
 
 
 def test_tokens_follow_each_mode():
