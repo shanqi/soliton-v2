@@ -228,3 +228,31 @@ def test_component_refusals_end_in_a_message(tiny_pair, tmp_path, capsys):
     assert not work.exists()
     with pytest.raises(SystemExit):
         run("author", main, "-w", work, "--component", "mtp")
+
+
+def test_a_failed_author_leaves_the_old_authored_whole(tmp_path, monkeypatch):
+    """authored/ is built aside and renamed: when the checkpoint cannot be hashed (a file that goes unreadable, an
+    interrupt) the old spec.json stays beside the old source.json, never a new spec beside a stale source; a later
+    author replaces both."""
+    from soliton.authoring import registry
+
+    (tmp_path / "tiny").mkdir()
+    checkpoint = write_tiny(tmp_path / "tiny")
+    work = tmp_path / "w"
+    assert run("author", checkpoint, "-w", work) == 0
+    before = {p.name: p.read_bytes() for p in (work / "authored").iterdir()}
+    config = json.loads((checkpoint / "config.json").read_text())
+    config["text_config"]["rms_norm_eps"] = 1e-5
+    (checkpoint / "config.json").write_text(json.dumps(config))
+
+    def unreadable(directory):
+        raise OSError("model.safetensors: Input/output error")
+    with monkeypatch.context() as patched:
+        patched.setattr(registry, "files_of", unreadable)
+        assert run("author", checkpoint, "-w", work) == 1
+    assert {p.name: p.read_bytes() for p in (work / "authored").iterdir()} == before
+    assert sorted(p.name for p in work.iterdir()) == ["authored"]
+    assert run("author", checkpoint, "-w", work) == 0
+    after = {p.name: p.read_bytes() for p in (work / "authored").iterdir()}
+    assert set(after) == set(before) and after["spec.json"] != before["spec.json"]
+    assert after["source.json"] != before["source.json"] and sorted(p.name for p in work.iterdir()) == ["authored"]

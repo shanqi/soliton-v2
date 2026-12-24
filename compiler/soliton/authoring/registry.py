@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
@@ -221,25 +222,40 @@ def write_authored(directory, work, family=None, components=None):
     """Stage 1's artifacts in work/authored/ (02-workflow.md): spec.json; overrides.json, each override and marker
     with its target, reason and parity test; source.json, the checkpoint's repo, revision, file hashes, host files,
     license and MLX definition, and under `components` the same for each component authored from a checkpoint of its
-    own (`components`, {name: directory}). Returns the ModelSpec; FileNotFoundError when a host file is missing."""
-    directory, out = pathlib.Path(directory), pathlib.Path(work) / "authored"
+    own (`components`, {name: directory}). Returns the ModelSpec; FileNotFoundError when a host file is missing.
+    authored/ is built aside and replaces the old one only when the whole stage succeeds, as traced/ and lowered/
+    are: a checkpoint that cannot be hashed leaves the old spec.json beside the old source.json, never a new one
+    beside a stale one."""
+    directory, work = pathlib.Path(directory), pathlib.Path(work)
     family = family or resolve(read_config(directory)[1])
     spec = author(directory, family, components)
     host = family.host_files(directory) if family.host_files else {}
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "spec.json").write_text(spec.dumps())
-    changes = [*family.overrides, *(m.override() for m in family.markers)]
-    (out / "overrides.json").write_text(json.dumps(
-        [{"name": o.name, "target": f"{o.module.__name__}.{o.attribute}", "reason": o.reason,
-          "parity_test": o.parity_test} for o in changes], indent=2) + "\n")
-    own = {}
-    for c in (c for c in spec.components if c.source is not None):
-        reference = family.components[c.name].reference
-        own[c.name] = {**c.source, "files": files_of(components[c.name]), "license": license_of(components[c.name]),
-                       "mlx_module": c.mlx_module, **({"reference": {reference: installed_version(reference)}}
-                                                      if reference else {})}
-    (out / "source.json").write_text(json.dumps(
-        {**spec.source, "files": files_of(directory), "host": host, "license": license_of(directory),
-         "mlx_module": family.mlx_module, "mlx_lm": spec.toolchain["mlx_lm"], **({"components": own} if own else {})},
-        indent=2) + "\n")
+    out, partial = work / "authored", work / "authored.partial"
+    shutil.rmtree(partial, ignore_errors=True)
+    try:
+        partial.mkdir(parents=True)
+        (partial / "spec.json").write_text(spec.dumps())
+        changes = [*family.overrides, *(m.override() for m in family.markers)]
+        (partial / "overrides.json").write_text(json.dumps(
+            [{"name": o.name, "target": f"{o.module.__name__}.{o.attribute}", "reason": o.reason,
+              "parity_test": o.parity_test} for o in changes], indent=2) + "\n")
+        own = {}
+        for c in (c for c in spec.components if c.source is not None):
+            reference = family.components[c.name].reference
+            own[c.name] = {**c.source, "files": files_of(components[c.name]),
+                           "license": license_of(components[c.name]), "mlx_module": c.mlx_module,
+                           **({"reference": {reference: installed_version(reference)}} if reference else {})}
+        (partial / "source.json").write_text(json.dumps(
+            {**spec.source, "files": files_of(directory), "host": host, "license": license_of(directory),
+             "mlx_module": family.mlx_module, "mlx_lm": spec.toolchain["mlx_lm"],
+             **({"components": own} if own else {})}, indent=2) + "\n")
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    old = work / "authored.old"
+    shutil.rmtree(old, ignore_errors=True)
+    if out.exists():
+        out.rename(old)
+    partial.rename(out)
+    shutil.rmtree(old, ignore_errors=True)
     return spec
