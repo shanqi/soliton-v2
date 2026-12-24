@@ -272,7 +272,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "run_id", "seq", "engine", "workload", "operating_point", "metric", "unit", "n_runs", "mean",
-                   "p50", "p90", "p99", "ci"],
+                   "p50", "p90", "p99"],
       "properties": {
         "kind": {"const": "result"},
         "run_id": {"$ref": "#/$defs/run_id"},
@@ -282,19 +282,25 @@
         "operating_point": {"$ref": "#/$defs/operating_point"},
         "metric": {"$ref": "#/$defs/name"},
         "unit": {"type": "string", "minLength": 1},
+        "run_kind": {
+          "description": "The kind of the runs behind the result: `diagnostic` for a bench run with --diagnostic and for every energy run's result. Results written before the field existed carry none; their run's hello names the bench's kind.",
+          "$ref": "#/$defs/run_kind"
+        },
         "n_runs": {"type": "integer", "minimum": 1},
         "mean": {"type": "number"},
         "p50": {"type": "number"},
         "p90": {"type": "number"},
         "p99": {"type": "number"},
         "ci": {
+          "description": "The interval of the mean over runs; required from 3 runs on, and left out below. `method` names how it was computed: `student_t` is mean +- t * sd / sqrt(n). An interval without a method was written before the field existed and is a percentile bootstrap over the runs, which covers the mean far less often than its level at few runs.",
           "type": "object",
           "additionalProperties": false,
           "required": ["low", "high", "level"],
           "properties": {
             "low": {"type": "number"},
             "high": {"type": "number"},
-            "level": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
+            "level": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+            "method": {"enum": ["student_t"]}
           }
         },
         "arm": {"$ref": "#/$defs/arm"},
@@ -314,21 +320,78 @@
               "type": "integer",
               "minimum": 1
             },
+            "lost_runs": {
+              "description": "The planned runs of each arm at this point that gave no value of the metric (failed, timed out, refused by the thermal gate, or not measured). When either count is above 0 the verdict is `inconclusive` and no bar is met.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["baseline", "candidate"],
+              "properties": {
+                "baseline": {"$ref": "#/$defs/count"},
+                "candidate": {"$ref": "#/$defs/count"}
+              }
+            },
             "success_bar": {
               "type": "object",
               "additionalProperties": false,
               "required": ["minimum_ratio", "met"],
               "properties": {
                 "minimum_ratio": {"type": "number", "exclusiveMinimum": 0},
-                "met": {"type": "boolean"}
-              }
+                "met": {"type": "boolean"},
+                "verdict": {
+                  "description": "The candidate judged by the comparison's own rule against the baseline scaled to the bar; the bar is met only when this is `better`. A bar without it was judged before the field existed, on the point ratio alone.",
+                  "enum": ["better", "within_noise", "worse", "inconclusive"]
+                }
+              },
+              "if": {"required": ["verdict"], "properties": {"verdict": {"enum": ["within_noise", "worse", "inconclusive"]}}},
+              "then": {"properties": {"met": {"const": false}}}
             }
-          }
+          },
+          "allOf": [
+            {
+              "if": {
+                "required": ["lost_runs"],
+                "properties": {
+                  "lost_runs": {
+                    "anyOf": [
+                      {"required": ["baseline"], "properties": {"baseline": {"minimum": 1}}},
+                      {"required": ["candidate"], "properties": {"candidate": {"minimum": 1}}}
+                    ]
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "verdict": {"const": "inconclusive"},
+                  "success_bar": {"properties": {"met": {"const": false}}}
+                }
+              }
+            },
+            {
+              "if": {
+                "required": ["success_bar"],
+                "properties": {
+                  "success_bar": {
+                    "required": ["verdict", "met", "minimum_ratio"],
+                    "properties": {"met": {"const": true}, "minimum_ratio": {"minimum": 1}}
+                  }
+                }
+              },
+              "then": {"properties": {"verdict": {"const": "better"}}}
+            }
+          ]
         }
       },
-      "if": {"required": ["operating_point"], "properties": {"operating_point": {"required": ["content_type"]}}},
-      "then": {"properties": {"comparison": {"required": ["pairs"]}}},
-      "else": {"properties": {"comparison": {"not": {"required": ["pairs"]}}}}
+      "allOf": [
+        {
+          "if": {"required": ["operating_point"], "properties": {"operating_point": {"required": ["content_type"]}}},
+          "then": {"properties": {"comparison": {"required": ["pairs"]}}},
+          "else": {"properties": {"comparison": {"not": {"required": ["pairs"]}}}}
+        },
+        {
+          "if": {"required": ["n_runs"], "properties": {"n_runs": {"minimum": 3}}},
+          "then": {"required": ["ci"]}
+        }
+      ]
     },
     "evidence": {
       "type": "object",

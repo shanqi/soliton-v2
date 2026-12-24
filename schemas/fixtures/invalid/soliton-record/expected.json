@@ -89,5 +89,41 @@
   "random-comparison-with-pairs.json": {
     "path": "/comparison",
     "keyword": "not"
+  },
+  "result-of-three-runs-without-interval.json": {
+    "path": "",
+    "keyword": "required"
+  },
+  "result-unknown-run-kind.json": {
+    "path": "/run_kind",
+    "keyword": "enum"
+  },
+  "interval-unknown-method.json": {
+    "path": "/ci/method",
+    "keyword": "enum"
+  },
+  "lost-runs-with-a-verdict.json": {
+    "path": "/comparison/verdict",
+    "keyword": "const"
+  },
+  "lost-runs-with-a-bar-met.json": {
+    "path": "/comparison/success_bar/met",
+    "keyword": "const"
+  },
+  "lost-runs-without-an-arm.json": {
+    "path": "/comparison/lost_runs",
+    "keyword": "required"
+  },
+  "bar-met-within-noise-of-the-bar.json": {
+    "path": "/comparison/success_bar/met",
+    "keyword": "const"
+  },
+  "bar-of-a-gain-met-without-better.json": {
+    "path": "/comparison/verdict",
+    "keyword": "const"
+  },
+  "bar-unknown-verdict.json": {
+    "path": "/comparison/success_bar/verdict",
+    "keyword": "enum"
   }
 }
