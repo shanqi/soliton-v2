@@ -3,7 +3,10 @@ runtime only through its C ABI, one process per run.
 
 `soliton/coreml/ne` runs the bundle with Core ML's cpuAndNeuralEngine units, `soliton/coreml/cpu` with cpuOnly (a
 placement control). `soliton/coreml/gpu` needs units the C ABI v1 does not offer, so the harness refuses it. The
-bundle is read here through the runtime's bundle reader, which refuses what the runtime would refuse.
+bundle is read here through the runtime's bundle reader, which refuses what the runtime would refuse. describe()
+also hashes the bundle's files against its content hash, once for a bench, so the hash a bench records is the hash of
+the files that were there before its first run. The driver does not hash them again at each open (that would add the
+hashing of every file to every run), so a bundle changed while a bench runs is not found.
 """
 import dataclasses
 import pathlib
@@ -32,13 +35,18 @@ class BundleInfo:
     placement: dict | None  # placement_summary for hello records, from the declared and planned residency
 
 
-def describe(path):
-    """The facts about a bundle that a bench plan needs, its manifest read and checked by the runtime's reader."""
+def describe(path, verify_hash=True):
+    """The facts about a bundle that a bench plan needs, its manifest read and checked by the runtime's reader and,
+    unless `verify_hash` is False, every file re-hashed against its content hash (slow for a large bundle, so a bench
+    describes its bundle once). BundleRefused for a bundle the reader refuses or whose files are not the ones its
+    hash names."""
     try:
-        bundle = bundles.Bundle(path)
+        bundle = bundles.Bundle(path, check_hash=verify_hash)
         text = bundle.component("text")
     except bundles.BundleError as exc:
         raise BundleRefused(str(exc)) from None
+    except OSError as exc:                      # a file that cannot be read while hashing
+        raise BundleRefused(f"{path}: {exc}") from None
     manifest = bundle.manifest
     buckets = sorted({b for s in text["states"] if s["kind"] == "kv" for b in s.get("buckets", [])})
     model = manifest.get("model", {})
