@@ -115,6 +115,37 @@ def test_verdict_rules(recs, expected, reason):
     assert result == expected and any(reason in r for r in reasons), reasons
 
 
+CPU_PLAN = evidence.plan_record({"cpu": 1.0}, function=NAME)
+
+
+@pytest.mark.parametrize("recs, reason", [
+    ([PLAN, traced(), traced("cpu_only", "soliton/coreml/cpu", calls=0, ne=0, cpu=0, share=0.0), CPU_AND_GPU],
+     "the CPU-only control made no calls"),
+    ([PLAN, traced(), traced("cpu_only", "soliton/coreml/cpu", ne=0, cpu=0, share=0.0), CPU_AND_GPU],
+     "the CPU-only control showed no Core ML CPU segment in its 40 calls"),
+    ([PLAN, traced(), CPU_ONLY, traced("cpu_and_gpu", "soliton/coreml/gpu", calls=0, ne=0, gpu=80, share=0.0)],
+     "the CPU-and-GPU control made no calls"),
+    ([CPU_PLAN, traced(ne=0, cpu=40, share=0.0), traced("cpu_only", "soliton/coreml/cpu", calls=0, ne=0, cpu=0),
+      traced("cpu_and_gpu", "soliton/coreml/gpu", ne=0, gpu=0, cpu=40)], "the CPU-only control made no calls"),
+    ([PLAN, traced(ne=0, cpu=40, share=0.0), CPU_ONLY,
+      traced("cpu_and_gpu", "soliton/coreml/gpu", calls=0, ne=0, gpu=0)], "the CPU-and-GPU control made no calls"),
+], ids=["cpu-control-without-calls", "cpu-control-sees-no-cpu", "gpu-control-without-calls",
+        "cpu-verified-needs-the-cpu-control", "fallback-needs-the-gpu-control"])
+def test_a_control_that_saw_nothing_verifies_nothing(recs, reason):
+    """A control with no calls, or a CPU-only control whose trace shows no CPU segment, proves nothing about the
+    traced run: no verdict rests on it, `ne_verified` least of all (its "no CPU segments" would be an empty trace's)."""
+    result, reasons = evidence.verdict(recs)
+    assert result == "unverifiable" and any(reason in r for r in reasons), (result, reasons)
+
+
+def test_a_control_without_a_count_is_one_that_saw_nothing():
+    """A control record that leaves `calls` or `cpu_segments` out (the schema lets it) counts as zero."""
+    bare = {**CPU_ONLY, "counts": {"ne_intervals": 0}}
+    assert evidence.verdict([PLAN, traced(), bare, CPU_AND_GPU])[0] == "unverifiable"
+    no_calls = {**CPU_AND_GPU, "counts": {"ne_intervals": 0, "gpu_intervals": 80}}
+    assert evidence.verdict([PLAN, traced(), CPU_ONLY, no_calls])[0] == "unverifiable"
+
+
 def test_display_names_fit_the_bundle_pattern(tmp_path):
     package = tmp_path / "9 Probe.mlpackage"
     (package / "Data").mkdir(parents=True)

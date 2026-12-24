@@ -123,13 +123,24 @@ def verdict(records, ne_share=NE_SHARE):
         return "mixed", [f"the compute plan puts {1 - planned:.1%} of the cost off the Neural Engine"]
 
     # The CPU-only control checks label attribution and always applies; the CPU-and-GPU control checks that the
-    # trace sees the process's GPU work, which a Neural Engine claim relies on to rule GPU time out.
+    # trace sees the process's GPU work, which a Neural Engine claim relies on to rule GPU time out. A control proves
+    # something only if it ran and was seen: the CPU-only one must have made calls and shown Core ML CPU segments in
+    # them (else the traced run's "no CPU segments" may be a trace that shows none), the CPU-and-GPU one must have
+    # made calls.
     cpu_only, cpu_and_gpu = find(control="cpu_only"), find(control="cpu_and_gpu")
     if cpu_only is None or cpu_and_gpu is None:
         return "unverifiable", ["a control run is missing"]
     if cpu_only["counts"]["ne_intervals"]:
         return "unverifiable", [f"the CPU-only control showed {cpu_only['counts']['ne_intervals']} Neural Engine "
                                 "intervals with this function's label"]
+    seen = {name: (record["counts"].get("calls", 0), record["counts"].get("cpu_segments", 0))
+            for name, record in (("CPU-only", cpu_only), ("CPU-and-GPU", cpu_and_gpu))}
+    for name, (control_calls, _) in seen.items():
+        if not control_calls:
+            return "unverifiable", [f"the {name} control made no calls, so it shows nothing"]
+    if not seen["CPU-only"][1]:
+        return "unverifiable", [f"the CPU-only control showed no Core ML CPU segment in its {seen['CPU-only'][0]} "
+                                "calls, so the trace cannot show that a run stayed off the CPU"]
 
     counts, shares = traced["counts"], traced.get("shares", {})
     calls, ne, with_ne = counts["calls"], counts["ne_intervals"], counts.get("calls_with_ne", counts["ne_intervals"])
