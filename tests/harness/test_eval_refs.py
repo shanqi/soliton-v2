@@ -365,9 +365,68 @@ def test_document_sets_are_pinned_and_refuse_other_texts(monkeypatch):
     assert len(documents.texts("long-v1")) == 2
     assert documents.revision("parity-v1") == "soliton-documents/parity-v1@sha256:53d8db2db614ba98"
     real = documents._read
-    monkeypatch.setattr(documents, "_read", lambda kind, name: real(kind, name) + " ")
+    monkeypatch.setattr(documents, "_read", lambda name: {source: text + " " for source, text in real(name).items()})
     with pytest.raises(documents.DatasetError, match="not the pinned ones"):
         documents.texts("parity-v1")
+
+
+def test_document_sets_do_not_depend_on_the_running_python(monkeypatch, tmp_path):
+    """The texts are the kept copies of Python 3.13.7's, whatever this interpreter's own chapters and modules say
+    (they were once read from it, which refused every other patch release of 3.13)."""
+    import pydoc_data.topics
+    import sysconfig
+
+    from soliton_harness.eval import documents
+
+    monkeypatch.setattr(pydoc_data.topics, "topics", {})
+    monkeypatch.setattr(sysconfig, "get_paths", lambda *args, **kwargs: {"stdlib": str(tmp_path)})
+    for name, spec in documents.DOCUMENT_SETS.items():
+        found = documents.texts(name)
+        assert documents.digest(found) == spec["sha256"] and len(found) == len(spec["sources"])
+
+
+@pytest.mark.parametrize("damage, problem", [
+    (lambda kept: kept["documents"].pop(), "a source cannot be read"),
+    (lambda kept: kept["documents"][0].update(text=kept["documents"][0]["text"][:-1]), "not the pinned ones"),
+    (lambda kept: kept["documents"].reverse(), None),
+    (lambda kept: kept.clear(), "a source cannot be read"),
+])
+def test_a_damaged_document_file_is_refused_or_reads_the_same(monkeypatch, tmp_path, damage, problem):
+    from soliton_harness.eval import documents
+
+    kept = json.loads((documents.DATA / "long-v1.json").read_text(encoding="utf-8"))
+    damage(kept)
+    (tmp_path / "long-v1.json").write_text(json.dumps(kept), encoding="utf-8")
+    monkeypatch.setattr(documents, "DATA", tmp_path)
+    if problem is None:  # the set's sources give the order, not the file
+        assert documents.digest(documents.texts("long-v1")) == documents.DOCUMENT_SETS["long-v1"]["sha256"]
+    else:
+        with pytest.raises(documents.DatasetError, match=problem):
+            documents.texts("long-v1")
+    (tmp_path / "long-v1.json").write_text("{", encoding="utf-8")
+    with pytest.raises(documents.DatasetError, match="a source cannot be read"):
+        documents.texts("long-v1")
+    with pytest.raises(documents.DatasetError, match="a source cannot be read"):
+        documents.texts("parity-v1")  # no file
+
+
+def test_the_kept_documents_are_python_3_13_7s():
+    """On the Python the sets were pinned from, every kept text equals what that interpreter carries."""
+    import sysconfig
+
+    from soliton_harness.eval import documents
+
+    if sys.version_info[:3] != (3, 13, 7):
+        pytest.skip(f"compares with Python 3.13.7's own texts; this is {sys.version.split()[0]}")
+    from pydoc_data.topics import topics
+
+    stdlib = pathlib.Path(sysconfig.get_paths()["stdlib"])
+    for name in documents.DOCUMENT_SETS:
+        for (kind, source), text in documents._read(name).items():
+            if kind == "topic":
+                assert topics[source] == text, source
+            elif (stdlib / source).is_file():  # not every install carries LICENSE.txt
+                assert (stdlib / source).read_text(encoding="utf-8") == text, source
 
 
 class Words:
