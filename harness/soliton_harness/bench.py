@@ -15,6 +15,15 @@ verdict against the baseline (stats.compare; on a content point, the runs paired
 and, where one was declared, whether the success bar was met (on 3 runs a side, or 3 pairs). A `mlx/gpu` arm on a
 bundle runs the checkpoint the bundle was converted from.
 
+The judge fails closed. A run counts only if it ran as planned: one whose engine failed or timed out, whose thermal
+state stayed above the gate, or whose output is not the plan's trials and tokens, is an error record and gives no
+statistic. A comparison says how many planned runs each arm lost (`lost_runs`); if either lost any, its verdict is
+`inconclusive` and no bar is met. A bar is met only when the candidate, judged by the same rule against the baseline
+scaled to the bar, is `better` (and, for a bar of 1 or more, the comparison's own verdict is `better` too): the point
+ratio alone never meets one. Every result names its runs' kind (`run_kind`), so a --diagnostic bench's results and
+every energy result say `diagnostic`. `soliton bench` exits with 4 when an arm lost every run of an operating point
+(0: every arm measured; 1: the bench could not be planned; 3: stopped by a guard; 130: interrupted).
+
 A workload on a content prompt set (W8, ADR-046) takes its prompts from the set instead of drawing them: before the
 plan, the set's main split is rendered once by every tokenizer the arms read (a bundle's own, a checkpoint's), each in
 a process of its own, and the renderings must agree; round r of a content type's point runs that type's r-th prompt on
@@ -495,7 +504,8 @@ def thermal_state(environment, sleep, attempts=3, step_s=5):
 
 
 def wait_for_thermal(gate, environment, log, sleep, max_wait_s=THERMAL_WAIT_S, step_s=15):
-    """Wait until the thermal state is at or below `gate` (at most `max_wait_s`); returns the state."""
+    """Wait until the thermal state is at or below `gate` (at most `max_wait_s`); returns the state, which is still
+    above the gate when the wait ran out (above_gate): the caller must not measure then."""
     state, waited = thermal_state(environment, sleep), 0
     while gate is not None and thermal_rank(state) > thermal_rank(gate) and waited < max_wait_s:
         if waited == 0:
@@ -504,6 +514,11 @@ def wait_for_thermal(gate, environment, log, sleep, max_wait_s=THERMAL_WAIT_S, s
         waited += step_s
         state = thermal_state(environment, sleep)
     return state
+
+
+def above_gate(state, gate):
+    """Whether thermal `state` is above `gate` (no gate: never)."""
+    return gate is not None and thermal_rank(state) > thermal_rank(gate)
 
 
 @dataclasses.dataclass
@@ -586,6 +601,24 @@ def write_samples(run, entry, arm, result, wired, trial_energy, thermal):
         run.write(sample)
 
 
+def check_against_plan(entry, result):
+    """Refuse (EngineError) an engine's output that is not the run its plan entry asked for: the workload's warm-up
+    trials and then its measured ones, each of the operating point's generated tokens, on a prompt of the entry's
+    length. A run of fewer tokens or trials measures another operating point, and is never scored as this one."""
+    workload = workloads.WORKLOADS[entry["workload"]]
+    generate = entry["operating_point"]["generate_tokens"]
+    flags = [bool(t["warmup"]) for t in result["trials"]]
+    if flags != [True] * workload.warmup + [False] * workload.trials:
+        raise EngineError(f"the engine ran {flags.count(True)} warm-up and {flags.count(False)} measured trials, not "
+                          f"the plan's {workload.warmup} and then {workload.trials}")
+    for i, trial in enumerate(result["trials"]):
+        if len(trial["token_times_ns"]) != generate:
+            raise EngineError(f"trial {i} generated {len(trial['token_times_ns'])} tokens, not the plan's {generate}")
+    for key, planned in (("prompt_tokens", prompt_length(entry)), ("generate", generate)):
+        if key in result and result[key] != planned:
+            raise EngineError(f"the engine reports {key} {result[key]}, not the plan's {planned}")
+
+
 def run_statistics(entry, arm, result, wired, trial_energy):
     """A run's statistic per metric: the mean over its measured trials, its load and its memory; an energy run's
     only statistic is its energy per token. `memory_gb` is the measure that compares engines (ADR-031): a bundle
@@ -595,6 +628,7 @@ def run_statistics(entry, arm, result, wired, trial_energy):
     measured = [i for i, t in enumerate(result["trials"]) if not t["warmup"]]
     if not measured:
         raise EngineError("the run has no measured trial")
+    check_against_plan(entry, result)
     if entry.get("energy"):
         values = [trial_energy[i]["per_token_mj"] for i in measured if trial_energy and trial_energy[i] is not None]
         return {"energy_per_token_mj": statistics.fmean(values)} if values else {}
@@ -621,15 +655,37 @@ def paired_values(runs, base_runs, metric):
     return [a for a, _ in pairs], [b for _, b in pairs]
 
 
-def write_results(run, arms, cells, bars, metrics, keys=None, skip=None):
+def energy_metric(metric):
+    return any(metric == name for name, _, _ in workloads.ENERGY_METRICS)
+
+
+def bar_outcome(compare, base_values, values, bar, direction, floor, verdict, lost):
+    """A declared bar's outcome, its `success_bar` record. The bar is met only when the data show it: the candidate,
+    judged by the comparison's own rule (`compare`) against the baseline scaled to the bar, must be `better`, that is,
+    past the bar by more than the noise and confirmed by the test; a bar of 1 or more claims a gain, so the comparison's
+    own `verdict` must be `better` as well; and no bar is met by a comparison that lost a run (`lost`)."""
+    if lost:
+        return {"minimum_ratio": bar, "met": False, "verdict": "inconclusive"}
+    scaled = [v * bar for v in base_values] if direction == "maximize" else [v / bar for v in base_values]
+    against_bar = compare(scaled, values, direction=direction, relative_noise_floor=floor).verdict
+    met = against_bar == "better" and (bar < 1 or verdict == "better")
+    return {"minimum_ratio": bar, "met": met, "verdict": against_bar}
+
+
+def write_results(run, arms, cells, bars, metrics, planned, run_kind, keys=None, skip=None):
     """One result per arm, workload, operating point and metric (for the cells in `keys`, or all; a cell is keyed by
     its operating point's point_key), none already in `skip` (to which each one written is added); a candidate's
     carries the baseline comparison, except for an engine's own memory measures against another engine family, and a
-    declared bar's outcome once each side has stats.MIN_RUNS runs. On a content point (W8) a comparison pairs the two
-    arms' runs by prompt over the prompts both measured, and says how many (`pairs`): its ratio is the geometric mean
-    of the per-prompt ratios and its test Student's t on their logarithms (stats.compare_paired), so that a run lost
-    on one side never compares one set of prompts with another, and the spread between prompts, which both sides
-    share, is not taken for noise."""
+    declared bar's outcome once each side has stats.MIN_RUNS runs (bar_outcome). On a content point (W8) a comparison
+    pairs the two arms' runs by prompt over the prompts both measured, and says how many (`pairs`): its ratio is the
+    geometric mean of the per-prompt ratios and its test Student's t on their logarithms (stats.compare_paired), so
+    that a run lost on one side never compares one set of prompts with another, and the spread between prompts, which
+    both sides share, is not taken for noise.
+
+    `planned` gives the runs the plan holds for (arm, workload, point, whether an energy run). A comparison records
+    how many of them gave each arm no value of the metric (`lost_runs`); when either arm lost any, the survivors are
+    not the planned sample, so the verdict is `inconclusive` whatever they say. Each result carries the kind of its
+    runs: `run_kind`, the bench's, or `diagnostic` for an energy metric, whose runs always are."""
     baseline = next((a for a in arms if a.role == "baseline"), None)
     skip = set() if skip is None else skip
     written = []
@@ -643,20 +699,28 @@ def write_results(run, arms, cells, bars, metrics, keys=None, skip=None):
                 continue
             op = dict(point)
             content = "content_type" in op
+            energy_runs = energy_metric(metric)
             record = {"kind": "result", "engine": arm.engine, "workload": workload, "operating_point": op,
-                      "metric": metric, "unit": unit, **stats.summarize(values), "arm": arm.label}
+                      "metric": metric, "unit": unit, "run_kind": "diagnostic" if energy_runs else run_kind,
+                      **stats.summarize(values), "arm": arm.label}
             comparable = baseline is not None and arm is not baseline and (
                 metric not in OWN_MEASURES or family(arm.engine) == family(baseline.engine))
             base_runs = cells.get((baseline.label, workload, point), []) if comparable else []
             base_values = [r[metric] for r in base_runs if metric in r]
+            lost = {"baseline": 0, "candidate": 0}
+            if comparable:
+                lost = {"baseline": max(0, planned[(baseline.label, workload, point, energy_runs)] - len(base_values)),
+                        "candidate": max(0, planned[(label, workload, point, energy_runs)] - len(values))}
             if content:
                 base_values, values = paired_values(runs, base_runs, metric)
-            if base_values and all(v > 0 for v in base_values):
+            if values and base_values and all(v > 0 for v in base_values):
                 compare = stats.compare_paired if content else stats.compare
-                c = compare(base_values, values, direction=direction,
-                            relative_noise_floor=workloads.NOISE_FLOORS[metric])
+                floor = workloads.NOISE_FLOORS[metric]
+                c = compare(base_values, values, direction=direction, relative_noise_floor=floor)
+                any_lost = bool(lost["baseline"] or lost["candidate"])
+                verdict = "inconclusive" if any_lost else c.verdict
                 comparison = {"baseline": baseline.engine, "baseline_arm": baseline.label, "ratio": c.ratio,
-                              "verdict": c.verdict}
+                              "verdict": verdict, "lost_runs": lost}
                 if math.isfinite(c.noise):
                     comparison["noise"] = c.noise
                 if math.isfinite(c.p_value):
@@ -664,9 +728,8 @@ def write_results(run, arms, cells, bars, metrics, keys=None, skip=None):
                 if content:
                     comparison["pairs"] = len(values)
                 if (workload, metric) in bars and min(len(values), len(base_values)) >= stats.MIN_RUNS:
-                    gain = c.ratio if direction == "maximize" else 1.0 / c.ratio
-                    comparison["success_bar"] = {"minimum_ratio": bars[(workload, metric)],
-                                                 "met": gain >= bars[(workload, metric)]}
+                    comparison["success_bar"] = bar_outcome(compare, base_values, values, bars[(workload, metric)],
+                                                            direction, floor, verdict, any_lost)
                 record["comparison"] = comparison
             written.append(run.write(record))
             skip.add((label, workload, point, metric))
@@ -739,8 +802,12 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
     cells, results = {}, []
     entries = run_plan["entries"]
     last_of_cell = {}
+    # per (arm, workload, point, energy run): the plan's runs, and those that gave a statistic
+    planned, measured = {}, {}
     for entry in entries:
         last_of_cell[(entry["workload"], point_key(entry["operating_point"]))] = entry["index"]
+        slot = (entry["arm"], entry["workload"], point_key(entry["operating_point"]), bool(entry.get("energy")))
+        planned[slot] = planned.get(slot, 0) + 1
 
     def error(entry, kind, message):
         run.write({"kind": "error", **({"plan_index": entry["index"]} if entry else {}), "error": kind,
@@ -756,7 +823,7 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
 
     def finish(keys=None):
         todo = set(last_of_cell) if keys is None else set(keys)
-        results.extend(write_results(run, arms, cells, bars, metrics, keys=todo, skip=written))
+        results.extend(write_results(run, arms, cells, bars, metrics, planned, run_kind, keys=todo, skip=written))
 
     completed, entry = 0, None  # completed: the entries done with, their run ended or skipped with an error record
     with run:
@@ -768,9 +835,14 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
                 arm, workload = by_label[entry["arm"]], workloads.WORKLOADS[entry["workload"]]
                 key = point_key(entry["operating_point"])
                 point = (prompt_length(entry), entry["operating_point"]["generate_tokens"])
+                cell = (arm.label, entry["workload"], key)
+                before = len(cells.get(cell, ()))
                 one_run(ctx, entry, arm, workload, point, cells, vocab,
                         max(cooldown_s, SETTLE_S) if completed else 0, thermal_gate, environment, error)
                 completed += 1
+                if len(cells.get(cell, ())) > before:
+                    slot = (*cell, bool(entry.get("energy")))
+                    measured[slot] = measured.get(slot, 0) + 1
                 if ctx.capture_stuck:
                     raise energy.CaptureStuck("powermetrics outlived SIGINT, SIGTERM and SIGKILL, and would run beside "
                                               "every later run")
@@ -798,12 +870,17 @@ def benchmark(arms, workload_names, *, runs=None, seed=0, root="harness/results"
             raise
         else:
             finish()
+    # the arms that have an operating point where no planned run of a kind gave a statistic: nothing was measured there
+    run.unmeasured = sorted({f"{slot[0]} at {slot[1]} {point_label(dict(slot[2]))}" + (" (energy runs)" * slot[3])
+                             for slot in planned if not measured.get(slot)})
     return run, results
 
 
 def one_run(ctx, entry, arm, workload, point, cells, vocab, cooldown_s, thermal_gate, environment, error):
     """One plan entry, start to finish, at `point` = (its prompt's tokens, generated tokens); a failure becomes an
-    error record and the bench goes on (the memory guard's stop and an interrupt are the exceptions). Its prompt is
+    error record and the bench goes on (the memory guard's stop and an interrupt are the exceptions), the run giving
+    no statistic: one the thermal gate refuses is not measured at all, and one whose output is not the plan's trials
+    and tokens keeps its samples and is not scored. Its prompt is
     its content prompt's ids (prompts/<set>.<id>.json, which no <seed>-<length>.json can name), or the draw of its
     round's seed."""
     run = ctx.run
@@ -822,6 +899,10 @@ def one_run(ctx, entry, arm, workload, point, cells, vocab, cooldown_s, thermal_
         before = wait_for_thermal(thermal_gate, environment, ctx.log, ctx.sleep)
     except BenchError as exc:
         return error(entry, "runtime_error", f"before the run: {exc}")
+    if above_gate(before, thermal_gate):
+        return error(entry, "requirement_not_met", f"the thermal state was still {before}, above the gate "
+                                                   f"{thermal_gate}, after {THERMAL_WAIT_S} s: the run was not "
+                                                   "measured")
     ctx.log(f"  run {entry['index']}: {arm.label}{' (energy)' if entry.get('energy') else ''}, "
             f"{entry['workload']} " + (f"{content_id} ({point[0]} tokens)/{point[1]}" if content_id else
                                        f"{point[0]}/{point[1]}"))
@@ -1060,26 +1141,42 @@ def bench_command(args):
     if getattr(run, "stopped", None):
         say(f"stopped by the {run.stopped}: the run's records end with a partial record")
         return 3
+    if getattr(run, "unmeasured", None):
+        say("error: no run gave a measurement for " + "; ".join(run.unmeasured) + ": see the run's error records")
+        return 4
     return 0
 
 
 def summary(arms, results):
-    """The headline lines: decode, TTFT, memory and energy per arm, the verdict against the baseline, placement."""
+    """The headline lines: decode, TTFT, memory and energy per arm, the verdict against the baseline, placement. A
+    result of diagnostic runs says so first; one on fewer than 3 runs has no interval; a comparison names the runs it
+    lost, and a bar is `met` or `not met` with the candidate's verdict against the bar."""
     lines = []
     shown = ("decode_tok_s", "ttft_ms", "memory_gb", "wired_growth_gb", "energy_per_token_mj")
     for r in results:
         if r["metric"] not in shown:
             continue
-        line = (f"{r['arm']} {r['workload']} {point_label(r['operating_point'])}: {r['metric']} "
-                f"{r['mean']:.4g} {r['unit']} (95% CI {r['ci']['low']:.4g}–{r['ci']['high']:.4g}, {r['n_runs']} runs)")
+        ci = r.get("ci")
+        interval = (f"{ci['level']:.0%} CI {ci['low']:.4g}–{ci['high']:.4g}" if ci else
+                    f"no interval on fewer than {stats.MIN_RUNS} runs")
+        line = ("[diagnostic] " if r.get("run_kind") == "diagnostic" else "") + (
+            f"{r['arm']} {r['workload']} {point_label(r['operating_point'])}: {r['metric']} "
+            f"{r['mean']:.4g} {r['unit']} ({interval}, {r['n_runs']} runs)")
         c = r.get("comparison")
         if c:
             line += f"; vs {c['baseline_arm']}: ratio {c['ratio']:.3f}"
             if "pairs" in c:
                 line += f" (the geometric mean over {c['pairs']} prompts both ran)"
             line += f", {c['verdict']}"
+            lost = c.get("lost_runs", {})
+            if lost.get("baseline") or lost.get("candidate"):
+                line += (f" (planned runs lost: {lost['candidate']} of {r['arm']}, {lost['baseline']} of "
+                         f"{c['baseline_arm']})")
             if "success_bar" in c:
-                line += f", bar {c['success_bar']['minimum_ratio']} {'met' if c['success_bar']['met'] else 'missed'}"
+                bar = c["success_bar"]
+                line += f", bar {bar['minimum_ratio']} {'met' if bar['met'] else 'not met'}"
+                if not bar["met"] and "verdict" in bar:
+                    line += f" ({bar['verdict']} against the bar)"
         lines.append(line)
     for arm in arms:
         if arm.bundle is not None and arm.engine == "soliton/coreml/ne":
