@@ -37,5 +37,29 @@
   "inputs-of-an-unpinned-set.json": {
     "path": "/oracles/1/inputs/prompts",
     "keyword": "enum"
+  },
+  "without-fidelity-mode.json": {
+    "path": "",
+    "keyword": "required"
+  },
+  "unknown-fidelity-mode.json": {
+    "path": "/fidelity_mode",
+    "keyword": "enum"
+  },
+  "unevaluated-gate-passed.json": {
+    "path": "/gates/4/passed",
+    "keyword": "const"
+  },
+  "unevaluated-gate-with-value.json": {
+    "path": "/gates/4/value",
+    "keyword": "type"
+  },
+  "passed-with-a-failed-gate.json": {
+    "path": "/gates/0/passed",
+    "keyword": "const"
+  },
+  "passed-with-an-unevaluated-gate.json": {
+    "path": "/gates/4/passed",
+    "keyword": "const"
   }
 }

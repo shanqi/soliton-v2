@@ -147,7 +147,11 @@ def test_same_weights_bundles_are_gated_on_kl_top1_and_boundaries():
     entries = [{"finite": True, "cosine": 0.9999, "psnr_db": 50.0}, {"finite": True, "cosine": 0.999, "psnr_db": 35.0}]
     assert [(g["name"], g["passed"]) for g in gates.boundaries("exact", entries)] == [
         ("boundaries.nonfinite", True), ("boundaries.cosine.min", False), ("boundaries.psnr_db.min", False)]
-    assert gates.boundaries("exact", []) == []
+    # no boundary measured: the mode's boundary gates are listed, not evaluated, and none passes
+    assert [(g["name"], g["value"], g["passed"], g["evaluated"]) for g in gates.boundaries("exact", [])] == [
+        ("boundaries.nonfinite", None, False, False), ("boundaries.cosine.min", None, False, False),
+        ("boundaries.psnr_db.min", None, False, False)]
+    assert "evaluated" not in gates.boundaries("exact", entries)[0]
 
 
 def test_native_bundles_are_gated_on_kl_alone():
@@ -156,6 +160,7 @@ def test_native_bundles_are_gated_on_kl_alone():
     assert not gates.logits("lut4-g32", summary(0.06, 0.9))[1]["passed"]
     assert [g["name"] for g in gates.boundaries("lut4-g32", [{"finite": True, "cosine": 0.9}])] == \
         ["boundaries.nonfinite"]
+    assert gates.boundaries("lut4-g32", []) == [gates.not_evaluated("boundaries.nonfinite", "==", 0)]
     assert not gates.oracle_gated("lut4-g32", "greedy_pins") and gates.oracle_gated("lut4-g32", "chunk_seam")
     assert gates.oracle_gated("exact", "greedy_pins")
 
@@ -183,6 +188,7 @@ def entry(tmp_path, name="parity-v1", tf32="0"):
 
 class FakeBundle:
     content_hash = "sha256:" + "3" * 64
+    mode = "exact"
 
 
 def parity_section():
@@ -275,3 +281,107 @@ def test_an_unexpected_error_is_status_2_without_a_report(tmp_path, monkeypatch,
                               units="cpu_only")
     assert report.run_command(args, "parity", fingerprint=FINGERPRINT) == 2
     assert "stopped unexpectedly" in capsys.readouterr().out and not (tmp_path / "eval").exists()
+
+
+# ------------------------------------------------------------------------- modes without gates, gates not evaluated
+
+
+@pytest.mark.parametrize("mode", ["int4-pc", "lut4", "EXACT", "", None])
+def test_a_mode_without_gates_is_an_error_not_the_native_gates(mode):
+    """A fidelity mode that is neither a same-weights nor a native one (int4-pc is in the bundle schema, and no code
+    makes it) has no gates: judging it raises, where it used to get the loose native ones."""
+    for judge in (lambda: gates.kind(mode), lambda: gates.logits(mode, summary(0.04, 0.5)),
+                  lambda: gates.boundaries(mode, []), lambda: gates.oracle_gated(mode, "greedy_pins")):
+        with pytest.raises(gates.UnknownMode, match="has no gates"):
+            judge()
+
+
+def test_every_mode_lowering_makes_has_gates():
+    assert {m: gates.kind(m) for m in sorted(gates.MODES)} == {
+        "exact": "same", "fp16": "same", "int8-pc": "native", "lut4-g16": "native", "lut4-g32": "native",
+        "lut4-g8": "native", "mixed": "native"}
+
+
+def test_a_bundle_names_a_mode_that_has_gates(tmp_path):
+    """A manifest without a fidelity mode is not taken for `exact`, and one with a mode gates.py does not know is not
+    judged."""
+    def mode(manifest):
+        return runner.Bundle(tmp_path, manifest, {}).mode
+
+    assert mode({"fidelity": {"mode": "exact"}}) == "exact" and mode({"fidelity": {"mode": "lut4-g32"}}) == "lut4-g32"
+    with pytest.raises(runner.RunError, match="names no fidelity mode"):
+        mode({})
+    with pytest.raises(runner.RunError, match="names no fidelity mode"):
+        mode({"fidelity": {}})
+    with pytest.raises(runner.RunError, match="'int4-pc' has no gates"):
+        mode({"fidelity": {"mode": "int4-pc"}})
+
+
+def test_a_bundle_whose_mode_has_no_gates_is_refused_before_anything_runs(tmp_path, monkeypatch, capsys):
+    from soliton_runtime import bundle as bundles
+
+    class Packaged:
+        def __init__(self, path):
+            self.manifest = {"content_hash": "sha256:" + "3" * 64, "fidelity": {"mode": "int4-pc"}}
+
+        def component(self, name):
+            return {}
+
+    monkeypatch.setattr(bundles, "Bundle", Packaged)
+    args = argparse.Namespace(target=str(tmp_path), reference=None, revision=None, store=tmp_path, dataset=None,
+                              positions=None, max_position=None, boundary_positions=64, runtime="swift",
+                              units="cpu_only")
+    assert report.run_command(args, "parity", fingerprint=FINGERPRINT) == 2
+    assert "error: the bundle's fidelity mode 'int4-pc' has no gates" in capsys.readouterr().out
+    assert not (tmp_path / "eval").exists()
+
+
+def test_a_report_names_the_fidelity_mode_it_judged(tmp_path):
+    run = {"runtime": "swift", "units": "cpu_and_ne"}
+    native = FakeBundle()
+    native.mode = "lut4-g32"
+    for bundle, mode in ((FakeBundle(), "exact"), (native, "lut4-g32")):
+        found = report.build("parity", bundle, [entry(tmp_path)], FINGERPRINT,
+                             gates.logits(mode, summary(1e-4, 0.996)), parity_section(), run)
+        assert found["fidelity_mode"] == mode and found["passed"]
+    unknown = FakeBundle()
+    unknown.mode = "int4"
+    with pytest.raises(report.ReportError, match="fidelity_mode"):
+        report.build("parity", unknown, [entry(tmp_path)], FINGERPRINT, [], parity_section(), run)
+
+
+def test_a_report_with_a_gate_that_was_not_evaluated_has_not_passed(tmp_path):
+    run = {"runtime": "swift", "units": "cpu_and_ne"}
+    passing = gates.logits("exact", summary(1e-4, 0.996))
+    found = report.build("parity", FakeBundle(), [entry(tmp_path)], FINGERPRINT,
+                         passing + gates.boundaries("exact", []), parity_section(), run)
+    assert all(g["passed"] for g in found["gates"][:3]) and found["passed"] is False
+    assert [g["name"] for g in found["gates"] if g.get("evaluated") is False] == [
+        "boundaries.nonfinite", "boundaries.cosine.min", "boundaries.psnr_db.min"]
+    # a command that judges a bundle does not pass on no gates at all; `refs`, which judges nothing, has none
+    assert report.build("parity", FakeBundle(), [entry(tmp_path)], FINGERPRINT, [], parity_section(),
+                        run)["passed"] is False
+    refs_section = {"entries": [{"kind": "logits", "key": "sha256:" + "4" * 64, "path": "refs/x/logprobs.npy"}]}
+    assert report.build("refs", FakeBundle(), [entry(tmp_path)], FINGERPRINT, [], refs_section)["passed"] is True
+
+
+@pytest.mark.parametrize("mode, names", [
+    ("exact", ["boundaries.nonfinite", "boundaries.cosine.min", "boundaries.psnr_db.min"]),
+    ("lut4-g32", ["boundaries.nonfinite"])])
+def test_parity_without_boundary_positions_does_not_pass(tmp_path, monkeypatch, mode, names):
+    """`soliton eval parity --boundary-positions 0` measures no boundary: with perfect logits the report still lists
+    the boundary gates of the bundle's mode, each not evaluated, and says FAILED, where it used to say passed."""
+    from soliton_harness.eval import parity
+
+    row = {"finite": True, "top1": 4, "top1_ref": 4, "near_tie": False, "kl": 1e-6, "delta_p": 0.0, "top5": 1.0}
+    monkeypatch.setattr(parity, "logit_rows", lambda entry, run, log, continuations=None: [dict(row)] * 64)
+    bundle = FakeBundle()
+    bundle.mode = mode
+    ran = argparse.Namespace(nonfinite=0, guard=None, close=lambda: None)
+    options = argparse.Namespace(boundary_positions=0, units="cpu_only")
+    section, gate_list, _ = parity.measure(bundle, [entry(tmp_path)], ran, options, lambda line: None)
+    assert [g["name"] for g in gate_list if g.get("evaluated") is False] == names
+    assert all(g["passed"] for g in gate_list if g["name"].startswith("logits."))
+    found = report.build("parity", bundle, [entry(tmp_path)], FINGERPRINT, gate_list, section,
+                         {"runtime": "swift", "units": "cpu_only"})
+    assert found["passed"] is False and found["parity"]["boundaries"] == []

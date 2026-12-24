@@ -5,13 +5,17 @@
   "description": "One report per `soliton eval` command: the reference it was judged against, the machine, the gates with their values, and the command's measurements. Loaders reject non-finite numbers.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["format", "format_version", "command", "bundle_hash", "harness", "reference", "fingerprint", "gates",
-               "passed"],
+  "required": ["format", "format_version", "command", "bundle_hash", "fidelity_mode", "harness", "reference",
+               "fingerprint", "gates", "passed"],
   "properties": {
     "format": {"const": "soliton-eval-report"},
     "format_version": {"const": 1},
     "command": {"enum": ["refs", "parity", "oracles", "long"]},
     "bundle_hash": {"$ref": "#/$defs/sha256"},
+    "fidelity_mode": {
+      "description": "The bundle's fidelity mode (its manifest's fidelity.mode), which picked the gates the report judged.",
+      "$ref": "#/$defs/fidelity_mode"
+    },
     "harness": {"$ref": "#/$defs/version"},
     "reference": {
       "type": "object",
@@ -58,8 +62,14 @@
           "op": {"enum": ["<=", ">=", "=="]},
           "threshold": {"type": "number"},
           "value": {"type": ["number", "null"]},
-          "passed": {"type": "boolean"}
-        }
+          "passed": {"type": "boolean"},
+          "evaluated": {
+            "description": "false for a gate the bundle's fidelity mode requires that the run did not evaluate: it has no value and has not passed. Left out of a gate that was evaluated.",
+            "type": "boolean"
+          }
+        },
+        "if": {"required": ["evaluated"], "properties": {"evaluated": {"const": false}}},
+        "then": {"properties": {"value": {"type": "null"}, "passed": {"const": false}}}
       }
     },
     "passed": {"type": "boolean"},
@@ -194,6 +204,10 @@
     }
   },
   "allOf": [
+    {
+      "if": {"required": ["passed"], "properties": {"passed": {"const": true}}},
+      "then": {"properties": {"gates": {"items": {"properties": {"passed": {"const": true}}}}}}
+    },
     {"if": {"required": ["command"], "properties": {"command": {"const": "refs"}}}, "then": {"required": ["refs"]}},
     {"if": {"required": ["command"], "properties": {"command": {"const": "parity"}}}, "then": {"required": ["parity", "run"]}},
     {"if": {"required": ["command"], "properties": {"command": {"const": "oracles"}}}, "then": {"required": ["oracles", "run"]}},
@@ -246,6 +260,7 @@
     "fraction": {"type": "number", "minimum": 0, "maximum": 1},
     "count": {"type": "integer", "minimum": 0},
     "units": {"enum": ["cpu_and_ne", "cpu_only"]},
+    "fidelity_mode": {"enum": ["exact", "fp16", "int4-pc", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc", "mixed"]},
     "thermal_state": {"enum": ["nominal", "fair", "serious", "critical"]}
   }
 }
