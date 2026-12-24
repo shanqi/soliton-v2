@@ -18,6 +18,7 @@ import time
 import numpy as np
 
 from .. import bench, hardware
+from . import gates
 
 RUNTIMES = ("swift", "prototype")
 UNITS = ("cpu_and_ne", "cpu_only")
@@ -29,6 +30,18 @@ class RunError(RuntimeError):
 
 class GuardStop(RunError):
     """The memory guard stopped the evaluation."""
+
+
+def fidelity_mode(manifest):
+    """A bundle's fidelity mode, which picks its gates (gates.py): the manifest must name one that has gates. A missing
+    mode is not taken for `exact`, and an unknown one is not judged at all (RunError)."""
+    mode = manifest.get("fidelity", {}).get("mode")
+    if mode is None:
+        raise RunError("the bundle's manifest names no fidelity mode (fidelity.mode), so no gates apply to it")
+    if mode not in gates.MODES:
+        raise RunError(f"the bundle's fidelity mode {mode!r} has no gates (the modes that have: "
+                       f"{', '.join(sorted(gates.MODES))})")
+    return mode
 
 
 @dataclasses.dataclass
@@ -45,9 +58,11 @@ class Bundle:
 
         try:
             found = bundles.Bundle(path)
-            return cls(pathlib.Path(path), found.manifest, found.component("text"))
+            component = found.component("text")
         except bundles.BundleError as exc:
             raise RunError(str(exc)) from None
+        fidelity_mode(found.manifest)     # a bundle whose mode has no gates is refused before anything is built or run
+        return cls(pathlib.Path(path), found.manifest, component)
 
     @property
     def content_hash(self):
@@ -55,7 +70,7 @@ class Bundle:
 
     @property
     def mode(self):
-        return self.manifest.get("fidelity", {}).get("mode", "exact")
+        return fidelity_mode(self.manifest)
 
     @property
     def buckets(self):

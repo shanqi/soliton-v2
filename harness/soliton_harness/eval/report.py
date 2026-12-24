@@ -3,8 +3,9 @@
 Each command reads the bundle's manifest, builds or reads its reference entries (refs.py; the reference runs in its
 own process and has exited before the bundle loads), runs the bundle through the runtime under the memory guard,
 judges the gates of its fidelity mode (gates.py) and writes one report, checked against the schema first, to
-<store>/eval/<UTC time>-<command>-<bundle hash>.json, with every measured sample beside it in a .samples.json. The exit
-status is 0 when every gate passes, 1 when one fails, 2 when the evaluation could not run.
+<store>/eval/<UTC time>-<command>-<bundle hash>.json, with every measured sample beside it in a .samples.json. The
+report names the fidelity mode whose gates it judged. The exit status is 0 when every gate passes, 1 when one fails or
+was not evaluated, 2 when the evaluation could not run (a bundle whose mode has no gates among them).
 """
 import datetime
 import importlib.metadata
@@ -64,13 +65,16 @@ def validate(report):
 
 def build(command, bundle, found, fingerprint, gate_list, section, run=None):
     """The report of `command`; `run` names the runtime and compute units the bundle ran on (every command but
-    `refs`, which runs none)."""
+    `refs`, which runs none). It names the bundle's fidelity mode, whose gates `gate_list` holds, and passes only when
+    every gate did: a gate that was not evaluated has not, and a command that judges a bundle (every one but `refs`)
+    does not pass on no gates at all."""
     report = {"format": FORMAT, "format_version": 1, "command": command, "bundle_hash": bundle.content_hash,
-              "harness": importlib.metadata.version("soliton-harness"), "reference": reference_section(found),
-              "fingerprint": fingerprint}
+              "fidelity_mode": bundle.mode, "harness": importlib.metadata.version("soliton-harness"),
+              "reference": reference_section(found), "fingerprint": fingerprint}
     if run is not None:
         report["run"] = run
-    report |= {"gates": gate_list, "passed": all(g["passed"] for g in gate_list), command: section}
+    judged = bool(gate_list) or command == "refs"
+    report |= {"gates": gate_list, "passed": judged and all(g["passed"] for g in gate_list), command: section}
     return validate(report)
 
 
@@ -142,6 +146,7 @@ def run_command(args, command, fingerprint=None, guard=None, log=print):
         return 2
     for g in report["gates"]:
         value = "none" if g["value"] is None else f"{g['value']:.6g}"
-        log(f"  {'pass' if g['passed'] else 'FAIL'}  {g['name']} = {value} ({g['op']} {g['threshold']:g})")
+        outcome = "pass" if g["passed"] else "NOT EVALUATED" if g.get("evaluated") is False else "FAIL"
+        log(f"  {outcome}  {g['name']} = {value} ({g['op']} {g['threshold']:g})")
     log(f"{'passed' if report['passed'] else 'FAILED'}: {path}")
     return 0 if report["passed"] else 1

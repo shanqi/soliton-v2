@@ -7,11 +7,18 @@ A bundle's gates follow its fidelity mode (its manifest's `fidelity.mode`):
   same checkpoint in reference mode; every boundary's worst-position cosine ≥ 0.9995 and PSNR ≥ 40 dB (the
   numerical-parity page's budget for a Neural Engine function against MLX in fp16); in every long-context band the
   same logit gates; every oracle passes.
-- native encodings (any other mode, M2): mean KL ≤ 0.05 against the same-weights model; top-1 reported; the oracles
-  that compare token for token with the same-weights model (greedy pins, teacher-forced top-1) reported, not gated.
+- native encodings (`lut4-g8`, `lut4-g16`, `lut4-g32`, `int8-pc`, `mixed`; M2): mean KL ≤ 0.05 against the
+  same-weights model; top-1 reported; the oracles that compare token for token with the same-weights model (greedy
+  pins, teacher-forced top-1) reported, not gated.
 - every mode: no NaN or Inf in any logits or boundary.
+
+The modes are named one by one: a mode that is neither a same-weights nor a native one here has no gates, and judging
+it is an error (UnknownMode), never the native gates by default. A gate the mode requires that was not evaluated (the
+boundary gates of a run with --boundary-positions 0) is still listed, marked `evaluated: false`, and never passes.
 """
 SAME_WEIGHTS = frozenset({"exact", "fp16"})
+NATIVE = frozenset({"lut4-g8", "lut4-g16", "lut4-g32", "int8-pc", "mixed"})   # what lowering and packaging make
+MODES = SAME_WEIGHTS | NATIVE
 
 KL_MEAN = {"same": 1e-3, "native": 0.05}
 TOP1 = 0.99                    # same weights; near-ties (reference margin < metrics.NEAR_TIE) exempt
@@ -26,8 +33,23 @@ KNOWN_ANSWERS = 0.75           # share of known answers given
 SEAM_KL = 1e-2                 # KL between two routes' next-token distributions at a seam (the fp16 budget)
 
 
+class UnknownMode(ValueError):
+    """A fidelity mode that has no gates."""
+
+
 def kind(mode):
-    return "same" if mode in SAME_WEIGHTS else "native"
+    """`same` or `native`: which gates fidelity mode `mode` is judged by; a mode that is neither is an error."""
+    if mode in SAME_WEIGHTS:
+        return "same"
+    if mode in NATIVE:
+        return "native"
+    raise UnknownMode(f"fidelity mode {mode!r} has no gates (the modes that have: {', '.join(sorted(MODES))})")
+
+
+def not_evaluated(name, op, threshold):
+    """The report entry of a gate the bundle's mode requires that was not evaluated: it has no value, says so
+    (`evaluated: false`) and does not pass, so a report that skipped it cannot say passed."""
+    return {"name": name, "op": op, "threshold": threshold, "value": None, "passed": False, "evaluated": False}
 
 
 def gate(name, op, threshold, value):
@@ -54,11 +76,16 @@ def logits(mode, summary, prefix=""):
 
 def boundaries(mode, entries):
     """The boundary gates: every boundary finite, and for same weights the worst cosine and PSNR over all
-    boundaries."""
+    boundaries. Without entries (no boundary was measured) the mode's boundary gates are listed as not evaluated."""
+    same = kind(mode) == "same"
     if not entries:
-        return []
+        out = [not_evaluated("boundaries.nonfinite", "==", 0)]
+        if same:
+            out += [not_evaluated("boundaries.cosine.min", ">=", BOUNDARY_COSINE),
+                    not_evaluated("boundaries.psnr_db.min", ">=", BOUNDARY_PSNR_DB)]
+        return out
     out = [gate("boundaries.nonfinite", "==", 0, sum(not e["finite"] for e in entries))]
-    if kind(mode) == "same":
+    if same:
         out.append(gate("boundaries.cosine.min", ">=", BOUNDARY_COSINE, min(e["cosine"] for e in entries)))
         out.append(gate("boundaries.psnr_db.min", ">=", BOUNDARY_PSNR_DB, min(e["psnr_db"] for e in entries)))
     return out
