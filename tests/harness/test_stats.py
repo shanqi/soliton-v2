@@ -3,7 +3,6 @@
 Synthetic runs have a 1.5% run-to-run spread and 5 runs per side; the noise floor is 3%, the initial
 `relative_noise` of the M1 metrics.
 """
-import functools
 import math
 
 import numpy as np
@@ -109,14 +108,38 @@ def test_noise_floor_is_the_relative_spread_of_repeated_runs():
         stats.noise_floor([100.0])
 
 
-def test_bootstrap_interval_over_runs():
-    values = runs(1, 100.0, n=8)
-    low, high = stats.bootstrap_ci(values, seed=3)
-    assert low <= values.mean() <= high
-    assert (low, high) == stats.bootstrap_ci(values, seed=3)
-    assert stats.bootstrap_ci([5.0, 5.0, 5.0]) == (5.0, 5.0)
-    p90_low, p90_high = stats.bootstrap_ci(values, functools.partial(np.percentile, q=90))
-    assert values.min() <= p90_low <= p90_high <= values.max()
+@pytest.mark.parametrize("df, t", T_CRITICAL)
+def test_critical_values_match_t_tables(df, t):
+    assert stats.t_critical(0.95, df) == pytest.approx(t, rel=2e-4)
+
+
+def test_the_interval_over_runs_is_students_t():
+    low, high = stats.t_interval([9.0, 10.0, 11.0])
+    half = 4.302653 / math.sqrt(3)      # t(0.975, 2) * sd / sqrt(n), sd = 1
+    assert (low, high) == pytest.approx((10.0 - half, 10.0 + half), rel=1e-6)
+    assert stats.t_interval([5.0, 5.0, 5.0]) == (5.0, 5.0)
+    wide = stats.t_interval([9.0, 10.0, 11.0], level=0.99)
+    assert wide[0] < low and wide[1] > high
+
+
+@pytest.mark.parametrize("n", [3, 5, 12])
+def test_the_95_percent_interval_covers_the_mean_95_percent_of_the_time(n):
+    """2,000 benches of n normal runs (10% spread, a fixed seed): the interval of a `result` record holds the true
+    mean in 95% of them, give or take the simulation's own error (a percentile bootstrap over the runs held it in
+    about 75% at 3 runs and 85% at 5)."""
+    rng = np.random.default_rng(20261224)
+    trials, covered = 2000, 0
+    for _ in range(trials):
+        ci = stats.summarize(rng.normal(100.0, 10.0, size=n))["ci"]
+        covered += ci["low"] <= 100.0 <= ci["high"]
+    assert 0.935 <= covered / trials <= 0.965, covered / trials
+
+
+@pytest.mark.parametrize("values", [[10.0], [10.0, 10.5]])
+def test_fewer_than_three_runs_have_no_interval(values):
+    summary = stats.summarize(values)
+    assert "ci" not in summary and summary["n_runs"] == len(values)
+    assert stats.t_interval(values) is None
 
 
 def test_summary_fills_a_valid_result_record():
@@ -127,17 +150,43 @@ def test_summary_fills_a_valid_result_record():
     records.validate(record)
     assert summary["n_runs"] == 5 and summary["mean"] == pytest.approx(10.12)
     assert summary["ci"]["low"] <= summary["mean"] <= summary["ci"]["high"]
+    assert summary["ci"]["method"] == "student_t" and summary["ci"]["level"] == 0.95
+    records.validate({**record, **stats.summarize([10.0, 10.5])})   # two runs: a result without an interval
+
+
+@pytest.mark.parametrize("compare, candidate", [(stats.compare, [200.0, 100.0, 300.0]),
+                                                (stats.compare_paired, [400.0, 50.0, 300.0])])
+def test_a_ratio_its_own_spread_hides_is_inconclusive(compare, candidate):
+    """A ratio of 2.0 from runs that spread by half their mean (paired: per-prompt ratios of 4, 1 and 2): the standard
+    error, not the 3% floor, is what puts the difference inside the noise, so nothing says the two are alike."""
+    c = compare([100.0, 50.0, 150.0], candidate, direction="maximize", relative_noise_floor=FLOOR)
+    assert c.ratio == pytest.approx(2.0) and abs(c.ratio - 1.0) <= 2.0 * c.noise
+    assert c.verdict == "inconclusive" and "too spread" in c.reason
+
+
+@pytest.mark.parametrize("compare, candidate", [(stats.compare, [101.0, 125.0, 77.0]),
+                                                (stats.compare_paired, [112.0, 110.0, 82.0])])
+def test_within_noise_needs_runs_as_steady_as_the_floor(compare, candidate):
+    """The same means, alike to 1%: `within_noise` when the standard error is at most the floor, `inconclusive` when
+    the runs (paired: the per-prompt ratios) spread beyond it; a looser floor then takes them back."""
+    steady = compare([100.0, 101.0, 99.0], [101.0, 102.5, 99.5], direction="maximize", relative_noise_floor=FLOOR)
+    spread = compare([100.0, 120.0, 80.0], candidate, direction="maximize", relative_noise_floor=FLOOR)
+    assert steady.verdict == "within_noise" and steady.se_ratio <= FLOOR * steady.ratio
+    assert spread.verdict == "inconclusive" and spread.se_ratio > FLOOR * spread.ratio
+    assert abs(spread.ratio - 1.0) <= 2.0 * FLOOR * spread.ratio      # the floor alone would have hidden it
+    loose = compare([100.0, 120.0, 80.0], candidate, direction="maximize", relative_noise_floor=0.2)
+    assert loose.verdict == "within_noise"
 
 
 def test_paired_runs_find_a_shift_the_spread_between_prompts_hides():
     """Runs paired by prompt: levels spread 4x across twelve prompts, the candidate 8% slower on each. compare (Welch,
-    unpaired) calls it within the noise; compare_paired finds it worse, its ratio the geometric mean of the
-    per-prompt ratios."""
+    unpaired) cannot tell, the spread between prompts being its standard error; compare_paired finds it worse, its
+    ratio the geometric mean of the per-prompt ratios."""
     levels = np.linspace(10.0, 40.0, 12)
     rng = np.random.default_rng(3)
     base = levels * (1 + rng.normal(0, 0.01, 12))
     cand = levels / 1.08 * (1 + rng.normal(0, 0.01, 12))
-    assert stats.compare(base, cand, direction="maximize", relative_noise_floor=FLOOR).verdict == "within_noise"
+    assert stats.compare(base, cand, direction="maximize", relative_noise_floor=FLOOR).verdict == "inconclusive"
     c = stats.compare_paired(base, cand, direction="maximize", relative_noise_floor=FLOOR)
     assert c.verdict == "worse" and c.ratio == pytest.approx(np.exp(np.mean(np.log(cand / base)))) and c.df == 11
     assert c.p_value < 1e-6 and c.se_ratio < 0.01
