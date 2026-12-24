@@ -627,3 +627,22 @@ def test_verify_finds_a_manifest_path_that_leaves_the_bundle(packaged, tmp_path,
     problems = bundle.verify(copy)
     wanted = "passes the symbolic link host" if path == "LINKED" else "leaves the bundle"
     assert any(p.startswith("pipeline chat: ") and wanted in p for p in problems), problems
+
+
+@pytest.mark.parametrize("text, schema_problem", [
+    ("{}", "manifest: 'format' is a required property"),
+    ("[]", "manifest: [] is not of type 'object'"),
+    ('{"format": "soliton-bundle", "components": 3, "pipelines": [{"name": "chat"}]}',
+     "manifest: 3 is not of type 'array'"),
+])
+def test_a_malformed_manifest_gets_its_problems_and_no_traceback(tmp_path, capsys, text, schema_problem):
+    """`soliton verify` prints the schema's problems for a manifest too malformed to check further (it lost them to a
+    KeyError, and a manifest that is no object ended in a traceback), and `soliton inspect` says the manifest is not
+    one; both exit 1."""
+    out = tmp_path / "bad.soliton"
+    out.mkdir()
+    (out / "manifest.json").write_text(text)
+    assert run("verify", out) == 1
+    assert schema_problem in capsys.readouterr().err
+    assert run("inspect", out) == 1
+    assert "is not a bundle manifest" in capsys.readouterr().err
