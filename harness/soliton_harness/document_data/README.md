@@ -30,7 +30,8 @@ with a new pin and new references.
 
 ## License
 
-The texts are copyright (c) 2001-2024 Python Software Foundation, all rights reserved, and are used under the Python Software Foundation License
-Version 2; code examples in the documentation chapters are also under the Zero-Clause BSD license.
+The texts are copyright (c) 2001-2024 Python Software Foundation, all rights reserved, and are used under the
+Python Software Foundation License Version 2; code examples in the documentation chapters are also under the
+Zero-Clause BSD license.
 `LICENSE-PYTHON.txt` is the license file of that release, unchanged (it is also the text of the
 `LICENSE.txt` document). `THIRD_PARTY_NOTICES.md` at the repository root carries the notice.

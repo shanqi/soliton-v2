@@ -23,6 +23,8 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 | `tasks/` | protected task contracts: objective, workload, oracle commands, gates |
 | `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms) |
 | `.githooks/` | the pre-commit guard |
+| `.github/` | the CI workflow (the checks and the tests that need no bundle, no Swift build and no model stack) and the code owners of the protected files |
+| `conftest.py` | the rule that skips, on a macOS older than a bundle needs, the tests that need a bundle to run |
 | `Makefile`, `requirements.lock` | developer entry points; the pinned Python environment |
 | `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` | the license (Apache-2.0) and the notices of third-party material |
 | `AGENTS.md` | rules for contributors and coding agents (`CLAUDE.md` links to it) |
@@ -63,7 +65,13 @@ you have it.
 
 ## Setup
 
-Needs Python 3.13 and Xcode (Swift 6).
+What you need depends on what you want to do:
+
+| To | You need |
+|---|---|
+| build, run the checks and run the fast tests | an Apple silicon Mac, Python 3.13 (any 3.13 release) and Xcode with Swift 6, as the active developer directory |
+| run a bundle: `soliton run`, and `soliton eval`, `soliton bench` and `soliton speculate` on a bundle | also macOS 27.0.1 or later. The bundle writer records it as the bundle's minimum (`MIN_OS` in `compiler/soliton/bundle/__init__.py`), and both runtimes refuse a bundle on an older macOS |
+| judge the M1 contract | the contract's machine, an Apple M5 with 24 GB (`tasks/m1-qwen38-27b-4bit-exact/task.toml`) |
 
 ```sh
 make                                      # venv from requirements.lock, Swift builds, checks, tests
@@ -71,8 +79,41 @@ git config core.hooksPath .githooks       # enable the pre-commit guard (once pe
 git config soliton.denylist /path/outside/the/working/copy/denylist.txt   # optional: denylist check on commit and in make check
 ```
 
-`make check` runs the repository checks, `make test` the fast test tier, and `make lock` re-resolves
-the Python dependencies into `requirements.lock`.
+`make build` builds the Swift packages, `make check` runs the repository checks, `make test` the fast test
+tier, and `make lock` re-resolves the Python dependencies into `requirements.lock`.
+
+**Xcode must be the active developer directory.** `xcode-select -p` should print a path inside `Xcode.app`.
+If it prints `/Library/Developer/CommandLineTools`, select Xcode (`sudo xcode-select -s /Applications/Xcode.app`)
+or set `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` for the `make` commands. The Swift tests
+import the `Testing` module, which the Command Line Tools' SDK does not carry, so with them active
+`tools/check_interfaces.py` reports those imports as violations.
+
+**`make test` does not build.** The Python tests run against what is built: without `make build`, the tests
+that need the runtime library (`libsoliton.dylib`) or the bench driver are skipped, each with that reason, and
+two tests of energy runs fail asking for `make build`. `make` on its own builds first.
+
+**On a macOS older than 27.0.1** (checked on 26.7.3) the build, the checks and the tests of the compiler's
+stages, the lowering passes, the schemas and the tools all work. The tests that need a
+bundle to run are skipped there, each with the reason (`needs macOS 27.0.1 to run a bundle`), and so is one
+test, in its four variants, that hands a back-end package straight to Core ML, which crashes the interpreter on
+26.7.3. `conftest.py` at the root holds both rules, and pytest's summary lists every skip.
+
+### Convert and run
+
+From a checkpoint to generated text, on a machine that can run a bundle. The checkpoint is a directory or a
+Hugging Face repository already in the local cache; `soliton models` lists what each model package supports.
+
+```sh
+. .venv/bin/activate
+soliton models                                              # the model packages and what each supports
+soliton convert mlx-community/Qwen3.5-0.8B-4bit --mode exact -o out/qwen3.5-0.8b.soliton
+soliton verify out/qwen3.5-0.8b.soliton                     # manifest, content hash and paths
+soliton inspect out/qwen3.5-0.8b.soliton                    # model, functions, states, step programs
+soliton run out/qwen3.5-0.8b.soliton --prompt "The Neural Engine is" --max-tokens 32
+```
+
+`soliton convert` needs `make build` first: it plans every function's placement through the bench driver.
+`soliton <command> --help` describes every option.
 
 ## License
 

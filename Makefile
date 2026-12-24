@@ -39,7 +39,11 @@ check-binaries: build env
 
 test: test-python test-swift
 
+# The Python tests run against what is built, and do not build: without `make build` the tests that need the
+# runtime library or the bench driver are skipped (pytest's summary gives each reason). `make` builds first.
 test-python: env
+	@if [ ! -d runtime/.build ] || [ ! -d harness/driver/.build ]; then \
+	  echo "test-python: the Swift packages are not built (make build): the tests that need the runtime library or the bench driver will be skipped"; fi
 	$(PY) -m pytest -q
 
 test-swift:
