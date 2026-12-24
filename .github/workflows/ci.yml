@@ -1,0 +1,50 @@
+# The repository checks and the test tier that needs neither a bundle to run (macOS 27.0.1) nor the Swift
+# build nor the model stack: the checks are standard library only, and these tests need pytest, jsonschema and
+# pyyaml. The other tests need the whole environment (`make env`), and many a Swift build; run them with
+# `make` on an Apple silicon Mac.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Checks and fast tests
+    runs-on: macos-26            # Apple silicon; the interface check reads the macOS SDK of the runner's Xcode
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install the tools at the locked versions, and the three packages without their dependencies
+        run: |
+          python -m pip install --disable-pip-version-check -c requirements.lock pytest jsonschema pyyaml ruff
+          python -m pip install --disable-pip-version-check --no-deps -e compiler -e runtime/python -e harness
+      # Every check runs even when an earlier one failed, so one run reports them all.
+      - name: Lint (ruff)
+        run: python -m ruff check .
+      - name: Dependency rules (check_imports)
+        if: ${{ !cancelled() }}
+        run: python tools/check_imports.py
+      - name: Interface rules (check_interfaces)
+        if: ${{ !cancelled() }}
+        run: python tools/check_interfaces.py
+      - name: Model packages' tests (check_models)
+        if: ${{ !cancelled() }}
+        run: python tools/check_models.py
+      - name: Protected files (check_trust_policy)
+        if: ${{ !cancelled() }}
+        run: python tools/check_trust_policy.py
+      - name: Tests of the tools, the schemas and the packages
+        if: ${{ !cancelled() }}
+        run: python -m pytest -q tests/tools tests/schemas tests/test_packages.py tests/test_os_gate.py
