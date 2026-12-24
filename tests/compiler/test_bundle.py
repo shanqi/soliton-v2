@@ -590,3 +590,40 @@ def test_a_two_part_bundle_records_its_decay_and_both_halves(tmp_path):
                       modules[decode].templates)
     with pytest.raises(ValueError, match="plain and two_part"):
         bundle._states({**modules, decode: plain})
+
+
+def test_verify_finds_a_symbolic_link(packaged, tmp_path, capsys):
+    """A directory behind a symbolic link was outside the content hash (the hash walked past it), so a bundle with
+    one verified; a link to a file was followed. Both are refused now, by the hash and by `soliton verify`."""
+    copy = tmp_path / "copy.soliton"
+    shutil.copytree(packaged, copy)
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "weight.bin").write_bytes(b"\0" * 16)
+    (copy / "components" / "text" / "extra").symlink_to(tmp_path / "outside")
+    assert run("verify", copy) == 1
+    assert "components/text/extra is a symbolic link" in capsys.readouterr().err
+    with pytest.raises(bundle.BundleError, match="components/text/extra is a symbolic link"):
+        bundle.content_hash(copy)
+    (copy / "components" / "text" / "extra").unlink()
+    assert run("verify", copy) == 0
+    (copy / "reports" / "notes.json").symlink_to(tmp_path / "outside" / "weight.bin")
+    assert any("reports/notes.json is a symbolic link" in p for p in bundle.verify(copy))
+
+
+@pytest.mark.parametrize("path", ["../outside/embedding", "host/../../outside/embedding", "ABSOLUTE", "LINKED"])
+def test_verify_finds_a_manifest_path_that_leaves_the_bundle(packaged, tmp_path, path):
+    """A manifest path is held inside the bundle by the writer's verify, as by the readers: no absolute path, no
+    `..`, no symbolic link on the way (only the schema's pattern said so before)."""
+    copy = tmp_path / "copy.soliton"
+    shutil.copytree(packaged, copy)
+    shutil.copytree(copy / "host" / "embedding", tmp_path / "outside" / "embedding")
+    if path == "LINKED":
+        shutil.rmtree(copy / "host")
+        (copy / "host").symlink_to(tmp_path / "outside")
+    named = {"ABSOLUTE": str(tmp_path / "outside" / "embedding"), "LINKED": "host/embedding"}.get(path, path)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    manifest["pipelines"][0]["host"]["embedding"] = named
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    problems = bundle.verify(copy)
+    wanted = "passes the symbolic link host" if path == "LINKED" else "leaves the bundle"
+    assert any(p.startswith("pipeline chat: ") and wanted in p for p in problems), problems

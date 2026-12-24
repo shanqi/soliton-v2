@@ -4,8 +4,10 @@ import Foundation
 /// The bundle reader (12-bundle.md; 11-runtime.md's `Bundle`), as `soliton_runtime.bundle` reads a `.soliton`
 /// directory: its manifest is refused when its format or version is not this reader's, when a step program holds an
 /// op outside the vocabulary, a state has an unknown kind or a pipeline an unknown driver, when a state, step or
-/// pipeline has a field the schema does not define for it, or when the backend's minimum macOS is newer than this
-/// one. The content hash is computed as the bundle writer computes it.
+/// pipeline has a field the schema does not define for it, when the backend's minimum macOS is newer than this
+/// one, or when a path it names leaves the bundle (an absolute path, a `..`, or a symbolic link on the way). The
+/// content hash is computed as the bundle writer computes it, and refuses a bundle that holds a symbolic link or any
+/// other kind of file but directories and regular files, which it could not cover.
 public enum BundleSchema {
     public static let format = "soliton-bundle"
     public static let version = 1
@@ -128,7 +130,7 @@ public enum BundleSchema {
     /// manifest's digest that of its JSON with the hash blanked.
     public static func contentHash(_ root: URL) throws -> String {
         var files: [([String], URL)] = []
-        try walk(root, [], into: &files)
+        try walk(root, [], root: root.path, into: &files)
         files.sort { $0.0.lexicographicallyPrecedes($1.0) { a, b in
             a.unicodeScalars.lexicographicallyPrecedes(b.unicodeScalars) { $0.value < $1.value }
         } }
@@ -151,23 +153,73 @@ public enum BundleSchema {
         return "sha256:" + hex(SHA256.hash(data: Data(lines.utf8)))
     }
 
-    /// Every file under `dir`, as pathlib's `rglob` with `is_file` finds them: symbolic links to files count, those
-    /// to directories are not followed.
-    static func walk(_ dir: URL, _ rel: [String], into files: inout [([String], URL)]) throws {
+    /// Every file under `dir`, without Finder's `.DS_Store`. A symbolic link, to a file or a directory, and anything
+    /// else that is neither a directory nor a regular file is refused, as the bundle writer's hash refuses it: a hash
+    /// of the bundle's files would not cover what a reader finds there. `root` names the bundle in the message.
+    static func walk(_ dir: URL, _ rel: [String], root: String, into files: inout [([String], URL)]) throws {
         let fm = FileManager.default
         for name in try fm.contentsOfDirectory(atPath: dir.path) {
             let url = dir.appendingPathComponent(name)
+            let here = (rel + [name]).joined(separator: "/")
+            // attributesOfItem describes a link itself, never what it points to
             let type = try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
-            if type == .typeDirectory {
-                try walk(url, rel + [name], into: &files)
+            if type == .typeSymbolicLink {
+                throw SolitonError.format("\(root): \(here) is a symbolic link; a bundle holds only directories and "
+                                          + "regular files")
+            } else if type == .typeDirectory {
+                try walk(url, rel + [name], root: root, into: &files)
+            } else if type != .typeRegular {
+                throw SolitonError.format("\(root): \(here) is neither a directory nor a regular file")
             } else if name != ".DS_Store" {
-                var isDirectory: ObjCBool = false
-                if type == .typeRegular || type == .typeSymbolicLink
-                    && fm.fileExists(atPath: url.path, isDirectory: &isDirectory) && !isDirectory.boolValue {
-                    files.append((rel + [name], url))
-                }
+                files.append((rel + [name], url))
             }
         }
+    }
+
+    /// The path `rel` of the bundle at `root`, as the manifest names it for `what`: refused unless it stays inside
+    /// the bundle (a relative path without `..`, no part of it a symbolic link), as `soliton_runtime.bundle.inside`
+    /// refuses it.
+    public static func inside(_ root: URL, _ rel: String?, what: String) throws -> URL {
+        guard let rel, !rel.isEmpty else {
+            throw SolitonError.format("\(root.path): \(what) names no path")
+        }
+        let parts = rel.split(separator: "/", omittingEmptySubsequences: true).map(String.init).filter { $0 != "." }
+        if rel.hasPrefix("/") || parts.contains("..") || rel.unicodeScalars.contains(where: { $0.value == 0 }) {
+            throw SolitonError.format("\(root.path): \(what) names \(rel), which leaves the bundle")
+        }
+        let fm = FileManager.default
+        var url = root
+        var walked: [String] = []
+        for part in parts {
+            url = url.appendingPathComponent(part)
+            walked.append(part)
+            if let type = try? fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType,
+               type == .typeSymbolicLink {
+                throw SolitonError.format("\(root.path): \(what) names \(rel), which passes the symbolic link "
+                                          + walked.joined(separator: "/"))
+            }
+        }
+        return url      // no `..` and no link on the way: under the bundle, wherever the bundle itself resolves to
+    }
+
+    /// Every path a manifest names, as (what names it, the path): each function's package, each pipeline's host
+    /// embedding and the fidelity's encodings.
+    static func namedPaths(_ manifest: JSON) -> [(String, String?)] {
+        var out: [(String, String?)] = []
+        if let encodings = manifest["fidelity"]?["encodings"] {
+            out.append(("the fidelity's encodings", encodings.string))
+        }
+        for c in manifest["components"]?.array ?? [] {
+            for f in c["functions"]?.array ?? [] {
+                out.append(("component \(python(c["name"])): function \(python(f["name"]))", f["package"]?.string))
+            }
+        }
+        for p in manifest["pipelines"]?.array ?? [] {
+            if let embedding = p["host"]?["embedding"] {
+                out.append(("pipeline \(python(p["name"]))", embedding.string))
+            }
+        }
+        return out
     }
 
     /// A file's SHA-256, read 16 MB at a time. Each chunk is read and hashed inside an autorelease pool of its own:
@@ -218,6 +270,13 @@ public struct FunctionSpec: Sendable {
     public let outputs: [TensorPort]
     public let states: [TensorPort]
     public let plannedResidency: [String: Double]
+
+    /// The compiled model's path in the bundle, beside the package (`components/text/compiled/sb00.mlmodelc`).
+    public var compiled: String {
+        var parts = package.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        let stem = URL(fileURLWithPath: parts.popLast() ?? "").deletingPathExtension().lastPathComponent
+        return (parts + ["compiled", stem + ".mlmodelc"]).joined(separator: "/")
+    }
 
     /// The package's compiled model, at the stable path the specialization cache is keyed by.
     public func compiledURL(in bundle: URL) -> URL {
@@ -302,8 +361,9 @@ public struct BundleManifest: Sendable {
     public let embedding: URL
     public let eosTokenIDs: [Int]
 
-    /// Reads the bundle at `url` for `component`. With `checkHash`, every file is re-hashed against the manifest's
-    /// content hash.
+    /// Reads the bundle at `url` for `component`; every path the manifest names must stay inside the bundle. With
+    /// `checkHash`, every file is re-hashed against the manifest's content hash, and a bundle that holds a symbolic
+    /// link is refused.
     public init(url: URL, component: String = "text", checkHash: Bool = false,
                 osVersion: String = BundleSchema.runningOS) throws {
         self.url = url
@@ -326,6 +386,9 @@ public struct BundleManifest: Sendable {
             throw SolitonError(problems.count == 1 && unsupportedOS ? .unsupportedOS : .format,
                                "\(url.path): " + problems.joined(separator: "; "))
         }
+        for (what, rel) in BundleSchema.namedPaths(manifest) {
+            _ = try BundleSchema.inside(url, rel, what: what)
+        }
         if checkHash {
             let hash = try BundleSchema.contentHash(url)
             guard hash == manifest["content_hash"]?.string else {
@@ -344,6 +407,7 @@ public struct BundleManifest: Sendable {
         var functions: [String: FunctionSpec] = [:]
         for f in c["functions"]?.array ?? [] {
             let spec = try parse.function(f)
+            _ = try BundleSchema.inside(url, spec.compiled, what: "component \(component): function \(spec.name)")
             functions[spec.key] = spec
         }
         self.functions = functions
@@ -357,7 +421,7 @@ public struct BundleManifest: Sendable {
         }), let embedding = pipeline["host"]?["embedding"]?.string else {
             throw SolitonError.format("\(url.path): no pipeline with a host embedding runs component \(component)")
         }
-        self.embedding = url.appendingPathComponent(embedding)
+        self.embedding = try BundleSchema.inside(url, embedding, what: "pipeline \(BundleSchema.python(pipeline["name"]))")
         eosTokenIDs = (manifest["eos_token_ids"]?.array ?? []).compactMap(\.int)
         let problemsHere = unsupported()
         if !problemsHere.isEmpty {

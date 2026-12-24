@@ -29,8 +29,9 @@ bundle directory.
   stage 2's replay checks did not run, each reason named; the writer refuses to write one unless allowed. The planned
   residency must be the residency of these packages (each compiled package's digest).
 - `content_hash` covers every file but `reports/bench/`, `reports/verification.json` and Finder's `.DS_Store`, the
-  manifest with its hash blanked. The bundle is built aside and replaces the old one, which must be a bundle, only
-  once whole."""
+  manifest with its hash blanked. A bundle holds directories and regular files only: the hash refuses a symbolic link
+  (to a file or a directory) and any other kind of file, which it could not cover, as the readers' hashes do. The
+  bundle is built aside and replaces the old one, which must be a bundle, only once whole."""
 import errno
 import hashlib
 import json
@@ -79,10 +80,35 @@ def tree_digest(root):
     return "sha256:" + hashlib.sha256(lines.encode()).hexdigest()
 
 
+def bundle_files(root):
+    """A bundle's files as (relative path, path), in path order (part by part, as pathlib orders paths), without
+    Finder's `.DS_Store`. BundleError for a symbolic link, to a file or a directory, and for anything else that is
+    neither a directory nor a regular file: a hash of the bundle's files would not cover what a reader finds there."""
+    root, found = pathlib.Path(root), []
+
+    def walk(directory, parts):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                rel = (*parts, entry.name)
+                if entry.is_symlink():
+                    raise BundleError(f"{root}: {'/'.join(rel)} is a symbolic link; a bundle holds only directories "
+                                      "and regular files")
+                if entry.is_dir(follow_symlinks=False):
+                    walk(entry.path, rel)
+                elif not entry.is_file(follow_symlinks=False):
+                    raise BundleError(f"{root}: {'/'.join(rel)} is neither a directory nor a regular file")
+                elif entry.name != ".DS_Store":
+                    found.append((rel, pathlib.Path(entry.path)))
+
+    walk(root, ())
+    return [("/".join(rel), path) for rel, path in sorted(found)]
+
+
 def content_hash(root):
-    """sha256 over each hashed file's path and digest in path order; the manifest's with its `content_hash` blanked."""
+    """sha256 over each hashed file's path and digest in path order; the manifest's with its `content_hash` blanked.
+    BundleError for a bundle that holds anything but directories and regular files (bundle_files)."""
     lines = []
-    for rel, path in _files(root):
+    for rel, path in bundle_files(root):
         if rel in UNHASHED or rel.startswith("reports/bench/"):
             continue
         if rel == "manifest.json":
@@ -540,19 +566,66 @@ def _programs(modules, index, fmt):
     return programs
 
 
+def path_problem(bundle, rel):
+    """Why a path the manifest names does not stay inside the bundle, or None: it must be a relative path without
+    `..`, no part of it a symbolic link, and its resolved path under the bundle's."""
+    bundle = pathlib.Path(bundle)
+    if not isinstance(rel, str) or not rel:
+        return f"no path ({rel!r})"
+    parts = pathlib.PurePosixPath(rel).parts
+    if rel.startswith("/") or ".." in parts or "\x00" in rel:
+        return f"{rel} leaves the bundle"
+    path = bundle
+    for part in parts:
+        path = path / part
+        if path.is_symlink():
+            return f"{rel} passes the symbolic link {path.relative_to(bundle).as_posix()}"
+    if not path.resolve().is_relative_to(bundle.resolve()):
+        return f"{rel} leaves the bundle"
+    return None
+
+
 def verify(bundle):
-    """The problems of a bundle on disk, as messages: its content hash against its files, and every path the manifest
-    names."""
+    """The problems of a bundle on disk, as messages: its content hash against its files, anything in it that is
+    neither a directory nor a regular file, and every path the manifest names, which must stay inside the bundle and
+    exist. A manifest that is not shaped as one is a problem too, never an exception; ValueError or OSError for a
+    manifest that cannot be read."""
     bundle = pathlib.Path(bundle)
     problems = []
     manifest = json.loads((bundle / "manifest.json").read_text())
-    if content_hash(bundle) != manifest.get("content_hash"):
-        problems.append("content hash differs from the files: the bundle changed after it was written")
-    for c in manifest["components"]:
-        for f in c["functions"]:
-            if not (bundle / f["package"]).is_dir():
-                problems.append(f"function {f['name']}: no package {f['package']}")
-    for p in manifest["pipelines"]:
-        if not (bundle / p["host"]["embedding"]).is_dir():
-            problems.append(f"pipeline {p['name']}: no host data {p['host']['embedding']}")
+    if not isinstance(manifest, dict):
+        return [f"the manifest is a JSON {type(manifest).__name__}, not an object"]
+    try:
+        if content_hash(bundle) != manifest.get("content_hash"):
+            problems.append("content hash differs from the files: the bundle changed after it was written")
+    except BundleError as e:
+        problems.append(str(e).removeprefix(f"{bundle}: "))
+
+    def items(value, what):
+        """The objects of a list field; anything else is a problem."""
+        if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+            problems.append(f"{what} is not a list of objects")
+            return []
+        return value
+
+    def named(where, rel, what, present):
+        """A path the manifest names at `where` for `what`: inside the bundle, and there (`present`)."""
+        problem = path_problem(bundle, rel)
+        if problem is not None:
+            problems.append(f"{where}: {problem}")
+        elif not present(bundle / rel):
+            problems.append(f"{where}: no {what} {rel}")
+
+    fidelity = manifest.get("fidelity")
+    if isinstance(fidelity, dict) and "encodings" in fidelity:
+        named("the fidelity's encodings", fidelity["encodings"], "file", pathlib.Path.is_file)
+    for c in items(manifest.get("components"), "the manifest's components"):
+        for f in items(c.get("functions"), f"component {c.get('name')}'s functions"):
+            named(f"function {f.get('name')}", f.get("package"), "package", pathlib.Path.is_dir)
+    for p in items(manifest.get("pipelines"), "the manifest's pipelines"):
+        host = p.get("host")
+        if not isinstance(host, dict):
+            problems.append(f"pipeline {p.get('name')}: no host data")
+            continue
+        named(f"pipeline {p.get('name')}", host.get("embedding"), "host data", pathlib.Path.is_dir)
     return problems

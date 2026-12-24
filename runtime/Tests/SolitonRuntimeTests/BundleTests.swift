@@ -3,7 +3,8 @@ import Foundation
 import Testing
 
 /// The bundle reader refuses what the Python reader refuses, with its messages; the runtime refuses what the
-/// prototype does not implement; the content hash is the bundle writer's; JSON reads and dumps as Python's does.
+/// prototype does not implement; the content hash is the bundle writer's, and refuses a symbolic link as it does;
+/// no path a manifest names leaves the bundle; JSON reads and dumps as Python's does.
 
 func manifest(_ change: [String: String] = [:]) throws -> JSON {
     var fields: [String: String] = [
@@ -145,6 +146,99 @@ func theRuntimeRefusesWhatItDoesNotImplement(change: String, message: String) th
     #expect(try BundleSchema.contentHash(scratch.url) == fixture["sha256"]!.string!)
     try scratch.write("a/b", "changed")
     #expect(try BundleSchema.contentHash(scratch.url) != fixture["sha256"]!.string!)
+}
+
+/// The message of the `SolitonError` that `body` throws, or nil when it throws none.
+func refusal(_ body: () throws -> Void) -> String? {
+    do {
+        try body()
+        return nil
+    } catch let e as SolitonError {
+        return e.message
+    } catch {
+        return "\(error)"
+    }
+}
+
+/// The synthetic bundle with its content hash in its manifest, as the bundle writer leaves one.
+func hashedBundle(_ scratch: Scratch, change: (String) -> String = { $0 }) throws -> URL {
+    let url = try syntheticBundle(scratch, change: change)
+    let manifest = url.appendingPathComponent("manifest.json")
+    let text = try String(contentsOf: manifest, encoding: .utf8)
+    let hash = try BundleSchema.contentHash(url)
+    try text.replacingOccurrences(of: #""content_hash": """#, with: "\"content_hash\": \"\(hash)\"")
+        .write(to: manifest, atomically: true, encoding: .utf8)
+    return url
+}
+
+@Test func theContentHashRefusesASymbolicLink() throws {
+    // a directory behind a link was outside the hash (the walk passed it by), and a link to a file was followed
+    let scratch = try Scratch()
+    let fm = FileManager.default
+    let url = try syntheticBundle(scratch)
+    let hash = try BundleSchema.contentHash(url)
+    try scratch.write("outside/weight.bin", "weights")
+    let outside = scratch.url.appendingPathComponent("outside")
+    try fm.createDirectory(at: url.appendingPathComponent("components"), withIntermediateDirectories: true)
+    for (rel, target) in [("components/extra", outside), ("components/weight.bin", outside.appendingPathComponent("weight.bin"))] {
+        let link = url.appendingPathComponent(rel)
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        let message = refusal { _ = try BundleSchema.contentHash(url) }
+        #expect(message?.contains("\(rel) is a symbolic link; a bundle holds only directories and regular files") == true,
+                "\(message ?? "hashed")")
+        try fm.removeItem(at: link)
+    }
+    #expect(try BundleSchema.contentHash(url) == hash)
+}
+
+@Test(arguments: ["embedding", "package"], ["../outside/embedding", "host/../../outside/embedding", "ABSOLUTE", "LINKED"])
+func theReaderRefusesAManifestPathThatLeavesTheBundle(field: String, path: String) throws {
+    // only the schema's pattern kept these inside; the reader opened the table wherever the path led
+    let scratch = try Scratch()
+    let fm = FileManager.default
+    _ = try BundleManifest(url: try syntheticBundle(scratch), osVersion: "27.2")
+    let outside = scratch.url.appendingPathComponent("outside")
+    try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+    try fm.copyItem(at: scratch.url.appendingPathComponent("b.soliton/host/embedding"),
+                    to: outside.appendingPathComponent("embedding"))
+    let named = ["ABSOLUTE": outside.appendingPathComponent("embedding").path, "LINKED": "host/embedding"][path] ?? path
+    let url = try syntheticBundle(scratch) { text in
+        field == "embedding"
+            ? text.replacingOccurrences(of: #""embedding": "host/embedding""#, with: "\"embedding\": \"\(named)\"")
+            : text.replacingOccurrences(of: #""package": "components/text/sb00.mlpackage""#,
+                                        with: "\"package\": \"\(named)\"")
+    }
+    if path == "LINKED" {
+        try fm.removeItem(at: url.appendingPathComponent("host"))
+        try fm.createSymbolicLink(at: url.appendingPathComponent("host"), withDestinationURL: outside)
+    }
+    let message = refusal { _ = try BundleManifest(url: url, osVersion: "27.2") }
+    let expected = path == "LINKED" ? "which passes the symbolic link host" : "names \(named), which leaves the bundle"
+    #expect(message?.contains(expected) == true, "\(message ?? "read")")
+}
+
+@Test func aTamperedBundleIsRefusedWithTheHashCheckOn() throws {
+    let scratch = try Scratch()
+    let fm = FileManager.default
+    let url = try hashedBundle(scratch)
+    #expect(try BundleManifest(url: url, checkHash: true, osVersion: "27.2").persistent == ["kv_k[0]"])
+    let table = url.appendingPathComponent("host/embedding/embedding.safetensors")
+    let original = try Data(contentsOf: table)
+    var changed = original
+    changed[changed.count - 1] ^= 0x7f
+    try changed.write(to: table)
+    let message = refusal { _ = try BundleManifest(url: url, checkHash: true, osVersion: "27.2") }
+    #expect(message?.contains("its files do not match its content hash") == true, "\(message ?? "read")")
+    _ = try BundleManifest(url: url, osVersion: "27.2")                 // unchecked, as before: the caller's choice
+    try original.write(to: table)
+    _ = try BundleManifest(url: url, checkHash: true, osVersion: "27.2")
+    // a directory behind a symbolic link: the hash walked past it, so such a bundle opened with the check on
+    try scratch.write("outside/weight.bin", "weights")
+    try fm.createDirectory(at: url.appendingPathComponent("components"), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: url.appendingPathComponent("components/extra"),
+                              withDestinationURL: scratch.url.appendingPathComponent("outside"))
+    let linked = refusal { _ = try BundleManifest(url: url, checkHash: true, osVersion: "27.2") }
+    #expect(linked?.contains("components/extra is a symbolic link") == true, "\(linked ?? "read")")
 }
 
 @Test func jsonReadsAndDumpsAsPythonDoes() throws {

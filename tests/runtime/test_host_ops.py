@@ -1,5 +1,6 @@
 """The prototype runtime's host ops against the compiler's interpreter (ADR-034: the runtime implements each host op
-as the interpreter does), and the bundle reader's refusals (its field tables the schema's) and content hash."""
+as the interpreter does), and the bundle reader's refusals (its field tables the schema's), its content hash, and
+what it reads of a bundle on disk: nothing through a symbolic link, and no manifest path that leaves the bundle."""
 import json
 import pathlib
 import struct
@@ -175,3 +176,125 @@ def test_the_reader_hashes_as_the_writer_does(tmp_path):
                                                         "1" * 64}))
     assert bundle.content_hash(tmp_path) == writer.content_hash(tmp_path)
     assert pathlib.Path(tmp_path / "manifest.json").exists()
+
+
+def test_the_hash_refuses_a_symbolic_link_as_the_writer_does(tmp_path):
+    """A directory behind a symbolic link was outside both hashes (they walked past it), and a link to a file was
+    followed: a bundle holds directories and regular files only, and the reader's hash and the writer's refuse
+    anything else, with one message."""
+    from soliton import bundle as writer
+
+    root, outside = tmp_path / "b.soliton", tmp_path / "outside"
+    (root / "components").mkdir(parents=True)
+    outside.mkdir()
+    (outside / "weight.bin").write_bytes(b"\0\1")
+    (root / "manifest.json").write_text(json.dumps({"format": "soliton-bundle", "content_hash": ""}))
+    assert bundle.content_hash(root) == writer.content_hash(root)
+    for name, target in (("components/extra", outside), ("components/weight.bin", outside / "weight.bin")):
+        (root / name).symlink_to(target)
+        for hashed, error in ((bundle.content_hash, bundle.BundleError), (writer.content_hash, writer.BundleError)):
+            with pytest.raises(error, match=f"{name} is a symbolic link"):
+                hashed(root)
+        (root / name).unlink()
+    assert bundle.content_hash(root) == writer.content_hash(root)
+
+
+def synthetic(root, embedding="host/embedding", package="components/text/sb00.mlpackage"):
+    """A bundle without models at `root`: a manifest whose `chat` pipeline names `embedding` and whose one function
+    names `package`, an fp16 embedding table of 4 rows × 2 in host/embedding/, and the content hash of it all."""
+    table = root / "host" / "embedding"
+    table.mkdir(parents=True)
+    header = json.dumps({"e": {"dtype": "F16", "shape": [4, 2], "data_offsets": [0, 16]}}).encode()
+    (table / "embedding.safetensors").write_bytes(struct.pack("<Q", len(header)) + header +
+                                                  np.arange(8, dtype=np.float16).tobytes())
+    (table / "embedding.json").write_text(json.dumps({"format": {"kind": "fp16"}, "tensors": ["e"]}))
+    m = manifest(
+        components=[{"name": "text", "states": [], "step_programs": {}, "functions": [
+            {"package": package, "name": "decode_t16", "load": "eager", "inputs": [], "outputs": []}]}],
+        pipelines=[{"name": "chat", "driver": "autoregressive", "components": ["text"],
+                    "host": {"embedding": embedding}}], content_hash="")
+    (root / "manifest.json").write_text(json.dumps(m))
+    m["content_hash"] = bundle.content_hash(root)
+    (root / "manifest.json").write_text(json.dumps(m))
+    return root
+
+
+def outside_table(tmp_path):
+    """The embedding table of a synthetic bundle, copied beside it (tmp_path/outside/embedding)."""
+    import shutil
+
+    shutil.copytree(tmp_path / "b.soliton" / "host" / "embedding", tmp_path / "outside" / "embedding")
+    return tmp_path / "outside"
+
+
+@pytest.mark.parametrize("field", ["embedding", "package"])
+@pytest.mark.parametrize("path", ["../outside/embedding", "host/../../outside/embedding", "ABSOLUTE", "LINKED"])
+def test_the_reader_refuses_a_manifest_path_that_leaves_the_bundle(tmp_path, field, path):
+    """A pipeline's host data and a function's package must stay inside the bundle: an absolute path, a `..` and a
+    symbolic link on the way are refused when the bundle is read (only the schema's pattern said so before, and the
+    prototype read `../outside/embedding` from outside)."""
+    root = synthetic(tmp_path / "b.soliton")
+    assert bundle.Bundle(root, check_hash=True, os_version="27.2").manifest["content_hash"]
+    outside = outside_table(tmp_path)
+    if path == "LINKED":
+        import shutil
+
+        shutil.rmtree(root / "host")
+        (root / "host").symlink_to(outside)
+    named = {"ABSOLUTE": str(outside / "embedding"), "LINKED": "host/embedding"}.get(path, path)
+    m = json.loads((root / "manifest.json").read_text())
+    if field == "embedding":
+        m["pipelines"][0]["host"]["embedding"] = named
+    else:
+        m["components"][0]["functions"][0]["package"] = named
+    (root / "manifest.json").write_text(json.dumps(m))
+    message = "passes the symbolic link host" if path == "LINKED" else "which leaves the bundle"
+    with pytest.raises(bundle.BundleError, match=message):
+        bundle.Bundle(root, os_version="27.2")
+
+
+def test_the_prototype_reads_no_table_outside_the_bundle(tmp_path, monkeypatch):
+    """The prototype runtime opened the embedding table wherever the manifest's path led; it is refused now, and a
+    function's compiled model is found only inside the bundle."""
+    monkeypatch.setattr(bundle.platform, "mac_ver", lambda: ("27.2", ("", "", ""), "arm64"))
+    root = synthetic(tmp_path / "b.soliton")
+    runtime = prototype.Runtime(root, "cpu_only")
+    assert runtime.table.tensors["e"].shape == (4, 2)
+    outside_table(tmp_path)
+    m = json.loads((root / "manifest.json").read_text())
+    m["pipelines"][0]["host"]["embedding"] = "../outside/embedding"
+    (root / "manifest.json").write_text(json.dumps(m))
+    with pytest.raises(bundle.BundleError, match="pipeline chat names ../outside/embedding, which leaves the bundle"):
+        prototype.Runtime(root, "cpu_only")
+    with pytest.raises(bundle.BundleError, match="leaves the bundle"):
+        runtime.bundle.inside("components/text/../../../outside/compiled/sb00.mlmodelc", "function sb00.decode_t16")
+
+
+def test_a_tampered_bundle_is_refused_with_the_hash_check_on(tmp_path):
+    """With `check_hash`, the reader opens a bundle whose files are the ones its hash names, and refuses one with a
+    changed file, an added file, or a directory behind a symbolic link (which the hash used to walk past, so such a
+    bundle opened)."""
+    root = synthetic(tmp_path / "b.soliton")
+    table = root / "host" / "embedding" / "embedding.safetensors"
+    original = table.read_bytes()
+
+    def opened():
+        return bundle.Bundle(root, check_hash=True, os_version="27.2")
+
+    assert opened().component("text")["name"] == "text"
+    table.write_bytes(original[:-1] + b"\x7f")
+    with pytest.raises(bundle.BundleError, match="its files do not match its content hash"):
+        opened()
+    assert bundle.Bundle(root, os_version="27.2")               # unchecked, as before: the caller's choice
+    table.write_bytes(original)
+    assert opened()
+    (root / "host" / "added.bin").write_bytes(b"\0")
+    with pytest.raises(bundle.BundleError, match="its files do not match its content hash"):
+        opened()
+    (root / "host" / "added.bin").unlink()
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "weight.bin").write_bytes(b"\0")
+    (root / "components").mkdir()
+    (root / "components" / "extra").symlink_to(tmp_path / "outside")
+    with pytest.raises(bundle.BundleError, match="components/extra is a symbolic link"):
+        opened()
