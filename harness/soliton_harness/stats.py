@@ -6,9 +6,14 @@ mean decode tok/s). A is the baseline and B the candidate, and ratio = mean(B) /
     noise   = max(se_ratio, relative_noise_floor * ratio)      se_ratio by the delta method
     better  : the gain exceeds 2 * noise and Welch's test rejects equality at alpha
     worse   : the same in the other direction
-    within_noise : |ratio - 1| <= 2 * noise
-    inconclusive : fewer than MIN_RUNS runs on a side, or a difference beyond the noise that the test
-                   does not confirm (collect more runs)
+    within_noise : |ratio - 1| <= 2 * noise, and the noise is the floor (se_ratio <= relative_noise_floor * ratio)
+    inconclusive : fewer than MIN_RUNS runs on a side; a difference beyond the noise that the test does not
+                   confirm; or a difference within 2 * noise where the noise is the standard error, above the
+                   floor: the runs are then too spread to tell a difference from none (collect more runs)
+
+`within_noise` says that the two are alike to within the metric's noise floor, so it needs runs that are as
+steady as the floor says: [100, 50, 150] against [200, 100, 300] is a ratio of 2.0 that its own spread hides,
+and is `inconclusive`, never `within_noise`.
 
 For a metric to minimize (latency, energy), a ratio below 1 is the gain.
 
@@ -110,6 +115,28 @@ def welch(a, b):
     return float(t), float(df), t_two_sided(t, df)
 
 
+def judge(ratio, se, floor, p, direction, alpha, test):
+    """The verdict rule of compare and compare_paired: (verdict, noise, reason) for a ratio with standard error `se`,
+    the metric's noise floor at that ratio `floor` and the test's p-value `p`. A difference within twice the noise is
+    `within_noise` only when the floor is that noise; when the standard error is, the runs hide differences the floor
+    would show, and the verdict is `inconclusive`."""
+    noise = max(se, floor)
+    gap = abs(ratio - 1.0)
+    gain = ratio - 1.0 if direction == "maximize" else 1.0 - ratio
+    if gap > 2.0 * noise:
+        if p < alpha:
+            return ("better" if gain > 0 else "worse", noise,
+                    f"|ratio - 1| = {gap:.4g} > 2 x noise = {2.0 * noise:.4g}, {test} p = {p:.3g}")
+        return ("inconclusive", noise,
+                f"difference beyond 2 x noise but {test} p = {p:.3g} >= {alpha}; collect more runs")
+    if se > floor:
+        return ("inconclusive", noise,
+                f"|ratio - 1| = {gap:.4g} <= 2 x standard error = {2.0 * se:.4g}, and the standard error is above "
+                f"the noise floor {floor:.4g}: the runs are too spread to tell a difference from none; collect more "
+                "runs")
+    return "within_noise", noise, f"|ratio - 1| = {gap:.4g} <= 2 x noise = {2.0 * noise:.4g}"
+
+
 def compare(baseline, candidate, *, direction, relative_noise_floor, alpha=ALPHA, min_runs=MIN_RUNS):
     """Judge `candidate` against `baseline`, each a list of per-run statistics of one metric."""
     if direction not in DIRECTIONS:
@@ -122,17 +149,8 @@ def compare(baseline, candidate, *, direction, relative_noise_floor, alpha=ALPHA
         return Comparison("inconclusive", ratio, math.inf, math.inf, math.nan, math.nan, math.nan, a.size, b.size,
                           f"fewer than {max(min_runs, 2)} runs on a side")
     ratio, se = ratio_and_se(a, b)
-    noise = max(se, relative_noise_floor * ratio)
     t, df, p = welch(a, b)
-    gain = ratio - 1.0 if direction == "maximize" else 1.0 - ratio
-    if abs(ratio - 1.0) <= 2.0 * noise:
-        verdict, reason = "within_noise", f"|ratio - 1| = {abs(ratio - 1.0):.4g} <= 2 x noise = {2.0 * noise:.4g}"
-    elif p < alpha:
-        verdict = "better" if gain > 0 else "worse"
-        reason = f"|ratio - 1| = {abs(ratio - 1.0):.4g} > 2 x noise = {2.0 * noise:.4g}, Welch p = {p:.3g}"
-    else:
-        verdict = "inconclusive"
-        reason = f"difference beyond 2 x noise but Welch p = {p:.3g} >= {alpha}; collect more runs"
+    verdict, noise, reason = judge(ratio, se, relative_noise_floor * ratio, p, direction, alpha, "Welch")
     return Comparison(verdict, ratio, se, noise, t, df, p, a.size, b.size, reason)
 
 
@@ -164,17 +182,8 @@ def compare_paired(baseline, candidate, *, direction, relative_noise_floor, alph
         return Comparison("inconclusive", ratio, math.inf, math.inf, math.nan, math.nan, math.nan, a.size, b.size,
                           f"fewer than {max(min_runs, 2)} pairs")
     se = ratio * float(d.std(ddof=1)) / math.sqrt(d.size)
-    noise = max(se, relative_noise_floor * ratio)
     t, df, p = paired_t(d)
-    gain = ratio - 1.0 if direction == "maximize" else 1.0 - ratio
-    if abs(ratio - 1.0) <= 2.0 * noise:
-        verdict, reason = "within_noise", f"|ratio - 1| = {abs(ratio - 1.0):.4g} <= 2 x noise = {2.0 * noise:.4g}"
-    elif p < alpha:
-        verdict = "better" if gain > 0 else "worse"
-        reason = f"|ratio - 1| = {abs(ratio - 1.0):.4g} > 2 x noise = {2.0 * noise:.4g}, paired t p = {p:.3g}"
-    else:
-        verdict = "inconclusive"
-        reason = f"difference beyond 2 x noise but paired t p = {p:.3g} >= {alpha}; collect more runs"
+    verdict, noise, reason = judge(ratio, se, relative_noise_floor * ratio, p, direction, alpha, "paired t")
     return Comparison(verdict, ratio, se, noise, t, df, p, a.size, b.size, reason)
 
 
@@ -205,24 +214,40 @@ def noise_floor(values):
     return float(a.std(ddof=1) / a.mean())
 
 
-def bootstrap_ci(values, statistic=np.mean, level=0.95, resamples=10_000, seed=0):
-    """Percentile bootstrap interval of `statistic` over runs (runs are resampled, never tokens).
+def t_critical(level, df):
+    """The two-sided critical value of Student's t: the t with P(|T| <= t) = `level` at `df` degrees of freedom."""
+    if not (0.0 < level < 1.0 and df > 0):
+        raise ValueError("a critical value needs a level in (0, 1) and positive degrees of freedom")
+    low, high = 0.0, 1.0
+    while t_two_sided(high, df) > 1.0 - level:
+        low, high = high, high * 2.0
+    for _ in range(200):
+        mid = (low + high) / 2.0
+        if t_two_sided(mid, df) > 1.0 - level:
+            low = mid
+        else:
+            high = mid
+    return high
 
-    `statistic` takes an array and `axis`, for example np.mean or functools.partial(np.percentile, q=90).
-    """
-    a = np.asarray(values, dtype=float)
-    if a.ndim != 1 or a.size == 0 or not np.all(np.isfinite(a)):
-        raise ValueError("expected a non-empty list of finite values")
-    rng = np.random.default_rng(seed)
-    estimates = statistic(a[rng.integers(0, a.size, size=(resamples, a.size))], axis=1)
-    low, high = np.quantile(estimates, [(1.0 - level) / 2.0, (1.0 + level) / 2.0])
-    return float(low), float(high)
+
+def t_interval(values, level=0.95):
+    """Student's t interval of the mean over runs, mean +- t(level, n - 1) * sd / sqrt(n), as (low, high); None on
+    fewer than MIN_RUNS runs, whose spread says too little for an interval (one run has none at all). It covers the
+    mean of normal runs at `level` at any n; a percentile bootstrap over 3 runs covers it about 75% of the time."""
+    a = runs(values, "runs")
+    if a.size < MIN_RUNS:
+        return None
+    half = t_critical(level, a.size - 1) * float(a.std(ddof=1)) / math.sqrt(a.size)
+    return float(a.mean() - half), float(a.mean() + half)
 
 
-def summarize(values, level=0.95, seed=0):
-    """The aggregate fields of a `result` record for one metric at one operating point."""
+def summarize(values, level=0.95):
+    """The aggregate fields of a `result` record for one metric at one operating point; `ci` is the t interval of the
+    mean over runs (t_interval), and is left out on fewer than MIN_RUNS runs."""
     a = runs(values, "runs")
     p50, p90, p99 = np.percentile(a, [50, 90, 99])
-    low, high = bootstrap_ci(a, level=level, seed=seed)
-    return {"n_runs": int(a.size), "mean": float(a.mean()), "p50": float(p50), "p90": float(p90),
-            "p99": float(p99), "ci": {"low": low, "high": high, "level": level}}
+    out = {"n_runs": int(a.size), "mean": float(a.mean()), "p50": float(p50), "p90": float(p90), "p99": float(p99)}
+    interval = t_interval(a, level)
+    if interval is not None:
+        out["ci"] = {"low": interval[0], "high": interval[1], "level": level, "method": "student_t"}
+    return out

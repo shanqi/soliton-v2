@@ -3,6 +3,7 @@
   "format_version": 1,
   "command": "refs",
   "bundle_hash": "sha256:1e6ed65d77d6364eeaed5a745ba5c4985ae2b700dd85d7cf7f027bdf294a33fc",
+  "fidelity_mode": "exact",
   "harness": "0.0.0",
   "reference": {
     "checkpoint": "mlx-community/Qwen3.8-27B-4bit",

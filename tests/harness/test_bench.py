@@ -201,9 +201,12 @@ def test_success_bars_are_declared_in_the_plan_and_judged(tmp_path):
                                        {"workload": "W1-short", "metric": "ttft_ms", "minimum_ratio": 1.0}]
     decode = results[("soliton/coreml/ne", "decode_tok_s")]["comparison"]
     assert decode["ratio"] == pytest.approx(10 / 16, rel=0.02) and decode["verdict"] == "worse"
-    assert decode["success_bar"] == {"minimum_ratio": 0.55, "met": True}
+    # a floor below 1: the candidate is worse than the baseline and still shown to be past 0.55 of it
+    assert decode["success_bar"] == {"minimum_ratio": 0.55, "met": True, "verdict": "better"}
     ttft = results[("soliton/coreml/ne", "ttft_ms")]["comparison"]
-    assert ttft["success_bar"]["met"] is True  # equal TTFTs: a gain of 1.0 meets 1.0
+    # equal TTFTs: a point gain of 1.0 reaches 1.0, but nothing shows a gain, so the bar is not met
+    assert ttft["verdict"] == "within_noise"
+    assert ttft["success_bar"] == {"minimum_ratio": 1.0, "met": False, "verdict": "within_noise"}
     assert "success_bar" not in results[("soliton/coreml/ne", "itl_p50_ms")]["comparison"]
 
 
@@ -780,7 +783,8 @@ def test_results_are_never_written_twice(tmp_path):
     with store.Store(tmp_path / "other").create_run(
             bench.hello([mlx_arm(tmp_path)], FINGERPRINT, "scored", False),
             bench.plan([mlx_arm(tmp_path)], [workloads.WORKLOADS["W1-short"]], 1, 0)) as other:
-        assert bench.write_results(other, [mlx_arm(tmp_path)], cells, {}, workloads.METRICS, skip=skip) == []
+        assert bench.write_results(other, [mlx_arm(tmp_path)], cells, {}, workloads.METRICS, {}, "scored",
+                                   skip=skip) == []
     assert count > 0
 
 
@@ -1203,8 +1207,8 @@ def comparisons(recs, metric):
 def test_a_w8_run_lost_on_one_side_never_compares_one_set_of_prompts_with_another(tmp_path):
     """An A/A W8 bench whose candidate loses its run on the longest of its four code-copy prompts: the comparison
     pairs the three prompts both arms measured, so the ratio stays 1 and a bar of 1.01 stays missed; pooled, the lost
-    prompt would have moved the ratio and met the bar. With fewer than three pairs a comparison is inconclusive and
-    judges no bar."""
+    prompt would have moved the ratio and met the bar. The comparison that lost a run says so and is inconclusive.
+    With fewer than three pairs a comparison judges no bar."""
     arms = [ne_arm(tmp_path, label="soliton/coreml/ne", role="baseline"),
             ne_arm(tmp_path, label="soliton/coreml/ne#2", role="candidate")]
     content = bench.content_prompts_for(arms, "content-v1", Render())
@@ -1220,8 +1224,13 @@ def test_a_w8_run_lost_on_one_side_never_compares_one_set_of_prompts_with_anothe
     recs, _ = results_of(run)
     decode = comparisons(recs, "decode_tok_s")
     assert decode["code_copy"]["pairs"] == 3 and {decode[t]["pairs"] for t in ("prose", "chat", "random")} == {4}
-    assert all(c["ratio"] == pytest.approx(1.0) and c["verdict"] == "within_noise" for c in decode.values())
-    assert decode["code_copy"]["success_bar"] == {"minimum_ratio": 1.01, "met": False}
+    assert all(c["ratio"] == pytest.approx(1.0) for c in decode.values())
+    assert {t: c["verdict"] for t, c in decode.items()} == {
+        "code_copy": "inconclusive", "prose": "within_noise", "chat": "within_noise", "random": "within_noise"}
+    assert decode["code_copy"]["lost_runs"] == {"baseline": 0, "candidate": 1}
+    assert decode["prose"]["lost_runs"] == {"baseline": 0, "candidate": 0}
+    assert decode["code_copy"]["success_bar"] == {"minimum_ratio": 1.01, "met": False, "verdict": "inconclusive"}
+    assert decode["prose"]["success_bar"] == {"minimum_ratio": 1.01, "met": False, "verdict": "within_noise"}
     assert comparisons(recs, "prefill_tok_s")["code_copy"]["ratio"] == pytest.approx(1.0)
     own = [r for r in recs if r["kind"] == "result" and r["metric"] == "decode_tok_s"
            and r["operating_point"]["content_type"] == "code_copy"]
@@ -1239,7 +1248,8 @@ def test_a_w8_run_lost_on_one_side_never_compares_one_set_of_prompts_with_anothe
 
 def test_a_w8_shift_on_every_prompt_is_found_though_the_prompts_spread_far_more(tmp_path):
     """A candidate 8% slower on every prompt, prompts whose steps differ by up to 4x: the paired comparison finds it
-    worse on every content type, where an unpaired test of the same runs would call it within the noise."""
+    worse on every content type, where an unpaired test of the same runs cannot tell (the spread between prompts
+    is its standard error)."""
     engines = FakeEngines(prompt_step(slower=1.08), noise=0.01)
     run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], engines, workload="W8", runs=12,
                        render=Render())
@@ -1254,4 +1264,292 @@ def test_a_w8_shift_on_every_prompt_is_found_though_the_prompts_spread_far_more(
         values.setdefault(r["arm"], []).append(workloads.trial_metrics(r["token_times_ns"], 1)["decode_tok_s"])
     unpaired = stats.compare(values["mlx/gpu"], values["soliton/coreml/ne"], direction="maximize",
                              relative_noise_floor=workloads.NOISE_FLOORS["decode_tok_s"])
-    assert unpaired.verdict == "within_noise"
+    assert unpaired.verdict == "inconclusive"
+
+
+# ------------------------------------------------------------------------------------------- the judge fails closed
+
+
+def aa_arms(tmp_path):
+    return [ne_arm(tmp_path, "soliton/coreml/ne", "baseline"), ne_arm(tmp_path, "soliton/coreml/ne#2")]
+
+
+def shifted_arms(tmp_path):
+    """An A/B of one engine whose candidate runs are the ones with --kv host (as the 10% shift test's are)."""
+    base = ne_arm(tmp_path, "soliton/coreml/ne", "baseline")
+    return [base, bench.bundle_arm("soliton/coreml/ne", base.bundle, "fake.soliton", "soliton/coreml/ne#2",
+                                   "candidate", kv_buffers="host")]
+
+
+def faster_candidate(argv):
+    return 220.0 / (1.3 if arg(argv, "--kv") == "host" else 1.0)
+
+
+def candidate_calls(plan, count):
+    """The call numbers of the candidate's first `count` runs (a call is a plan entry when none is skipped)."""
+    return [e["index"] for e in plan["entries"] if e["arm"] == "soliton/coreml/ne#2"][:count]
+
+
+def test_identical_engines_never_meet_a_bar(tmp_path):
+    """A/A: one engine as both arms, 10% run-to-run noise, 3 runs a side, a declared bar of 1.05 on decode
+    throughput, 40 benches. The point ratio passes 1.05 in about a quarter of them; none shows a gain, so none meets
+    the bar, and a bar is met only under the verdict `better`."""
+    met = past = 0
+    for seed in range(40):
+        run, _ = run_bench(tmp_path / str(seed), aa_arms(tmp_path),
+                           FakeEngines(lambda argv: 220.0, noise=0.10, seed=seed),
+                           success_bars=[("W1-short", "decode_tok_s", 1.05)])
+        _, results = results_of(run)
+        c = results[("soliton/coreml/ne#2", "decode_tok_s")]["comparison"]
+        past += c["ratio"] >= 1.05
+        met += c["success_bar"]["met"]
+        assert not c["success_bar"]["met"] or c["verdict"] == "better"
+        assert c["lost_runs"] == {"baseline": 0, "candidate": 0}
+    assert past >= 5       # the trap is there: the point ratio alone would have met the bar
+    assert met == 0
+
+
+def test_a_bar_is_met_only_past_the_noise(tmp_path):
+    """A candidate 30% faster, 1% noise: better, and bars of 1.1 and of 0.5 are met; a bar of 1.29, which the point
+    ratio reaches but only within the noise, is not."""
+    outcomes = {}
+    for bar in (0.5, 1.1, 1.29, 1.5):
+        run, _ = run_bench(tmp_path / str(bar), shifted_arms(tmp_path), FakeEngines(faster_candidate, seed=3),
+                           success_bars=[("W1-short", "decode_tok_s", bar)])
+        c = results_of(run)[1][("soliton/coreml/ne#2", "decode_tok_s")]["comparison"]
+        assert c["verdict"] == "better" and c["ratio"] == pytest.approx(1.3, rel=0.02)
+        outcomes[bar] = (c["success_bar"]["met"], c["success_bar"]["verdict"], c["ratio"] >= bar)
+    assert outcomes == {0.5: (True, "better", True), 1.1: (True, "better", True),
+                        1.29: (False, "within_noise", True), 1.5: (False, "worse", False)}
+
+
+def test_a_bar_on_a_metric_to_minimize_is_judged_on_the_inverted_ratio(tmp_path):
+    """Inter-token latency 30% lower: its gain is 1 / ratio, so a bar of 1.1 is met and one of 1.5 is not."""
+    for bar, met in ((1.1, True), (1.5, False)):
+        run, _ = run_bench(tmp_path / str(bar), shifted_arms(tmp_path), FakeEngines(faster_candidate, seed=3),
+                           success_bars=[("W1-short", "itl_p50_ms", bar)])
+        c = results_of(run)[1][("soliton/coreml/ne#2", "itl_p50_ms")]["comparison"]
+        assert c["ratio"] == pytest.approx(1 / 1.3, rel=0.02) and c["success_bar"]["met"] is met
+
+
+class TimeOuts(FakeEngines):
+    """Fake engines whose calls in `fail` time out."""
+
+    def __call__(self, argv, log_path, timeout_s, guard):
+        if len(self.calls) in self.fail:
+            self.calls.append(argv)
+            raise subprocess.TimeoutExpired(argv, timeout_s)
+        return super().__call__(argv, log_path, timeout_s, guard)
+
+
+def test_a_comparison_that_lost_runs_is_inconclusive_and_meets_no_bar(tmp_path):
+    """Two of the candidate's five runs time out: its three survivors alone would be `better` with the bar met, but
+    they are not the planned sample. The comparison counts the lost runs, is inconclusive and meets no bar; the
+    summary says so."""
+    arms = shifted_arms(tmp_path)
+    plan = bench.plan(arms, [workloads.WORKLOADS["W1-short"]], 5, 0)
+    lost = candidate_calls(plan, 2)
+    run, written = run_bench(tmp_path, arms, TimeOuts(faster_candidate, seed=3, fail=lost), runs=5,
+                             success_bars=[("W1-short", "decode_tok_s", 1.1)])
+    recs, results = results_of(run)
+    assert [(e["plan_index"], e["error"]) for e in recs if e["kind"] == "error"] == [(i, "timeout") for i in lost]
+    decode = results[("soliton/coreml/ne#2", "decode_tok_s")]
+    c = decode["comparison"]
+    assert decode["n_runs"] == 3 and c["ratio"] == pytest.approx(1.3, rel=0.02)
+    assert c["lost_runs"] == {"baseline": 0, "candidate": 2} and c["verdict"] == "inconclusive"
+    assert c["success_bar"] == {"minimum_ratio": 1.1, "met": False, "verdict": "inconclusive"}
+    assert {r["comparison"]["verdict"] for (a, m), r in results.items() if "comparison" in r} == {"inconclusive"}
+    assert run.unmeasured == []       # every arm still measured something
+    line = next(x for x in bench.summary(arms, written).splitlines() if "#2 W1-short 512/128: decode_tok_s" in x)
+    assert "inconclusive (planned runs lost: 2 of soliton/coreml/ne#2, 0 of soliton/coreml/ne)" in line
+    assert "bar 1.1 not met (inconclusive against the bar)" in line
+    # the survivors alone are what a comparison without the count would have judged: better, and past the bar
+    values = {}
+    for r in (r for r in recs if r["kind"] == "sample" and not r["warmup"]):
+        values.setdefault((r["arm"], r["plan_index"]), []).append(
+            workloads.trial_metrics(r["token_times_ns"], 512)["decode_tok_s"])
+    per_run = {arm: [statistics.fmean(v) for (a, _), v in values.items() if a == arm] for arm in ("soliton/coreml/ne",
+                                                                                                 "soliton/coreml/ne#2")}
+    survivors = stats.compare(per_run["soliton/coreml/ne"], per_run["soliton/coreml/ne#2"], direction="maximize",
+                              relative_noise_floor=workloads.NOISE_FLOORS["decode_tok_s"])
+    assert survivors.verdict == "better" and survivors.n_candidate == 3 and survivors.ratio >= 1.1
+
+
+def test_a_baseline_that_lost_a_run_makes_the_comparison_inconclusive_too(tmp_path):
+    arms = shifted_arms(tmp_path)
+    plan = bench.plan(arms, [workloads.WORKLOADS["W1-short"]], 4, 0)
+    first_baseline = next(e["index"] for e in plan["entries"] if e["arm"] == "soliton/coreml/ne")
+    run, _ = run_bench(tmp_path, arms, FakeEngines(faster_candidate, seed=3, fail={first_baseline}), runs=4)
+    c = results_of(run)[1][("soliton/coreml/ne#2", "decode_tok_s")]["comparison"]
+    assert c["lost_runs"] == {"baseline": 1, "candidate": 0} and c["verdict"] == "inconclusive"
+
+
+def test_an_arm_that_lost_every_run_is_marked_for_the_exit_status(tmp_path, monkeypatch):
+    """Every run of the candidate fails: there is no comparison, the run names the arm (`unmeasured`), and `soliton
+    bench` exits with 4, not 0."""
+    arms = shifted_arms(tmp_path)
+    plan = bench.plan(arms, [workloads.WORKLOADS["W1-short"]], 3, 0)
+    run, _ = run_bench(tmp_path / "direct", arms, FakeEngines(faster_candidate, fail=candidate_calls(plan, 3)))
+    recs, results = results_of(run)
+    assert not any(a == "soliton/coreml/ne#2" for a, _ in results)
+    assert not any("comparison" in r for r in results.values())
+    assert run.unmeasured == ["soliton/coreml/ne#2 at W1-short 512/128"]
+    fine, _ = run_bench(tmp_path / "fine", arms, FakeEngines(faster_candidate))
+    assert fine.unmeasured == []
+
+    printed = []
+    monkeypatch.setattr("builtins.print", lambda *a, **k: printed.append(" ".join(str(x) for x in a)))
+    monkeypatch.setattr(bench, "MemoryGuard", lambda: None)
+    for name, fail, status in (("lost", candidate_calls(plan, 3), 4), ("kept", [], 0)):
+        settings = {"runs": 3, "runner": FakeEngines(faster_candidate, fail=fail), "fingerprint": FINGERPRINT,
+                    "environment": lambda: dict(ENV), "sleep": lambda s: None, "log": lambda line: None}
+        monkeypatch.setattr(bench, "bench_inputs", lambda a, settings=settings: (arms, ["W1-short"], settings, []))
+        assert bench.bench_command(args(store=tmp_path / name)) == status
+    assert any(line.startswith("error: no run gave a measurement for soliton/coreml/ne#2 at W1-short 512/128")
+               for line in printed)
+
+
+def hot_after(readings, state="serious"):
+    """An environment whose thermal state is nominal for its first `readings` readings and `state` from then on (the
+    first call of a bench only checks the driver's build)."""
+    calls = {"n": 0}
+
+    def environment():
+        calls["n"] += 1
+        return {**ENV, "thermal_state": "nominal" if calls["n"] <= readings else state}
+    return environment
+
+
+def test_a_run_the_thermal_gate_refuses_is_not_measured(tmp_path):
+    """The machine stays above the gate: after the gate's longest wait each run is an error record, no engine starts,
+    there is no sample and no result, and every arm is unmeasured."""
+    engines, slept = FakeEngines(lambda argv: 10.0), []
+    run, written = run_bench(tmp_path, aa_arms(tmp_path), engines, runs=2, thermal_gate="fair",
+                             environment=hot_after(1), sleep=slept.append)
+    recs, results = results_of(run)
+    errors = [r for r in recs if r["kind"] == "error"]
+    assert [(e["plan_index"], e["error"]) for e in errors] == [(i, "requirement_not_met") for i in range(4)]
+    assert "still serious, above the gate fair" in errors[0]["message"] and "not measured" in errors[0]["message"]
+    assert engines.calls == [] and written == [] and results == {}
+    assert not any(r["kind"] == "sample" for r in recs)
+    assert sum(s for s in slept if s == 15) >= 4 * bench.THERMAL_WAIT_S     # it waited the gate's time out, each run
+    assert len(run.unmeasured) == 2
+
+
+def test_a_run_lost_to_the_thermal_gate_makes_its_comparison_inconclusive(tmp_path):
+    """The machine goes above the gate before the last run only (the candidate's, 6 readings in): five runs are
+    measured, and the comparison, which lost one, is inconclusive. Without a gate the same machine is measured."""
+    arms = shifted_arms(tmp_path)
+    readings = 1 + 2 * 5        # the build check, then two readings (before and after) for each of five runs
+    run, _ = run_bench(tmp_path / "gated", arms, FakeEngines(faster_candidate, seed=3), thermal_gate="fair",
+                       environment=hot_after(readings))
+    recs, results = results_of(run)
+    assert [(e["plan_index"], e["error"]) for e in recs if e["kind"] == "error"] == [(5, "requirement_not_met")]
+    c = results[("soliton/coreml/ne#2", "decode_tok_s")]["comparison"]
+    assert c["lost_runs"] == {"baseline": 0, "candidate": 1} and c["verdict"] == "inconclusive"
+    assert {s["plan_index"] for s in recs if s["kind"] == "sample"} == {0, 1, 2, 3, 4}
+    run, _ = run_bench(tmp_path / "ungated", arms, FakeEngines(faster_candidate, seed=3),
+                       environment=hot_after(readings))
+    assert results_of(run)[1][("soliton/coreml/ne#2", "decode_tok_s")]["comparison"]["verdict"] == "better"
+    assert bench.above_gate("serious", "fair") and not bench.above_gate("fair", "fair")
+    assert not bench.above_gate("critical", None)
+
+
+def test_every_result_names_its_runs_kind(tmp_path):
+    """A --diagnostic bench's results and summary lines say diagnostic; a scored bench's say scored."""
+    arms = aa_arms(tmp_path)
+    run, written = run_bench(tmp_path / "d", arms, FakeEngines(lambda argv: 10.0), run_kind="diagnostic")
+    recs, results = results_of(run)
+    assert results and {r["run_kind"] for r in results.values()} == {"diagnostic"}
+    lines = [x for x in bench.summary(arms, written).splitlines() if not x.startswith("placement of")]
+    assert lines and all(x.startswith("[diagnostic] soliton/coreml/ne") for x in lines)
+    run, written = run_bench(tmp_path / "s", arms, FakeEngines(lambda argv: 10.0))
+    assert {r["run_kind"] for r in results_of(run)[1].values()} == {"scored"}
+    assert "[diagnostic]" not in bench.summary(arms, written)
+
+
+def test_an_energy_result_is_diagnostic_in_a_scored_bench(tmp_path):
+    """Energy runs have powermetrics beside them and are diagnostic: their result says so whatever the bench's kind,
+    and counts its lost runs against the plan's energy runs."""
+    arms = aa_arms(tmp_path)
+    point = bench.point_key({"prompt_tokens": 512, "generate_tokens": 128})
+    cells = {(a.label, "W1-short", point): [{"decode_tok_s": 4.5, "load_ms": 7.0}] * 3 + [{"energy_per_token_mj": e}
+                                                                                         for e in energies]
+             for a, energies in zip(arms, ([50.0, 50.5, 49.5], [50.2, 49.8]), strict=True)}
+    planned = {(a.label, "W1-short", point, energy_run): 3 for a in arms for energy_run in (False, True)}
+    with store.Store(tmp_path / "results").create_run(
+            bench.hello(arms, FINGERPRINT, "scored", True),
+            bench.plan(arms, [workloads.WORKLOADS["W1-short"]], 3, 0, energy_runs=True)) as run:
+        written = bench.write_results(run, arms, cells, {}, bench.metric_list(True), planned, "scored")
+    kinds = {(r["arm"], r["metric"]): r["run_kind"] for r in written}
+    assert kinds[("soliton/coreml/ne", "energy_per_token_mj")] == "diagnostic"
+    assert kinds[("soliton/coreml/ne", "decode_tok_s")] == "scored"
+    by = {(r["arm"], r["metric"]): r for r in written}
+    energy_comparison = by[("soliton/coreml/ne#2", "energy_per_token_mj")]["comparison"]
+    assert energy_comparison["lost_runs"] == {"baseline": 0, "candidate": 1}
+    assert energy_comparison["verdict"] == "inconclusive"
+    assert by[("soliton/coreml/ne#2", "decode_tok_s")]["comparison"]["lost_runs"] == {"baseline": 0, "candidate": 0}
+    assert "ci" not in by[("soliton/coreml/ne#2", "energy_per_token_mj")]      # two runs: no interval
+    line = next(x for x in bench.summary(arms, written).splitlines() if "#2 W1-short 512/128: energy" in x)
+    assert line.startswith("[diagnostic] ") and "no interval on fewer than 3 runs, 2 runs" in line
+
+
+def short_output(change):
+    """Fake engines (10 ms steps) whose first run's output `change` alters before the bench reads it."""
+    engines = FakeEngines(lambda argv: 10.0)
+
+    def runner(argv, log_path, timeout_s, guard):
+        result = engines(argv, log_path, timeout_s, guard)
+        if len(engines.calls) == 1:
+            change(result)
+        return result
+    return runner
+
+
+def five_tokens(result):
+    for trial in result["trials"]:
+        trial["token_times_ns"] = trial["token_times_ns"][:5]
+
+
+def one_measured_trial(result):
+    result["trials"] = result["trials"][:2]
+
+
+def no_warm_up(result):
+    result["trials"][0]["warmup"] = False
+
+
+def another_prompt(result):
+    result["prompt_tokens"] = 64
+
+
+@pytest.mark.parametrize("change, message", [
+    (five_tokens, "trial 0 generated 5 tokens, not the plan's 128"),
+    (one_measured_trial, "the engine ran 1 warm-up and 1 measured trials, not the plan's 1 and then 3"),
+    (no_warm_up, "the engine ran 0 warm-up and 4 measured trials, not the plan's 1 and then 3"),
+    (another_prompt, "the engine reports prompt_tokens 64, not the plan's 512"),
+])
+def test_a_run_that_is_not_the_plans_is_an_error_and_is_not_scored(tmp_path, change, message):
+    """An engine that returns fewer tokens or trials than the plan asked for (or says it ran another prompt length)
+    measured another operating point: the run's samples are kept, it gives no statistic, and it is a lost run."""
+    run, _ = run_bench(tmp_path, [mlx_arm(tmp_path), ne_arm(tmp_path)], short_output(change))
+    recs, results = results_of(run)
+    errors = [r for r in recs if r["kind"] == "error"]
+    assert [(e["plan_index"], e["error"], e["message"]) for e in errors] == [
+        (0, "runtime_error", "the run's statistics: " + message)]
+    assert any(r["kind"] == "sample" and r["plan_index"] == 0 for r in recs)       # every sample is kept
+    assert results[("mlx/gpu", "decode_tok_s")]["n_runs"] == 2
+    c = results[("soliton/coreml/ne", "decode_tok_s")]["comparison"]
+    assert c["lost_runs"] == {"baseline": 1, "candidate": 0} and c["verdict"] == "inconclusive"
+
+
+def test_a_result_on_two_runs_has_no_interval(tmp_path):
+    arms = [mlx_arm(tmp_path), ne_arm(tmp_path)]
+    run, written = run_bench(tmp_path, arms, FakeEngines(lambda argv: 10.0), runs=2)
+    _, results = results_of(run)
+    assert results and not any("ci" in r for r in results.values())
+    assert "(no interval on fewer than 3 runs, 2 runs)" in bench.summary(arms, written)
+    run, written = run_bench(tmp_path / "three", arms, FakeEngines(lambda argv: 10.0), runs=3)
+    decode = results_of(run)[1][("mlx/gpu", "decode_tok_s")]
+    assert decode["ci"]["method"] == "student_t" and decode["ci"]["low"] <= decode["mean"] <= decode["ci"]["high"]
+    assert "(95% CI " in bench.summary(arms, written)

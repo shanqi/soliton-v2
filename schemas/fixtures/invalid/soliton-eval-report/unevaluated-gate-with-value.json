@@ -1,0 +1,103 @@
+{
+  "format": "soliton-eval-report",
+  "format_version": 1,
+  "command": "parity",
+  "bundle_hash": "sha256:1e6ed65d77d6364eeaed5a745ba5c4985ae2b700dd85d7cf7f027bdf294a33fc",
+  "fidelity_mode": "exact",
+  "harness": "0.0.0",
+  "reference": {
+    "checkpoint": "mlx-community/Qwen3.8-27B-4bit",
+    "revision": "11ffd267add98da2591d7dc680815b9f1f0eb2fb",
+    "mlx": "0.32.4",
+    "mode": "reference",
+    "device": "gpu",
+    "tf32": false,
+    "dataset": {
+      "name": "parity-documents",
+      "revision": "v1"
+    },
+    "protocol_sha256": "sha256:2ea88c7a30351b12a4dcfc06cdce2af6eab18416176466c2500cb6ef74f745bf"
+  },
+  "fingerprint": {
+    "chip": "Apple M5",
+    "machine_model": "Mac17,4",
+    "cpu_cores": {
+      "performance": 4,
+      "efficiency": 6
+    },
+    "memory_bytes": 25769803776,
+    "ne_cores": 16,
+    "gpu_cores": 10,
+    "os_version": "27.0.1",
+    "os_build": "26A434",
+    "xcode": "27.2 (27B52)",
+    "power_source": "ac",
+    "low_power_mode": false,
+    "thermal_state": "nominal"
+  },
+  "run": {
+    "runtime": "swift",
+    "units": "cpu_and_ne"
+  },
+  "gates": [
+    {
+      "name": "logits.kl.mean",
+      "op": "<=",
+      "threshold": 0.001,
+      "value": 0.0004,
+      "passed": true
+    },
+    {
+      "name": "logits.top1",
+      "op": ">=",
+      "threshold": 0.99,
+      "value": 0.995,
+      "passed": true
+    },
+    {
+      "name": "boundaries.nonfinite",
+      "op": "==",
+      "threshold": 0,
+      "value": null,
+      "passed": false,
+      "evaluated": false
+    },
+    {
+      "name": "boundaries.cosine.min",
+      "op": ">=",
+      "threshold": 0.9995,
+      "value": null,
+      "passed": false,
+      "evaluated": false
+    },
+    {
+      "name": "boundaries.psnr_db.min",
+      "op": ">=",
+      "threshold": 40.0,
+      "value": 41.5,
+      "passed": false,
+      "evaluated": false
+    }
+  ],
+  "passed": false,
+  "parity": {
+    "positions": 2048,
+    "boundaries": [],
+    "logits": {
+      "kl": {
+        "mean": 0.0004,
+        "p50": 0.0002,
+        "p90": 0.0008,
+        "p99": 0.002,
+        "p99_9": 0.005
+      },
+      "top1": 0.995,
+      "top5_overlap": 0.98,
+      "delta_p": {
+        "mean": 0.001,
+        "max": 0.03
+      },
+      "near_ties": 3
+    }
+  }
+}
