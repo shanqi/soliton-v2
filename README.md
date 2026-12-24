@@ -78,7 +78,8 @@ the Python dependencies into `requirements.lock`.
 
 Soliton is licensed under the Apache License, Version 2.0: see `LICENSE` and `NOTICE`.
 `THIRD_PARTY_NOTICES.md` lists the third-party material in this repository (the MTP head that follows
-mlx-vlm's, and four Qwen model configurations) with its licenses.
+mlx-vlm's, four Qwen model configurations, and the Python 3.13.7 texts that `soliton eval` reads) with its
+licenses.
 
 ## Acknowledgments
 
