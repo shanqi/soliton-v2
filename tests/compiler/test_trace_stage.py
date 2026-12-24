@@ -46,7 +46,8 @@ def test_trace_writes_the_stage_two_artifacts(checkpoint, tmp_path, capsys):
     assert sorted(p.name for p in work.iterdir()) == ["authored", "traced"]
     decode = ir.loads((traced / "text" / "decode@S1,T128.ir.json").read_text())
     assert ir.verify(decode) == []
-    assert decode.metadata["trace"] == {"device": "gpu", "entry": "decode", "seq_len": 1, "capacity": 128}
+    assert decode.metadata["trace"] == {"device": "gpu", "entry": "decode", "seq_len": 1, "capacity": 128,
+                                        "spec_sha256": lower_stage.spec_digest(work), "replay": "passed"}
     jsonschema.validate(ir.to_dict(decode), SCHEMA)
     assert [(t.name, t.function, [i.name for i in t.instances]) for t in decode.templates] == [
         ("linear", "block_linear", ["layer0", "layer1", "layer2"]), ("full", "block_full", ["layer3"])]
@@ -59,7 +60,8 @@ def test_trace_writes_the_stage_two_artifacts(checkpoint, tmp_path, capsys):
     head = ir.loads((traced / "text" / "head@S1.ir.json").read_text())
     assert [f.name for f in head.functions] == ["head"] and {w.path for w in head.weights} == {
         "language_model.model.norm.weight", "language_model.lm_head.weight"}
-    assert head.metadata["trace"] == {"device": "gpu", "entry": "head", "seq_len": 1, "capacity": None}
+    assert head.metadata["trace"] == {"device": "gpu", "entry": "head", "seq_len": 1, "capacity": None,
+                                      "spec_sha256": lower_stage.spec_digest(work), "replay": "passed"}
     index = json.loads((traced / "weights.index.json").read_text())
     lm_head = index["language_model.lm_head.weight"]
     assert lm_head["format"] == {"kind": "affine", "bits": 4, "group_size": 64}
@@ -139,6 +141,11 @@ def test_the_trace_command_traces_at_the_buckets_given(checkpoint, tmp_path, cap
     assert sorted(p.name for p in (work / "traced" / "text").glob("*.ir.json")) == [
         "decode@S1,T128.ir.json", "head@S1.ir.json", "head@S8.ir.json", "prefill@S64,T128.ir.json",
         "verify@S8,T128.ir.json"]
+    for path in (work / "traced" / "text").glob("*.ir.json"):         # each module says its trace was not replayed
+        module = ir.loads(path.read_text())
+        assert module.metadata["trace"]["replay"] == "skipped", path.name
+        assert module.metadata["trace"]["spec_sha256"] == lower_stage.spec_digest(work)
+        jsonschema.validate(ir.to_dict(module), SCHEMA)
     assert run("trace", checkpoint, "-w", work, "--buckets", "128", "--shape", "head=1") == 1
     assert "give the shapes or the buckets to trace at, not both" in capsys.readouterr().err
 
@@ -255,7 +262,8 @@ def test_a_component_from_a_checkpoint_of_its_own_traces_into_its_own_directory(
     assert ir.verify(extend) == []
     jsonschema.validate(ir.to_dict(extend), SCHEMA)
     assert extend.metadata["trace"] == {"device": "gpu", "entry": "extend", "seq_len": 8, "capacity": 128,
-                                        "component": "mtp"}
+                                        "component": "mtp", "spec_sha256": lower_stage.spec_digest(work),
+                                        "replay": "passed"}
     assert [(t.name, t.function, [i.name for i in t.instances]) for t in extend.templates] == [
         ("mtp", "block_mtp", ["layer0"])]
     assert [p.role for p in extend.function("block_mtp").args] == ["embeddings", "hidden", "position", "mask", "kv_k",

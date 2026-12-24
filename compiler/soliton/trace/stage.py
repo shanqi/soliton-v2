@@ -4,7 +4,10 @@ IR, grouped into templates and checked against the spec's schedule; the head tra
 checkpoint of its own (ADR-045's `mtp`) is traced the same way through its own trace plan, its model loaded from that
 checkpoint beside the main model, its tensors held by the weight store under the component's prefix (`mtp.`). Writes
 traced/: one IR module per component, entry point and shape (traced/<component>/), the weight index and the
-goldens."""
+goldens. Each module records the sha256 of the `authored/spec.json` it was traced from and whether it was replayed
+against MLX (`trace.spec_sha256`, `trace.replay`), which the later stages hold it to."""
+import dataclasses
+import hashlib
 import json
 import pathlib
 import shutil
@@ -113,6 +116,18 @@ def metadata(spec, device, entry, S, T, component=COMPONENT):
             "mlx": spec.toolchain["mlx"], "mlx_lm": spec.toolchain["mlx_lm"], "device_profile": None,
             "trace": {"device": device, "entry": entry, "seq_len": S, "capacity": T,
                       **({"component": component} if component != COMPONENT else {})}}
+
+
+def spec_digest(path):
+    """The sha256 of an `authored/spec.json`'s bytes, as modules record it (`trace.spec_sha256`)."""
+    return "sha256:" + hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+def bound(module, spec_sha256, checked):
+    """The traced module recording the authored spec it was traced from and whether it was replayed against MLX
+    (`checked`): what binds traced/, and lowered/ after it, to authored/spec.json."""
+    trace = {**module.metadata["trace"], "spec_sha256": spec_sha256, "replay": "passed" if checked else "skipped"}
+    return dataclasses.replace(module, metadata={**module.metadata, "trace": trace})
 
 
 def plan_of(family, component=COMPONENT):
@@ -336,8 +351,9 @@ def trace(directory, work, shapes=None, device="gpu", check=True, log=print, com
     ([(entry, S, T)], another component's entries prefixed by its name: `mtp.draft`) defaults to every component's
     entry points and buckets (`buckets`, when given, in place of every bucketed entry point's own); `check` replays
     each template's first instance and each head against MLX, bit for
-    bit, and checks.json records whether it did (a bundle from unchecked traces is degraded). traced/ is built aside
-    and replaces the old one only when the whole stage succeeds. Returns the IR files written and the goldens."""
+    bit, and each module records whether it did, as checks.json does for the stage (a bundle from unchecked traces
+    is degraded), beside the sha256 of the authored spec it was traced from. traced/ is built aside and replaces the
+    old one only when the whole stage succeeds. Returns the IR files written and the goldens."""
     directory, work = pathlib.Path(directory), pathlib.Path(work)
     components = {name: pathlib.Path(d) for name, d in (components or {}).items()}
     family = resolve(read_config(directory)[1])
@@ -348,6 +364,7 @@ def trace(directory, work, shapes=None, device="gpu", check=True, log=print, com
     if authored.read_text() != spec.dumps():
         raise ValueError(f"{authored} differs from the checkpoint's spec now (with the components given: "
                          f"{', '.join(components) or 'none'}): re-run soliton author")
+    digest = spec_digest(authored)
     missing = [c.name for c in spec.components if plan_of(family, c.name) is None]
     if missing:
         raise TraceError(f"the {family.name} model package has no trace plan for {', '.join(missing)}")
@@ -383,7 +400,7 @@ def trace(directory, work, shapes=None, device="gpu", check=True, log=print, com
                         check_replay(module, step, name, arrays, device, key)
                 name = file_name(entry, S, T)
                 (partial / component).mkdir(parents=True, exist_ok=True)
-                (partial / component / name).write_text(ir.dumps(module))
+                (partial / component / name).write_text(ir.dumps(bound(module, digest, check)))
                 written.append(out / component / name)
                 goldens[entry_of(component, name.removesuffix(".ir.json"))] = histograms
                 parts = [f"{t.name} × {len(t.instances)}" for t in module.templates] or [

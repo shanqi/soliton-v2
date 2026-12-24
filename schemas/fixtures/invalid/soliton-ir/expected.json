@@ -31,6 +31,14 @@
     "path": "/metadata/trace/component",
     "keyword": "pattern"
   },
+  "trace-replay-unknown.json": {
+    "path": "/metadata/trace/replay",
+    "keyword": "enum"
+  },
+  "trace-spec-hash-not-a-sha256.json": {
+    "path": "/metadata/trace/spec_sha256",
+    "keyword": "pattern"
+  },
   "unknown-dtype.json": {
     "path": "/functions/0/values/0/dtype",
     "keyword": "enum"

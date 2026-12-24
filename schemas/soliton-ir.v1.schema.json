@@ -30,7 +30,7 @@
         "mlx_lm": {"$ref": "#/$defs/version"},
         "device_profile": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
         "trace": {
-          "description": "How the trace stage captured this module: the device MLX traced on (on the CPU, fused primitives decompose), the entry point with its new tokens per call and KV capacity (null for the head), and the spec's component when it is not the main one (`text`), such as the `mtp` drafter (ADR-045).",
+          "description": "How the trace stage captured this module: the device MLX traced on (on the CPU, fused primitives decompose), the entry point with its new tokens per call and KV capacity (null for the head), and the spec's component when it is not the main one (`text`), such as the `mtp` drafter (ADR-045). `spec_sha256` is the sha256 of the `authored/spec.json` the stage traced from, and `replay` whether it replayed the module against MLX (`passed`) or was told not to (`skipped`); the lower stage keeps both, so that lower and package can refuse modules traced from another spec, and a bundle's status is that of the traces it was made from. A module written before these were recorded has neither.",
           "type": "object",
           "additionalProperties": false,
           "required": ["device", "entry", "seq_len", "capacity"],
@@ -39,7 +39,9 @@
             "entry": {"$ref": "#/$defs/name"},
             "seq_len": {"type": "integer", "minimum": 1},
             "capacity": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
-            "component": {"$ref": "#/$defs/name"}
+            "component": {"$ref": "#/$defs/name"},
+            "spec_sha256": {"$ref": "#/$defs/sha256"},
+            "replay": {"enum": ["passed", "skipped"]}
           }
         },
         "lowering": {

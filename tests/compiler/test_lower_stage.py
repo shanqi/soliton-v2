@@ -428,6 +428,18 @@ def test_a_workspace_with_another_component_needs_its_authored_spec(drafted_work
     assert "authored/spec.json is missing: run soliton author (traced/ holds text, mtp)" in capsys.readouterr().err
 
 
+def rebind(work, part="traced"):
+    """Each module of the workspace's `part` (traced or lowered) recording the authored spec as it is now: a test's
+    stand-in for tracing again, after it edits authored/spec.json by hand."""
+    from soliton.lower import stage
+
+    digest = stage.spec_digest(work)
+    for path in (work / part).rglob("*.ir.json"):
+        module = json.loads(path.read_text())
+        module["metadata"]["trace"]["spec_sha256"] = digest
+        path.write_text(json.dumps(module))
+
+
 def copy_of(work, root):
     """A copy of a workspace's authored spec and traced modules, and the checkpoint it was authored from."""
     shutil.copytree(work / "authored", root / "authored")
@@ -455,6 +467,9 @@ def test_the_kind_not_the_name_makes_a_component_a_drafter(drafted_work, tmp_pat
     spec = json.loads((work / "authored" / "spec.json").read_text())
     spec["components"][1]["kind"] = "encoder"
     (work / "authored" / "spec.json").write_text(json.dumps(spec))
+    assert run("lower", work, "--backend", "none", "--mode", "exact", "--int8", "lm_head", "--head-shards", "2") == 1
+    assert "re-run soliton trace" in capsys.readouterr().err        # the traced modules are another spec's
+    rebind(work)
     assert run("lower", work, "--backend", "none", "--mode", "exact", "--int8", "lm_head", "--head-shards", "2") == 0
     head = ir.loads((work / "lowered" / "mtp" / "head@S1.ir.json").read_text())
     assert {w.target_encoding for w in head.weights} == {"int8-pc"}
@@ -463,3 +478,43 @@ def test_the_kind_not_the_name_makes_a_component_a_drafter(drafted_work, tmp_pat
     capsys.readouterr()
     assert run("lower", drafted_work, "--mode", "lut4-g32", "--calibration", stats, "--head-shards", "2") == 1
     assert "the calibration statistics have no entry for mtp." in capsys.readouterr().err
+
+
+def test_lower_refuses_modules_traced_from_another_authored_spec(tmp_path, capsys):
+    """author, trace, change the checkpoint's config, author again: traced/ is the old spec's, and lower refuses it
+    (it lowered it before, and the bundle's provenance then named a config its IR was not traced from). Traced again,
+    it lowers, each lowered module keeping the spec's sha256 and whether its trace was replayed. Modules that record
+    no spec (a workspace traced before they did) lower, with a warning."""
+    from soliton.lower import stage
+
+    (tmp_path / "tiny").mkdir()
+    checkpoint = write_tiny(tmp_path / "tiny", mx.bfloat16)
+    work = tmp_path / "w"
+    shapes = ("--shape", "decode=1,128", "--shape", "head=1", "--no-check")
+    assert run("author", checkpoint, "-w", work) == 0
+    assert run("trace", checkpoint, "-w", work, *shapes) == 0
+    old = stage.spec_digest(work)
+    config = json.loads((checkpoint / "config.json").read_text())
+    config["text_config"]["rms_norm_eps"] = 1e-5
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    assert run("author", checkpoint, "-w", work) == 0
+    assert stage.spec_digest(work) != old
+    capsys.readouterr()
+    assert run("lower", work, "--backend", "none") == 1
+    err = capsys.readouterr().err
+    assert f"was traced from the authored spec {old}" in err and "re-run soliton trace" in err
+    assert not (work / "lowered").exists()
+    assert run("trace", checkpoint, "-w", work, *shapes) == 0
+    assert run("lower", work, "--backend", "none") == 0
+    for path in (work / "lowered" / "text").glob("*.ir.json"):
+        module = ir.loads(path.read_text())
+        assert module.metadata["trace"]["spec_sha256"] == stage.spec_digest(work), path.name
+        assert module.metadata["trace"]["replay"] == "skipped"
+        jsonschema.validate(ir.to_dict(module), SCHEMA)
+    for path in (work / "traced" / "text").glob("*.ir.json"):               # as a workspace traced before this
+        module = json.loads(path.read_text())
+        del module["metadata"]["trace"]["spec_sha256"], module["metadata"]["trace"]["replay"]
+        path.write_text(json.dumps(module))
+    capsys.readouterr()
+    assert run("lower", work, "--backend", "none") == 0
+    assert "do not record the authored spec they were traced from" in capsys.readouterr().out
