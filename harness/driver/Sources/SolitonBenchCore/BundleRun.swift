@@ -208,7 +208,10 @@ public enum BundleRun {
                          physFootprintPeakBytes: Residency.peakFootprintBytes(),
                          wiredBytes: WiredReadings(beforeOpen: wiredBefore, afterLoad: wiredLoaded, trialEnds: trialEnds),
                          versions: ["runtime_abi": String(BenchCore.runtimeABIVersion),
-                                    "driver_build": EnvironmentSnapshot.build])
+                                    "driver_build": EnvironmentSnapshot.build,
+                                    // read after the trials; the run's raw result, which the harness keeps in the
+                                    // run's folder, names the build that made it
+                                    "driver_sha256": EnvironmentSnapshot.executableSHA256 ?? "unknown"])
     }
 }
 
