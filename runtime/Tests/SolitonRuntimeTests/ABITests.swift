@@ -45,6 +45,12 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     let newer = try Scratch()
     #expect(open(try syntheticBundle(newer, minOS: "99.0")).0 == SOLITON_E_UNSUPPORTED_OS)
     #expect(lastError().contains("the bundle needs macOS 99.0"))
+    soliton_bundle_close(nil)
+    soliton_session_destroy(nil)
+}
+
+@Test(.opensABundle) func openingRefusesOptionsItDoesNotKnowAndTakesTheDefaultsOfThoseLeftOut() throws {
+    let scratch = try Scratch()
     let url = try syntheticBundle(scratch)
     var opts = soliton_open_opts(size: openSize, compute_units: 7, verify_content_hash: 0, kv_buffers: 0, component: nil,
                                  loading: 0, load_window: 0, load_threads: 0, reserved: 0, resident: 0)
@@ -71,11 +77,9 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     let (status, bundle) = open(url, opts)
     #expect(status == SOLITON_OK && lastError() == "")      // each call clears the thread's last error
     soliton_bundle_close(bundle)
-    soliton_bundle_close(nil)
-    soliton_session_destroy(nil)
 }
 
-@Test func aSessionRefusesBadArgumentsAndPassingItsCapacityBeforeAnyLoad() throws {
+@Test(.opensABundle) func aSessionRefusesBadArgumentsAndPassingItsCapacityBeforeAnyLoad() throws {
     let scratch = try Scratch()
     let (status, bundle) = open(try syntheticBundle(scratch))
     try #require(status == SOLITON_OK)
@@ -182,7 +186,7 @@ final class Seen: @unchecked Sendable {
     #expect(mine.contains("must not be NULL") && lastError() == mine)
 }
 
-@Test func theLoadingOptionsSetTheRuntimesPolicyAndZeroTakesTheirDefaults() throws {
+@Test(.opensABundle) func theLoadingOptionsSetTheRuntimesPolicyAndZeroTakesTheirDefaults() throws {
     // The fields after `component` are ABI 1's later ones: a caller's struct that ends before them, or zeros in them,
     // take the defaults (two on-demand functions held at once, four loads at a time). A window of one holds one
     // on-demand function at a time and still loads the eager ones ahead.

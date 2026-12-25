@@ -786,7 +786,7 @@ func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: 
     #expect(soliton_stats(s, &stats) == SOLITON_OK && stats.restores == 1 && stats.replayed_rows == 2)
 }
 
-@Test func theOpenOptionsSetTheResidentSet() throws {
+@Test(.opensABundle) func theOpenOptionsSetTheResidentSet() throws {
     let scratch = try Scratch()
     let url = try syntheticBundle(scratch)
     func residency(_ value: UInt32, size: Int = MemoryLayout<soliton_open_opts>.size) throws -> SpeculativeResidency? {

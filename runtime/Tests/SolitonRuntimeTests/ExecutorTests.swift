@@ -479,7 +479,7 @@ func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
     #expect(session.stats.loads == 7)
 }
 
-@Test func eagerLoadsAheadThatFailedAreMadeAgainByTheNextRun() throws {
+@Test(.opensABundle) func eagerLoadsAheadThatFailedAreMadeAgainByTheNextRun() throws {
     // The decode set loads three at once; the second segment's load fails, and the run fails before it calls that
     // segment (the first one's call fails). The failed load, still pending and kept by the next run as one of its
     // eager functions, is made again there rather than failing that run with the old error.
@@ -499,7 +499,7 @@ func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
     #expect(loader.loads.filter { $0 == "sb01.decode_t16" }.count == 2)
 }
 
-@Test(arguments: [1, 2, 4]) func theEagerFunctionsLoadAheadAsManyAtOnceAsThePolicyAllows(_ threads: Int) throws {
+@Test(.opensABundle, arguments: [1, 2, 4]) func theEagerFunctionsLoadAheadAsManyAtOnceAsThePolicyAllows(_ threads: Int) throws {
     // prepare() and a decode program's first run load its eager functions in the order it calls them, `threads` at a
     // time, off the run's thread.
     for prepared in [true, false] {
@@ -572,7 +572,7 @@ func twoSegments(_ scratch: Scratch, secondDecodeState: String = "conv[1]") thro
     }
 }
 
-@Test(arguments: [LoadPolicy.onCall, .ahead])
+@Test(.opensABundle, arguments: [LoadPolicy.onCall, .ahead])
 func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels(_ policy: LoadPolicy) throws {
     let scratch = try Scratch()
     let loader = FakeLoader()
@@ -611,7 +611,7 @@ func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels(_ policy:
     #expect(session.stats.loads == 10)
 }
 
-@Test func statesCarryFromPrefillIntoDecodeAndDecodeReusesItsCallSites() throws {
+@Test(.opensABundle) func statesCarryFromPrefillIntoDecodeAndDecodeReusesItsCallSites() throws {
     let scratch = try Scratch()
     let loader = FakeLoader()
     let runtime = try Runtime(url: try twoSegments(scratch), loader: loader)
@@ -636,7 +636,7 @@ func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels(_ policy:
     #expect(session.persistent.values.allSatisfy { t in t.halves().allSatisfy { $0 == 0 } })
 }
 
-@Test func theKVCapacityBoundsASessionBeforeAnyCall() throws {
+@Test(.opensABundle) func theKVCapacityBoundsASessionBeforeAnyCall() throws {
     let scratch = try Scratch()
     let loader = FakeLoader()
     let runtime = try Runtime(url: try twoSegments(scratch), loader: loader)
@@ -653,7 +653,7 @@ func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels(_ policy:
     #expect(throws: SolitonError.self) { _ = try runtime.session(capacity: 32) }      // not a bucket
 }
 
-@Test func aStateGroupBoundAgainDifferentlyIsRefused() throws {
+@Test(.opensABundle) func aStateGroupBoundAgainDifferentlyIsRefused() throws {
     // Decode's second segment binds the first segment's state: another grouping than prefill's, which would start
     // that state from zero.
     let scratch = try Scratch()
@@ -668,7 +668,7 @@ func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels(_ policy:
     }
 }
 
-@Test func aPrefillByDecodeStepsCountsItsTokensAsPrefilledAndGivesNoLogits() throws {
+@Test(.opensABundle) func aPrefillByDecodeStepsCountsItsTokensAsPrefilledAndGivesNoLogits() throws {
     // A bundle without a prefill program prefills by decode steps; the C ABI says a prefill gives no logits.
     let scratch = try Scratch()
     let runtime = try Runtime(url: try syntheticBundle(scratch), loader: FakeLoader())
@@ -682,7 +682,7 @@ func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels(_ policy:
     #expect(throws: SolitonError.self) { _ = try runtime.session(sampling: SamplingParams(temperature: 1, topP: 0)) }
 }
 
-@Test func generationStopsAtAStopToken() throws {
+@Test(.opensABundle) func generationStopsAtAStopToken() throws {
     let scratch = try Scratch()
     let runtime = try Runtime(url: try twoSegments(scratch), loader: FakeLoader())
     let (tokens, logits) = try runtime.session().generate([1, 2, 3], maxTokens: 4)
@@ -735,7 +735,7 @@ final class Held: @unchecked Sendable {
 
 // ------------------------------------------------------------------ prefill routes (ADR-041)
 
-@Test func aSessionPrefillsByDecodeStepsWhenItsRouteSaysSo() throws {
+@Test(.opensABundle) func aSessionPrefillsByDecodeStepsWhenItsRouteSaysSo() throws {
     // By decode steps: no prefill function loads, the decode program's stay loaded, the tokens count as prefilled
     // through decode steps, the prefill gives no logits and draws nothing from the session's sampler.
     let scratch = try Scratch()
@@ -756,7 +756,7 @@ final class Held: @unchecked Sendable {
     #expect(program.stats.prefillDecodeTokens == 0 && loader.loads.contains("sb00.prefill_t16"))
 }
 
-@Test func theAutoRouteTakesDecodeStepsForPromptsItsMeasuredCostsFavour() throws {
+@Test(.opensABundle) func theAutoRouteTakesDecodeStepsForPromptsItsMeasuredCostsFavour() throws {
     let scratch = try Scratch()
     let loader = FakeLoader()
     let runtime = try Runtime(url: try twoSegments(scratch), loader: loader)
@@ -810,7 +810,7 @@ final class Held: @unchecked Sendable {
     #expect(costs.recentSteps.count == 9 && costs.step == 200 && costs.threshold == 3)
 }
 
-@Test func aPrefillByDecodeStepsThatFailsLeavesNoLogits() throws {
+@Test(.opensABundle) func aPrefillByDecodeStepsThatFailsLeavesNoLogits() throws {
     // Its second decode step fails: the first one's logits, a prefill token's, are not the session's.
     let scratch = try Scratch()
     let loader = FakeLoader()

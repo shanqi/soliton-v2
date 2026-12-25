@@ -96,7 +96,10 @@ two tests of energy runs fail asking for `make build`. `make` on its own builds 
 stages, the lowering passes, the schemas and the tools all work. The tests that need a
 bundle to run are skipped there, each with the reason (`needs macOS 27.0.1 to run a bundle`), and so is one
 test, in its four variants, that hands a back-end package straight to Core ML, which crashes the interpreter on
-26.7.3. `conftest.py` at the root holds both rules, and pytest's summary lists every skip.
+26.7.3. `conftest.py` at the root holds both rules, and pytest's summary lists every skip. The Swift tests
+(`make test-swift`) pass there too: the runtime's tests that open a bundle as the running macOS are skipped
+with the reason (`needs macOS 27.0.1 to open a bundle`), by the `opensABundle` condition in
+`runtime/Tests/SolitonRuntimeTests/Support.swift`.
 
 ### Convert and run
 

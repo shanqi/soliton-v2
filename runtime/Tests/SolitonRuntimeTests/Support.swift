@@ -1,5 +1,6 @@
 import Foundation
 @testable import SolitonRuntime
+import Testing
 
 /// The fixtures tests/runtime/swift_fixtures.py writes from the compiler's interpreter.
 enum Fixtures {
@@ -60,9 +61,29 @@ final class Scratch {
     func write(_ rel: String, _ text: String) throws { try write(rel, Data(text.utf8)) }
 }
 
+/// The macOS a synthetic bundle needs unless a test says otherwise: the bundle writer's minimum (`MIN_OS` in
+/// compiler/soliton/bundle/__init__.py).
+let bundleOS = "27.0.1"
+
+/// Whether a macOS at `version` opens a bundle that needs `bundleOS`, by the reader's own comparison.
+func opensBundles(_ version: String) -> Bool {
+    !BundleSchema.versionTuple(version).lexicographicallyPrecedes(BundleSchema.versionTuple(bundleOS))
+}
+
+extension Trait where Self == ConditionTrait {
+    /// For a test that opens a synthetic bundle as the running macOS, through `Runtime(url:)` or the C ABI, neither
+    /// of which takes the version from its caller: on a macOS older than `bundleOS` the reader refuses the bundle
+    /// before the test reaches what it tests, so the test is skipped there with that reason, as conftest.py skips
+    /// the Python tests a bundle's OS check stops. A test of the reader alone names its version (`osVersion:`).
+    static var opensABundle: Self {
+        .enabled(if: opensBundles(BundleSchema.runningOS),
+                 "needs macOS \(bundleOS) to open a bundle; this is \(BundleSchema.runningOS)")
+    }
+}
+
 /// A bundle without compiled models: a manifest of one segment, one head shard and a KV state at capacity 16, and
 /// the fixtures' fp16 embedding table (40 × 24). `change` edits the manifest's text before it is written.
-func syntheticBundle(_ scratch: Scratch, minOS: String = "27.0.1", change: (String) -> String = { $0 }) throws -> URL {
+func syntheticBundle(_ scratch: Scratch, minOS: String = bundleOS, change: (String) -> String = { $0 }) throws -> URL {
     let embedding = try Fixtures.json("host_ops.json")["embedding"]!.array![1]
     try scratch.write("b.soliton/host/embedding/embedding.safetensors", Fixtures.bytes(embedding["parts"]!))
     try scratch.write("b.soliton/host/embedding/embedding.json", embedding["described"]!.pythonDumps())

@@ -152,7 +152,7 @@ func digest(_ tensors: [Tensor]) -> String {
 
 /// Host writes to a KV cache that a call left handed to the device lock it again first: the KV store, a session's
 /// reset and a result assigned to the cache.
-@Test func hostWritesTakeASurfaceCacheBack() throws {
+@Test(.opensABundle) func hostWritesTakeASurfaceCacheBack() throws {
     let cache = try #require(Tensor.surface([1, 4, 1, 64])), new = try Tensor(.float16, [1, 4, 1, 1])
     new.halves()[0] = 3
     cache.releaseToDevice()

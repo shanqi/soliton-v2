@@ -1,7 +1,9 @@
-# The repository checks and the test tier that needs neither a bundle to run (macOS 27.0.1) nor the Swift
-# build nor the model stack: the checks are standard library only, and these tests need pytest, jsonschema and
-# pyyaml. The other tests need the whole environment (`make env`), and many a Swift build; run them with
-# `make` on an Apple silicon Mac.
+# Two jobs. `checks`: the repository checks and the Python test tier that needs neither a bundle to run (macOS
+# 27.0.1) nor the Swift build nor the model stack: the checks are standard library only, and these tests need
+# pytest, jsonschema and pyyaml. `swift`: the Swift tests of the runtime and of the bench driver (`make
+# test-swift`), which use no compiled model; the runtime's tests that open a bundle as the running macOS are
+# skipped below the bundle's minimum, each with that reason in the log. The other Python tests need the whole
+# environment (`make env`), and many a Swift build; run them with `make` on an Apple silicon Mac.
 name: CI
 
 on:
@@ -48,3 +50,19 @@ jobs:
       - name: Tests of the tools, the schemas and the packages
         if: ${{ !cancelled() }}
         run: python -m pytest -q tests/tools tests/schemas tests/test_packages.py tests/test_os_gate.py
+
+  swift:
+    name: Swift tests
+    runs-on: macos-26            # Apple silicon, with the Xcode whose SDK the interface check reads
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: The toolchain and the macOS that ran
+        run: |
+          swift --version
+          sw_vers -productVersion
+      - name: Tests of the runtime
+        run: swift test --package-path runtime
+      - name: Tests of the bench driver
+        if: ${{ !cancelled() }}
+        run: swift test --package-path harness/driver

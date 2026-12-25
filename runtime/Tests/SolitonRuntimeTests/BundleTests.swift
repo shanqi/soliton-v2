@@ -93,7 +93,7 @@ func theRuntimeRefusesWhatItDoesNotImplement(change: String, message: String) th
         return t
     }
     do {
-        _ = try BundleManifest(url: url)
+        _ = try BundleManifest(url: url, osVersion: "27.2")
         Issue.record("the runtime read a bundle that asks for \(message)")
     } catch let e as SolitonError {
         #expect(e.kind == .format && e.message.contains(message), "\(e.message)")
@@ -107,9 +107,21 @@ func theRuntimeRefusesWhatItDoesNotImplement(change: String, message: String) th
         text.replacingOccurrences(of: #""states": [{"kind": "kv""#, with:
             #""states": [{"kind": "recurrent", "layers": [0], "shape_per_layer": [1], "dtype": "fp16", "names": ["r", "r_lo"], "update": "overwrite", "decay": "two_part"}, {"kind": "kv""#)
     }
-    let bundle = try BundleManifest(url: url)
+    let bundle = try BundleManifest(url: url, osVersion: "27.2")
     let recurrent = try #require(bundle.states.first { $0.kind == "recurrent" })
     #expect(recurrent.bindings == ["r[0]", "r_lo[0]"])
+}
+
+@Test(arguments: ["26.7.3", "27.0", "27.0.1", "27.2", "99.0"])
+func theTestsThatOpenABundleAreSkippedExactlyWhereTheReaderRefusesIt(_ version: String) throws {
+    let scratch = try Scratch()
+    let url = try syntheticBundle(scratch)
+    var refused = false
+    do { _ = try BundleManifest(url: url, osVersion: version) } catch let e as SolitonError {
+        #expect(e.kind == .unsupportedOS, "\(e.message)")
+        refused = true
+    }
+    #expect(opensBundles(version) == !refused)
 }
 
 @Test func aBundleNeedingANewerOSIsRefusedAsSuch() throws {
@@ -127,7 +139,7 @@ func theRuntimeRefusesWhatItDoesNotImplement(change: String, message: String) th
 
 @Test func theReaderParsesTheSyntheticBundle() throws {
     let scratch = try Scratch()
-    let b = try BundleManifest(url: try syntheticBundle(scratch))
+    let b = try BundleManifest(url: try syntheticBundle(scratch), osVersion: "27.2")
     #expect(b.persistent == ["kv_k[0]"])
     #expect(b.states[0].shape(capacity: 16) == [1, 4, 1, 16])
     #expect(Set(b.functions.keys) == ["sb00.decode_t16", "head_00.head"])
