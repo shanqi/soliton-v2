@@ -127,6 +127,24 @@ def test_the_index_is_derived_and_rebuilds_identically(tmp_path):
     assert index_tables(store) == first
 
 
+def test_a_result_of_fewer_than_three_runs_is_indexed_without_an_interval(tmp_path):
+    hello, plan, rest = fixture()
+    few = [dict({k: v for k, v in r.items() if k != "ci"}, n_runs=2) if r["kind"] == "result" else r for r in rest]
+    assert [r["kind"] for r in few].count("result") == 1
+    store = results.Store(tmp_path / "store")
+    with store.create_run(hello, plan, started_at=STARTED) as run:
+        for record in few:
+            run.write(record)
+
+    assert store.rebuild_index() == 1 and store.problems() == []
+    assert store.list()[0][0] == run.run_id
+    assert store.query("SELECT n_runs, mean, ci_low, ci_high, ci_level FROM results") == [(2, 1.0, None, None, None)]
+    other = results.Store(tmp_path / "other")
+    assert other.merge(store.root) == 1 and other.list()[0][0] == run.run_id
+    code, out = soliton("store", "--store", store.root, "rebuild")
+    assert code == 0 and "indexed 1 runs" in out
+
+
 def test_merge_copies_new_runs_skips_identical_ones_and_refuses_conflicts(tmp_path):
     store, run_a = make_run(tmp_path / "a")
     other, run_b = make_run(tmp_path / "b", started_at="2026-10-31T13:00:00Z")

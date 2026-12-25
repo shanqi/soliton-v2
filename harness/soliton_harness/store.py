@@ -317,10 +317,11 @@ class Store:
         for r in recs:
             if r["kind"] == "result":
                 cmp, op = r.get("comparison", {}), r["operating_point"]   # a content point has no prompt_tokens
+                ci = r.get("ci", {})                                      # a result of fewer than 3 runs has none
                 con.execute("INSERT INTO results VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (run_id, r["engine"], r["workload"], op.get("prompt_tokens"), op["generate_tokens"],
                              r["metric"], r["unit"], r["n_runs"], r["mean"], r["p50"], r["p90"], r["p99"],
-                             r["ci"]["low"], r["ci"]["high"], r["ci"]["level"], cmp.get("baseline"), cmp.get("ratio"),
+                             ci.get("low"), ci.get("high"), ci.get("level"), cmp.get("baseline"), cmp.get("ratio"),
                              cmp.get("verdict"), r.get("arm"), cmp.get("baseline_arm"), op.get("prompt_set"),
                              op.get("content_type")))
             elif r["kind"] == "evidence":
