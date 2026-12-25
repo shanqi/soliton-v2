@@ -299,3 +299,46 @@ def test_ready_takes_nothing_else(tmp_path, capsys):
         args = parser.parse_args(["placement", "--ready", *extra])
         assert args.handler(args) == 2
     assert "--ready checks the planner alone" in capsys.readouterr().out
+
+
+FINGERPRINT = {"chip": "Apple M5", "machine_model": "Mac17,4", "cpu_cores": {"performance": 4, "efficiency": 6},
+               "memory_bytes": 25769803776, "ne_cores": 16, "gpu_cores": 10, "os_version": "27.0.1",
+               "os_build": "26A434", "xcode": "27.2 (27B52)", "power_source": "ac", "low_power_mode": False,
+               "thermal_state": "nominal"}
+
+
+@pytest.mark.parametrize("raised, status", [("PlacementError", 1), ("RuntimeError", None)])
+def test_a_collection_that_fails_leaves_a_run_that_says_why(tmp_path, monkeypatch, capsys, raised, status):
+    """A run is never deleted, so the one a failed collection leaves holds an error record: a sealed run of a hello
+    alone would read as a placement that found nothing. An error the command does not report itself is recorded
+    the same before it goes on."""
+    from soliton_harness import hardware, placement, store
+
+    package = tmp_path / "m.mlpackage"
+    package.mkdir()
+    (package / "Manifest.json").write_text("{}")
+    error = getattr(placement, raised, None) or RuntimeError
+
+    def collect(*a, **kw):
+        raise error("the compute plan of function main has no operations")
+
+    monkeypatch.setattr(hardware, "fingerprint", lambda: dict(FINGERPRINT))
+    monkeypatch.setattr(placement, "collect", collect)
+    parser = argparse.ArgumentParser()
+    placement.add_command(parser.add_subparsers())
+    args = parser.parse_args(["placement", str(package), "--levels", "plan", "--store", str(tmp_path / "store")])
+    if status is None:
+        with pytest.raises(RuntimeError, match="no operations"):
+            args.handler(args)
+    else:
+        assert args.handler(args) == status
+        out = capsys.readouterr().out
+        assert "error: the compute plan of function main has no operations" in out
+        assert "the run records the failure:" in out and "verdict" not in out
+    results = store.Store(tmp_path / "store")
+    (run_id,) = results.run_ids()
+    assert results.state(run_id) == "sealed"
+    hello, failed = results.read_run(run_id, full=True)
+    assert hello["kind"] == "hello" and hello["run_kind"] == "diagnostic"
+    assert failed == {"kind": "error", "run_id": run_id, "seq": 1, "error": "runtime_error",
+                      "message": "the compute plan of function main has no operations"}

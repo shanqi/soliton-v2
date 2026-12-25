@@ -3,7 +3,8 @@
 L1 (`plan`) reads Core ML's compute plan. L2 (`trace`) records the bench driver's signposted predictions with
 Instruments three times: on CPU_AND_NE, and as controls on CPU_ONLY and CPU_AND_GPU, which check the
 attribution itself. The evidence records go into a diagnostic run of the results store and the traces into
-its traces/ folder; the verdict is computed from the records.
+its traces/ folder; the verdict is computed from the records. A collection that fails leaves its run too, which
+is never deleted: an error record in it says why it holds no evidence.
 """
 import hashlib
 import importlib.metadata
@@ -166,6 +167,11 @@ def hello(fingerprint, digest):
             "placement_summary": None}
 
 
+def failure(exc):
+    """The error record (without run_id and seq) of a collection that `exc` stopped."""
+    return {"kind": "error", "error": "runtime_error", "message": (str(exc) or type(exc).__name__)[:500]}
+
+
 def add_command(subparsers):
     """Register `soliton placement (<model.mlpackage> | --probe) [--function F] [--levels plan,trace]
     [--iterations N]`, `soliton placement --plan-all <lowered/coreml> --out <residency.json>`, and `soliton placement
@@ -227,6 +233,7 @@ def run_command(args):
         return 2
     from ..probes import coreml
 
+    run = None
     try:
         with tempfile.TemporaryDirectory() as tmp:
             package = coreml.placement_probe(pathlib.Path(tmp)) if args.probe else args.model
@@ -235,10 +242,17 @@ def run_command(args):
             print(f"placement of {name}")
             run = store.Store(args.store).create_run(hello(hardware.fingerprint(), digest), None)
             with run:
-                records = [run.write(r) for r in collect(package, name=name, levels=levels, iterations=args.iterations,
-                                                          folder=run.path / "traces", function=args.function)]
+                try:
+                    collected = collect(package, name=name, levels=levels, iterations=args.iterations,
+                                        folder=run.path / "traces", function=args.function)
+                except Exception as exc:
+                    run.write(failure(exc))  # the run stays, sealed: it says why it holds no evidence
+                    raise
+                records = [run.write(r) for r in collected]
     except (PlacementError, trace.TraceError, hardware.HardwareError, store.StoreError) as exc:
         print(f"error: {exc}")
+        if run is not None:
+            print(f"the run records the failure: {run.path / 'records.jsonl'}")
         return 1
     result, reasons = evidence.verdict(records)
     print(f"verdict: {result}")
