@@ -1,0 +1,8 @@
+# The files the trust policy protects first: the task contracts, the evaluation oracles, the check itself and
+# its lock (tools/check_trust_policy.py lists the whole protected set). A change to any of them asks for the
+# maintainer's review. GitHub only enforces that when the branch's protection rule requires a review from
+# code owners; this file alone only requests the review.
+/tasks/                          @shanqi
+/harness/soliton_harness/eval/   @shanqi
+/tools/check_trust_policy.py     @shanqi
+/tools/trust-policy.lock         @shanqi

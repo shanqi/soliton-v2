@@ -8,6 +8,9 @@ addopts = "-ra --strict-markers"
 [tool.ruff]
 line-length = 120
 target-version = "py313"
+# The first-party modules are the three packages. Without this, conftest.py at the root would make `conftest` one,
+# and the test files that import their folder's conftest by that name would sort it differently.
+src = ["compiler", "harness", "runtime/python"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

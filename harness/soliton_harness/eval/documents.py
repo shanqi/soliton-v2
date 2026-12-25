@@ -1,13 +1,14 @@
 """Pinned document sets for teacher-forced parity and long-context bands (15-evaluation.md's datasets).
 
-Held-out documents, chosen without a download from public text that ships with Python: chapters of the Python
-language reference that `pydoc` carries (`pydoc_data.topics`), modules of the standard library and its license
-text. None of them is in the calibration text of EXP-0019 and EXP-0040 (the knowledge base's prose and the standard
-library's `json`, `pathlib`, `argparse` and `email` packages).
+Held-out documents, chosen from public text that ships with Python: chapters of the Python language reference
+that `pydoc` carries (`pydoc_data.topics`), modules of the standard library and its license text. None of them is
+in the calibration text of EXP-0019 and EXP-0040 (the knowledge base's prose and the standard library's `json`,
+`pathlib`, `argparse` and `email` packages).
 
-A set is pinned by the hash of its texts. They are read from the Python that runs the harness, so `texts` refuses a
-Python whose texts differ from the pinned ones rather than evaluate other text under the same name; a new pin is a
-new set.
+A set is pinned by the hash of its texts. The texts are those of Python 3.13.7 and are kept beside the package, in
+`../document_data/<set>.json` (its README names each text's origin), so every Python the package runs on evaluates
+the same text. `texts` refuses a file whose texts differ from the pinned ones rather than evaluate other text under
+the same name; a new pin is a new set.
 
 - parity-v1: eight documents, prose, code and a license. Document d is evaluated at the positions after a prefill of
   PREFILL[d] tokens, from under one 64-row chunk to nearly eight, so the evaluated positions follow full chunks,
@@ -18,8 +19,8 @@ new set.
 import hashlib
 import json
 import pathlib
-import sysconfig
 
+DATA = pathlib.Path(__file__).resolve().parents[1] / "document_data"
 DOCUMENT_SETS = {
     "parity-v1": {
         "sources": (("topic", "execmodel"), ("module", "heapq.py"), ("topic", "compound"), ("module", "fractions.py"),
@@ -41,12 +42,10 @@ class DatasetError(ValueError):
     """A document set that cannot be read as pinned."""
 
 
-def _read(kind, name):
-    if kind == "topic":
-        from pydoc_data.topics import topics
-
-        return topics[name]
-    return (pathlib.Path(sysconfig.get_paths()["stdlib"]) / name).read_text(encoding="utf-8")
+def _read(name):
+    """The kept texts of set `name`, by source: {(kind, source): text}."""
+    kept = json.loads((DATA / f"{name}.json").read_text(encoding="utf-8"))
+    return {(document["kind"], document["name"]): document["text"] for document in kept["documents"]}
 
 
 def digest(texts):
@@ -57,11 +56,12 @@ def texts(name):
     """The texts of document set `name`, refused unless they are the pinned ones."""
     spec = DOCUMENT_SETS[name]
     try:
-        found = [_read(kind, source) for kind, source in spec["sources"]]
-    except (OSError, KeyError, ImportError) as exc:
-        raise DatasetError(f"document set {name}: a source cannot be read ({exc})") from None
+        kept = _read(name)
+        found = [kept[source] for source in spec["sources"]]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise DatasetError(f"document set {name}: a source cannot be read ({type(exc).__name__}: {exc})") from None
     if digest(found) != spec["sha256"]:
-        raise DatasetError(f"document set {name}: this Python's texts ({digest(found)[:23]}…) are not the pinned ones "
+        raise DatasetError(f"document set {name}: the kept texts ({digest(found)[:23]}…) are not the pinned ones "
                            f"({spec['sha256'][:23]}…, from {spec['pinned_from']})")
     return found
 

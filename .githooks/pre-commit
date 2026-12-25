@@ -3,15 +3,18 @@
 # (git config soliton.denylist <file outside the working copy>), commits that contain denylisted terms.
 # Enable once per clone: git config core.hooksPath .githooks
 
-staged=$(git diff --cached --name-only --diff-filter=ACMR)
-bad=$(printf '%s\n' "$staged" | grep -E '^knowledge/' || true)
+# Git matches the folder itself (a pathspec from the top of the working tree, in any letter case), and
+# core.quotePath=off prints a name with non-ASCII characters as it is: by default git prints such a name
+# quoted and escaped, which a pattern on the printed text misses.
+bad=$(git -c core.quotePath=off diff --cached --name-only --diff-filter=ACMR -- ':(top,icase)knowledge')
 if [ -n "$bad" ]; then
     echo "pre-commit: knowledge/ is local-only and must not be committed:" >&2
-    printf '  %s\n' $bad >&2
+    printf '%s\n' "$bad" | sed 's/^/  /' >&2
     echo "Unstage with: git restore --staged knowledge/" >&2
     exit 1
 fi
 
+staged=$(git -c core.quotePath=off diff --cached --name-only --diff-filter=ACMR)
 denylist=$(git config --get soliton.denylist || true)
 if [ -n "$denylist" ] && [ -n "$staged" ]; then
     printf '%s\n' "$staged" | python3 tools/check_names.py --denylist "$denylist" --stdin || exit 1

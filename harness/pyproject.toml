@@ -39,4 +39,4 @@ store = "soliton_harness.store:add_command"
 include = ["soliton_harness", "soliton_harness.*"]
 
 [tool.setuptools.package-data]
-soliton_harness = ["prompt_data/*.json"]
+soliton_harness = ["prompt_data/*.json", "document_data/*.json", "document_data/*.txt"]

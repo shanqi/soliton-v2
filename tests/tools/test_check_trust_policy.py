@@ -72,3 +72,30 @@ def test_the_speculative_oracles_schema_and_fixture_tests_are_protected(tool, tr
     assert all(f"{path}: protected file modified" in out for path in protected)
     assert "tests/harness/fixtures/speculative/another-case.json: protected file added" in out
     assert not any(path in out for path in others)
+
+
+def test_the_code_and_data_that_decide_a_verdict_are_protected(tool, tree):
+    """Outside the oracles: the placement verdict, the verdict statistics, the workloads' noise floors, the benchmark
+    matrices, the evaluation report's schema with its fixtures and the tests that pin the evaluation. Their
+    neighbours stay unprotected."""
+    protected = ("harness/soliton_harness/placement/evidence.py", "harness/soliton_harness/stats.py",
+                 "harness/soliton_harness/workloads.py", "harness/matrices/qwen3.8-27b.yaml",
+                 "schemas/soliton-eval-report.v1.schema.json", "schemas/fixtures/valid/soliton-eval-report/parity.json",
+                 "schemas/fixtures/invalid/soliton-eval-report/expected.json", "tests/harness/test_eval_metrics.py",
+                 "tests/harness/test_eval_oracles.py", "tests/harness/test_eval_refs.py",
+                 "tests/harness/test_eval_bundle.py")
+    others = ("harness/soliton_harness/placement/trace.py", "harness/soliton_harness/placement/__init__.py",
+              "harness/soliton_harness/bench.py", "harness/soliton_harness/matrix.py",
+              "schemas/soliton-matrix.v1.schema.json", "schemas/fixtures/valid/soliton-matrix/m.yaml",
+              "tests/harness/test_stats.py", "tests/harness/test_workloads.py")
+    root = tree({**{path: "x = 1\n" for path in protected + others}, "tools/.keep": ""})
+    code, out = tool("check_trust_policy.py", "--root", root, "--approve", "--maintainer", "tester")
+    assert code == 0 and f"recorded {len(protected)} protected files" in out, out
+    for path in protected + others:
+        (root / path).write_text("x = 2\n")
+    (root / "harness/matrices/an-easier-matrix.yaml").write_text("x: 1\n")
+    code, out = tool("check_trust_policy.py", "--root", root)
+    assert code == 1
+    assert all(f"{path}: protected file modified" in out for path in protected)
+    assert "harness/matrices/an-easier-matrix.yaml: protected file added" in out
+    assert not any(f"{path}:" in out for path in others)
