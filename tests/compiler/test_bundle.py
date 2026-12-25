@@ -226,6 +226,24 @@ def test_verify_finds_a_changed_or_missing_file_and_ignores_finders(packaged, tm
     assert any("no package components/text/head_00.mlpackage" in p for p in bundle.verify(copy))
 
 
+def test_verify_says_where_the_schemas_are_read_from_when_there_are_none(tmp_path, monkeypatch, capsys):
+    """The packages hold no copy of the schemas: an install that is not editable finds none beside itself, and the
+    error has to say so, not read as a fault of the bundle. $SOLITON_SCHEMAS names them, as it does for the harness."""
+    schemas = pathlib.Path(__file__).resolve().parents[2] / "schemas"
+    (tmp_path / "b.soliton").mkdir()
+    (tmp_path / "b.soliton" / "manifest.json").write_text("{}")
+    monkeypatch.setenv("SOLITON_SCHEMAS", str(tmp_path / "missing"))
+    assert run("verify", tmp_path / "b.soliton") == 1
+    err = capsys.readouterr().err
+    assert f"no bundle schema at {tmp_path / 'missing' / 'soliton-bundle.v1.schema.json'}" in err
+    assert "$SOLITON_SCHEMAS" in err and "editable install" in err
+    monkeypatch.setenv("SOLITON_SCHEMAS", str(schemas))
+    assert cli.bundle_schema() == schemas / "soliton-bundle.v1.schema.json"
+    assert run("verify", tmp_path / "b.soliton") == 1 and "manifest: " in capsys.readouterr().err
+    monkeypatch.delenv("SOLITON_SCHEMAS")
+    assert cli.bundle_schema() == schemas / "soliton-bundle.v1.schema.json"
+
+
 def test_a_degraded_bundle_needs_leave_and_a_plan_for_other_packages_is_refused(lowered, tmp_path, capsys):
     work, _ = lowered
     out = tmp_path / "b.soliton"

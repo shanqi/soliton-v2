@@ -498,6 +498,20 @@ def add_verify(subparsers):
     p.set_defaults(handler=verify)
 
 
+def bundle_schema():
+    """The bundle manifest's schema file, from $SOLITON_SCHEMAS, else schemas/ of this working copy, as the harness
+    finds its schemas. FileNotFoundError that says so when it is not there: the package holds no copy, so an install
+    that is not editable finds none beside itself."""
+    configured = os.environ.get("SOLITON_SCHEMAS")
+    directory = pathlib.Path(configured) if configured else pathlib.Path(__file__).resolve().parents[3] / "schemas"
+    path = directory / "soliton-bundle.v1.schema.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"no bundle schema at {path}: Soliton reads its schemas from $SOLITON_SCHEMAS, else "
+                                "from schemas/ of the working copy it is installed from (an editable install, as "
+                                "`make env` makes)")
+    return path
+
+
 def verify(args):
     """`soliton verify`: every problem of the manifest against its schema, then of the bundle on disk (its content
     hash, symbolic links, the paths the manifest names); status 1 with any. A manifest too malformed for the second
@@ -506,8 +520,8 @@ def verify(args):
 
     from soliton import bundle
 
-    schema = pathlib.Path(__file__).resolve().parents[3] / "schemas" / "soliton-bundle.v1.schema.json"
     try:
+        schema = bundle_schema()
         manifest = json.loads((args.bundle / "manifest.json").read_text())
         problems = [f"manifest: {e.message} (at /{'/'.join(map(str, e.absolute_path))})" for e in
                     jsonschema.Draft202012Validator(json.loads(schema.read_text())).iter_errors(manifest)]

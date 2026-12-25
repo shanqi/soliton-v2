@@ -4,7 +4,7 @@ import pathlib
 
 import pytest
 
-from soliton_harness import records
+from soliton_harness import records, schemas
 
 FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "schemas" / "fixtures"
 RUN = FIXTURES / "valid" / "soliton-record" / "run.jsonl"
@@ -103,3 +103,18 @@ def test_the_writer_refuses_bad_records_without_writing(tmp_path):
         assert path.read_text() == before
         writer.write(plan)
     assert [r["seq"] for r in records.read(path)] == [0, 1]
+
+
+def test_a_schemas_folder_that_is_not_there_is_named_with_where_it_is_read_from(tmp_path, monkeypatch):
+    """The packages hold no copy of the schemas, so an install that is not editable finds none beside itself: the
+    error says where they are read from, with the variable that names them."""
+    monkeypatch.setenv("SOLITON_SCHEMAS", str(tmp_path / "missing"))
+    schemas.validator.cache_clear()
+    try:
+        with pytest.raises(FileNotFoundError) as refused:
+            records.validate(fixture_records()[0])
+        message = str(refused.value)
+        assert f"no schema soliton-record at {tmp_path / 'missing' / 'soliton-record.v1.schema.json'}" in message
+        assert "$SOLITON_SCHEMAS" in message and "editable install" in message
+    finally:
+        schemas.validator.cache_clear()
