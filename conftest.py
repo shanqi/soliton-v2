@@ -10,9 +10,16 @@ run are skipped, each with the reason, instead of failing:
   without it still fails, and on a macOS that runs bundles nothing here changes any result;
 - the tests in CRASH_BELOW_MIN_OS are skipped before they run. They hand a package of the back end straight to
   Core ML, with no bundle and so no refusal between, and on an older macOS Core ML ends the whole process in them.
+
+Two more rules skip tests that need hardware a virtual machine, such as CI's runner, does not have. On a machine
+that has it nothing here changes any result:
+
+- the tests in NEED_A_NEURAL_ENGINE are skipped where the bench driver finds no Neural Engine;
+- the tests in NEED_TF32 are skipped on a virtual machine.
 """
 import platform
 import re
+import subprocess
 
 import pytest
 
@@ -21,6 +28,21 @@ import pytest
 # file's other tests pass there). Not established: that macOS 27.0.1 is where it starts to pass; it runs, unskipped,
 # on every macOS from the writer's minimum.
 CRASH_BELOW_MIN_OS = ("tests/passes/test_p11_package.py::test_a_segment_instance_packages_decode_and_prefill_together",)
+
+# Tests that assert what Core ML's compute plan puts on the Neural Engine. With no Neural Engine the plan puts
+# every op on the CPU (seen on GitHub's macOS 26 runner, a virtual M1), and they fail.
+NEED_A_NEURAL_ENGINE = (
+    "tests/compiler/test_lower_stage.py::test_every_function_of_a_wider_bundle_is_planned_on_the_neural_engine",
+    "tests/harness/test_placement.py::test_a_named_function_gets_its_own_plan",
+    "tests/harness/test_placement.py::test_the_planned_level_end_to_end",
+)
+# The variant that turns TF32 on and expects the GPU matmul's error to pass the reference's limit. On GitHub's
+# runner the error is 6.1e-07 with TF32 on, as it is with TF32 off. Not established: whether that is the virtual
+# machine's GPU or the M1 under it; the rule is keyed on the virtual machine, the one place it was seen.
+NEED_TF32 = ("tests/harness/test_eval_refs.py::test_the_matmul_check_sees_tf32[1-False]",)
+NO_NEURAL_ENGINE = "needs a Neural Engine for Core ML to plan on; the bench driver finds none on this machine"
+NO_TF32 = ("needs a GPU whose matmul TF32 changes; this is a virtual machine, where the error is the same with "
+           "TF32 on")
 
 
 def _version(text):
@@ -35,6 +57,29 @@ def os_gate():
         return None
     needed, running = MIN_OS.get("macOS"), platform.mac_ver()[0]
     return (needed, running) if needed and running and _version(running) < _version(needed) else None
+
+
+def no_neural_engine():
+    """Whether the bench driver says this machine has no Neural Engine. False where no driver can say: the tests
+    that need its plan skip themselves without one."""
+    try:
+        from soliton_harness import hardware
+    except ImportError:
+        return False
+    try:
+        return not hardware.driver_environment(timeout_s=60).get("ne_cores")
+    except (hardware.HardwareError, ValueError):
+        return False
+
+
+def virtual_machine():
+    """Whether macOS says it runs under a hypervisor (`kern.hv_vmm_present`)."""
+    try:
+        proc = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"], capture_output=True, text=True,
+                              timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.stdout.strip() == "1"
 
 
 def refusal(gate):
@@ -58,6 +103,12 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.skip(
                 reason=f"runs a back-end package on Core ML, which crashes the interpreter here: needs macOS "
                        f"{gate[0]} (the bundle writer's MIN_OS); this is {gate[1]}"))
+    for names, lacking, reason in ((NEED_A_NEURAL_ENGINE, no_neural_engine, NO_NEURAL_ENGINE),
+                                   (NEED_TF32, virtual_machine, NO_TF32)):
+        needing = [item for item in items if item.nodeid in names]
+        if needing and lacking():
+            for item in needing:
+                item.add_marker(pytest.mark.skip(reason=reason))
 
 
 @pytest.hookimpl(hookwrapper=True)

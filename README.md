@@ -24,7 +24,7 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 | `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms), `check_skips.py` (a test run's skipped tests, against the expected ones) |
 | `.githooks/` | the pre-commit guard |
 | `.github/` | the CI workflow (the checks, the Swift build and tests, and every Python test; nothing in it runs a bundle), the skips expected of its test runs, and the code owners of the protected files |
-| `conftest.py` | the rule that skips, on a macOS older than a bundle needs, the tests that need a bundle to run |
+| `conftest.py` | the rules that skip, on a macOS older than a bundle needs, the tests that need a bundle to run, and on a machine with no Neural Engine or on a virtual machine, the tests that need that hardware |
 | `Makefile`, `requirements.lock` | developer entry points; the pinned Python environment |
 | `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` | the license (Apache-2.0) and the notices of third-party material |
 | `AGENTS.md` | rules for contributors and coding agents (`CLAUDE.md` links to it) |
@@ -106,6 +106,9 @@ on `main`: the checks, the Swift build with the interface check on its binaries,
 Python test in the environment of `requirements.lock`, in three parts side by side (`make test-python
 PYTEST_ARGS=...` runs one part here). It runs no bundle and nothing on the Neural Engine, since the runner's
 macOS is older than 27.0.1, and it does not run `check_names.py`, whose denylist stays outside the repository.
+The runner is a virtual machine with no Neural Engine: the three tests that expect Core ML to plan on one, and
+the one that expects TF32 to change a GPU matmul, are skipped there with the reason, by two more rules in the
+root `conftest.py`, and run on any Mac that has the hardware.
 A skipped test checks nothing, so `tools/check_skips.py` compares the skips of each test run with
 `.github/expected-skips.toml`: a test that newly skips there, or a count that changes, fails the job until that
 file records it.

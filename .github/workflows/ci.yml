@@ -148,11 +148,12 @@ jobs:
         run: make env PYTHON=python
       - name: Build the runtime and the bench driver, which the tests run against
         run: make build
-      # What the tests' outcomes depend on, for reading a failure: the driver reports the Neural Engine's cores.
+      # What the tests' outcomes depend on, for reading a failure: whether this is a virtual machine, and the
+      # Neural Engine's cores as the driver reports them (no `ne_cores` means none).
       - name: The machine the tests run on
         run: |
           sw_vers -productVersion
-          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          sysctl machdep.cpu.brand_string hw.ncpu hw.memsize kern.hv_vmm_present
           harness/driver/.build/debug/soliton-bench-driver env
           .venv/bin/python -c "import sys, mlx.core as mx; print(sys.version.split()[0], 'Metal:', mx.metal.is_available(), mx.default_device())"
       - name: Tests
