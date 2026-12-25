@@ -1,0 +1,29 @@
+# The tests CI skips, by test run: tools/check_skips.py fails a job whose run skips a test for a reason that is
+# not here, or skips more or fewer tests than an entry counts. `reason` is text found in the skip's reason, `count`
+# how many tests skip for it on CI's runner (macOS 26, with the Swift packages built), `why` what makes that right
+# there. A run that skips nothing is an empty list. A change of these numbers is a change of what CI tests.
+# `fast` is the checks job's tests, `swift-*` the Swift job's two packages, `python-*` the parts of the Python tests.
+
+fast = []
+swift-driver = []
+python-compiler = []
+
+[[swift-runtime]]
+reason = "needs macOS 27.0.1 to open a bundle"
+count = 16
+why = "the tests that open a bundle as the running macOS: the runner's is older than the bundle writer's minimum"
+
+[[python-passes]]
+reason = "runs a back-end package on Core ML, which crashes the interpreter here: needs macOS 27.0.1"
+count = 4
+why = "one test's four variants, in conftest.py's CRASH_BELOW_MIN_OS: Core ML ends the process in them below the minimum"
+
+[[python-rest]]
+reason = "needs macOS 27.0.1 to run a bundle"
+count = 70
+why = "the tests that run a bundle through either runtime: both refuse one below the bundle writer's minimum"
+
+[[python-rest]]
+reason = "is not in the local cache"
+count = 3
+why = "the tests on a real checkpoint's files, which CI does not download"

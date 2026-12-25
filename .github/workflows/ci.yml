@@ -1,22 +1,36 @@
-# Two jobs. `checks`: the repository checks and the Python test tier that needs neither a bundle to run (macOS
-# 27.0.1) nor the Swift build nor the model stack: the checks are standard library only, and these tests need
-# pytest, jsonschema and pyyaml. `swift`: the Swift tests of the runtime and of the bench driver (`make
-# test-swift`), which use no compiled model; the runtime's tests that open a bundle as the running macOS are
-# skipped below the bundle's minimum, each with that reason in the log. The other Python tests need the whole
-# environment (`make env`), and many a Swift build; run them with `make` on an Apple silicon Mac.
+# Three jobs, on the runner's macOS (26, older than the 27.0.1 a bundle needs) and its Xcode:
+# - `checks`: the repository checks and the tests of the tools, the schemas and the packages. Standard library,
+#   pytest, jsonschema and pyyaml only, so it answers in about a minute. The `python` job runs these tests again.
+# - `swift`: the Swift build, the interface check on what it built, and the Swift tests of the runtime and of the
+#   bench driver (`make build`, `make check-binaries`, `make test-swift`).
+# - `python`: every Python test (`make test-python`) in the whole environment (`make env`) against the Swift build,
+#   in three parts that run side by side: tests/passes, tests/compiler, and all the rest.
+# No job runs a bundle or the Neural Engine: the tests that need a bundle to run are skipped below macOS 27.0.1,
+# each with that reason. A skipped test checks nothing, so each test run's skips are compared with
+# .github/expected-skips.toml (tools/check_skips.py): a skip that is not recorded there fails the job.
+# tools/check_names.py does not run here: its denylist stays outside the repository.
+# tests/tools/test_ci_workflow.py holds this file to the Makefile and to the rules above.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to a pull request stops the run of the older one. Every other run is a group of its own, so each
+# commit on main is run to the end: runs that shared a group would wait for one another, and a third would cancel
+# the one waiting.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash                  # with -o pipefail, so a step that pipes its output still fails
 
 jobs:
   checks:
@@ -25,6 +39,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -49,20 +65,104 @@ jobs:
         run: python tools/check_trust_policy.py
       - name: Tests of the tools, the schemas and the packages
         if: ${{ !cancelled() }}
-        run: python -m pytest -q tests/tools tests/schemas tests/test_packages.py tests/test_os_gate.py
+        run: python -m pytest -q tests/tools tests/schemas tests/test_packages.py --junitxml="$RUNNER_TEMP/fast.xml"
+      - name: The skipped tests are the expected ones (check_skips)
+        if: ${{ !cancelled() }}
+        run: |
+          failed=0
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python tools/check_skips.py --expected .github/expected-skips.toml --run fast \
+            "$RUNNER_TEMP/fast.xml" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || failed=1
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit $failed
 
   swift:
-    name: Swift tests
+    name: Swift build and tests
     runs-on: macos-26            # Apple silicon, with the Xcode whose SDK the interface check reads
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7   # for the two checks below, which use the standard library only
+        with:
+          python-version: "3.13"
       - name: The toolchain and the macOS that ran
         run: |
           swift --version
           sw_vers -productVersion
+      - name: Build the runtime and the bench driver
+        run: make build
+      - name: Interface rules on the build products (check_interfaces --binaries)
+        run: python tools/check_interfaces.py --binaries runtime/.build/debug harness/driver/.build/debug
       - name: Tests of the runtime
-        run: swift test --package-path runtime
+        if: ${{ !cancelled() }}
+        run: swift test --package-path runtime --xunit-output "$RUNNER_TEMP/swift-runtime.xml"
       - name: Tests of the bench driver
         if: ${{ !cancelled() }}
-        run: swift test --package-path harness/driver
+        run: swift test --package-path harness/driver --xunit-output "$RUNNER_TEMP/swift-driver.xml"
+      # Swift Testing writes its report beside the name given, as <name>-swift-testing.xml.
+      - name: The skipped tests are the expected ones (check_skips)
+        if: ${{ !cancelled() }}
+        run: |
+          failed=0
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          for run in swift-runtime swift-driver; do
+            python tools/check_skips.py --expected .github/expected-skips.toml --run "$run" \
+              "$RUNNER_TEMP/$run-swift-testing.xml" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || failed=1
+          done
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit $failed
+
+  python:
+    name: Python tests (${{ matrix.part }})
+    runs-on: macos-26            # Apple silicon: MLX and Core ML run here, on the CPU and the GPU
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: passes
+            tests: tests/passes
+            python: "3.13"
+          - part: compiler
+            tests: tests/compiler
+            python: "3.13"
+          # Everything the other parts do not name, so a new folder of tests runs here without a change to this
+          # file. On Python 3.13.7, the release the evaluation's kept documents were taken from: the test that
+          # compares them with the interpreter's own texts runs on no other.
+          - part: rest
+            tests: --ignore=tests/passes --ignore=tests/compiler
+            python: "3.13.7"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0         # a prompt set is checked against the commit its texts were taken from
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: The whole environment, at the locked versions
+        run: make env PYTHON=python
+      - name: Build the runtime and the bench driver, which the tests run against
+        run: make build
+      # What the tests' outcomes depend on, for reading a failure: the driver reports the Neural Engine's cores.
+      - name: The machine the tests run on
+        run: |
+          sw_vers -productVersion
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          harness/driver/.build/debug/soliton-bench-driver env
+          .venv/bin/python -c "import sys, mlx.core as mx; print(sys.version.split()[0], 'Metal:', mx.metal.is_available(), mx.default_device())"
+      - name: Tests
+        run: make test-python PYTEST_ARGS="${{ matrix.tests }} --junitxml=$RUNNER_TEMP/python.xml"
+      - name: The skipped tests are the expected ones (check_skips)
+        if: ${{ !cancelled() }}
+        run: |
+          failed=0
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          .venv/bin/python tools/check_skips.py --expected .github/expected-skips.toml \
+            --run "python-${{ matrix.part }}" "$RUNNER_TEMP/python.xml" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || failed=1
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit $failed

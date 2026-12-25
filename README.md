@@ -21,9 +21,9 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 | `schemas/` | JSON schemas (v1) for the model spec, IR, bundle manifest, device profile, harness records, evaluation reports, benchmark matrices and prompt sets, with valid and invalid fixtures |
 | `tests/` | tests for the compiler, the passes, the runtime and the harness; repository checks and schema conformance |
 | `tasks/` | protected task contracts: objective, workload, oracle commands, gates |
-| `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms) |
+| `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms), `check_skips.py` (a test run's skipped tests, against the expected ones) |
 | `.githooks/` | the pre-commit guard |
-| `.github/` | the CI workflow (the checks and the tests that need no bundle, no Swift build and no model stack) and the code owners of the protected files |
+| `.github/` | the CI workflow (the checks, the Swift build and tests, and every Python test; nothing in it runs a bundle), the skips expected of its test runs, and the code owners of the protected files |
 | `conftest.py` | the rule that skips, on a macOS older than a bundle needs, the tests that need a bundle to run |
 | `Makefile`, `requirements.lock` | developer entry points; the pinned Python environment |
 | `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` | the license (Apache-2.0) and the notices of third-party material |
@@ -100,6 +100,15 @@ test, in its four variants, that hands a back-end package straight to Core ML, w
 (`make test-swift`) pass there too: the runtime's tests that open a bundle as the running macOS are skipped
 with the reason (`needs macOS 27.0.1 to open a bundle`), by the `opensABundle` condition in
 `runtime/Tests/SolitonRuntimeTests/Support.swift`.
+
+**CI** (`.github/workflows/ci.yml`) runs on GitHub's macOS 26 runner, for every pull request and every commit
+on `main`: the checks, the Swift build with the interface check on its binaries, the Swift tests, and every
+Python test in the environment of `requirements.lock`, in three parts side by side (`make test-python
+PYTEST_ARGS=...` runs one part here). It runs no bundle and nothing on the Neural Engine, since the runner's
+macOS is older than 27.0.1, and it does not run `check_names.py`, whose denylist stays outside the repository.
+A skipped test checks nothing, so `tools/check_skips.py` compares the skips of each test run with
+`.github/expected-skips.toml`: a test that newly skips there, or a count that changes, fails the job until that
+file records it.
 
 ### Convert and run
 
