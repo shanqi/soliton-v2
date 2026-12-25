@@ -42,14 +42,14 @@ case "run":
     else { fail(usage) }
     var capacity: Int?
     if let given = opts["capacity"] {
-        guard let value = Int(given), value > 0 else { fail(usage) }
+        guard let value = Int(given), value > 0, value <= Int(UInt32.max) else { fail(usage) }
         capacity = value
     }
     let known: Set = ["bundle", "prompt-file", "generate", "trials", "warmup", "units", "kv", "capacity"]
     if let unknown = opts.keys.sorted().first(where: { !known.contains($0) }) { fail("unknown option --\(unknown); \(usage)") }
     do {
+        let total = try BundleRun.trialCount(trials: trials, warmup: warmup)
         let prompt = try JSONDecoder().decode([Int32].self, from: Data(contentsOf: URL(fileURLWithPath: promptFile)))
-        let total = warmup + trials
         let report = try BundleRun.execute(bundle: bundle, prompt: prompt, generate: generate, trials: trials,
                                            warmup: warmup, units: units, kvBuffers: kv, capacity: capacity) { i, t in
             let first = Double(t.tokenTimesNs[0]), last = Double(t.tokenTimesNs[t.tokenTimesNs.count - 1])
@@ -130,11 +130,14 @@ case "residency":
         fail("\(error)")
     }
 
-default:
+case nil:
     // With no subcommand, the driver reports the runtime it links.
     let linked = BenchCore.runtimeABIVersion
     guard linked == BenchCore.expectedABIVersion else {
         fail("runtime ABI \(linked), expected \(BenchCore.expectedABIVersion)")
     }
     print("soliton-bench-driver: runtime ABI \(linked)")
+
+case let unknown?:
+    fail("unknown command \(unknown); the commands are env, run, predict, plan and residency")
 }

@@ -333,6 +333,31 @@ def test_the_newest_driver_build_is_used(tmp_path, monkeypatch):
         hardware.driver_path(tmp_path / "missing")
 
 
+def test_the_driver_refuses_a_command_it_does_not_have_and_trial_counts_that_do_not_add_up(tmp_path, monkeypatch):
+    """The built driver itself: a misspelled command once printed the runtime's ABI with status 0, as no command does,
+    and a warm-up count whose sum with the trials overflows once stopped the process with a trap and no message."""
+    monkeypatch.delenv("SOLITON_DRIVER", raising=False)
+    try:
+        driver = hardware.driver_path()
+    except hardware.HardwareError as exc:
+        pytest.skip(str(exc))
+
+    def run(*argv):
+        return subprocess.run([str(driver), *argv], capture_output=True, text=True, timeout=60)
+
+    assert run().returncode == 0 and "runtime ABI" in run().stdout
+    unknown = run("plans", "--model", "m.mlmodelc")
+    assert unknown.returncode == 1 and unknown.stdout == ""
+    assert "unknown command plans; the commands are env, run, predict, plan and residency" in unknown.stderr
+    prompt = tmp_path / "prompt.json"
+    prompt.write_text("[1, 2, 3]")
+    for flags, said in ((("--warmup", str(2**63 - 1)), "together are more than a count holds"),
+                        (("--capacity", str(2**32)), "usage: run --bundle")):
+        refused = run("run", "--bundle", str(tmp_path / "none.soliton"), "--prompt-file", str(prompt),
+                      "--generate", "1", *flags)
+        assert refused.returncode == 1 and said in refused.stderr, (flags, refused.returncode, refused.stderr)
+
+
 def test_peak_footprint_counts_this_process():
     assert hardware.peak_footprint(os.getpid()) > 1 << 20
 

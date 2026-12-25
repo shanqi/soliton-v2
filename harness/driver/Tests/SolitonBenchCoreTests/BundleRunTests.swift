@@ -116,6 +116,18 @@ func clocks(_ clock: FakeClock, thermal: String = "nominal") -> BenchClocks {
     #expect(engine.calls.isEmpty)
 }
 
+@Test func trialCountsThatDoNotAddUpAreRefusedWhereTheSumWouldTrap() throws {
+    let clock = FakeClock()
+    let engine = FakeEngine(clock: clock)
+    #expect(try BundleRun.trialCount(trials: 3, warmup: 1) == 4)
+    #expect(throws: BundleRunError.tooManyTrials) { try BundleRun.trialCount(trials: 1, warmup: .max) }
+    #expect(throws: BundleRunError.noTrials) { try BundleRun.trialCount(trials: 1, warmup: -1) }
+    #expect(throws: BundleRunError.tooManyTrials) {
+        try BundleRun.trials(engine: engine, prompt: [1], generate: 1, trials: 1, warmup: .max, clocks: clocks(clock))
+    }
+    #expect(engine.calls.isEmpty)
+}
+
 @Test func progressReportsEveryTrialInOrder() throws {
     let clock = FakeClock()
     var seen: [Int] = []

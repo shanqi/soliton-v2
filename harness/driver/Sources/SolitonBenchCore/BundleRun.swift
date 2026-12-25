@@ -90,12 +90,14 @@ public enum BundleRunError: Error, CustomStringConvertible {
     case emptyPrompt
     case nothingToGenerate
     case noTrials
+    case tooManyTrials
 
     public var description: String {
         switch self {
         case .emptyPrompt: "the prompt has no tokens"
         case .nothingToGenerate: "a trial generates at least one token"
         case .noTrials: "a run has at least one trial"
+        case .tooManyTrials: "the warm-up and the measured trials together are more than a count holds"
         }
     }
 }
@@ -131,15 +133,24 @@ public struct BenchClocks: Sendable {
 /// runtime's counters after each step (a struct copy); the session's reset, the thermal readings and every other
 /// reading come before the start or after the last token.
 public enum BundleRun {
+    /// The trials of a run, warm-up ones included: at least one measured trial, no negative warm-up, and a sum that
+    /// a count holds (an error, where the addition would trap).
+    public static func trialCount(trials: Int, warmup: Int) throws -> Int {
+        guard trials >= 1, warmup >= 0 else { throw BundleRunError.noTrials }
+        let (total, overflow) = warmup.addingReportingOverflow(trials)
+        guard !overflow else { throw BundleRunError.tooManyTrials }
+        return total
+    }
+
     public static func trials(engine: BenchEngine, prompt: [Int32], generate: Int, trials: Int, warmup: Int,
                               clocks: BenchClocks = .system,
                               progress: ((Int, TrialResult) -> Void)? = nil) throws -> [TrialResult] {
         guard let last = prompt.last else { throw BundleRunError.emptyPrompt }
         guard generate >= 1 else { throw BundleRunError.nothingToGenerate }
-        guard trials >= 1, warmup >= 0 else { throw BundleRunError.noTrials }
+        let total = try trialCount(trials: trials, warmup: warmup)
         let head = Array(prompt.dropLast())
         var results: [TrialResult] = []
-        for index in 0..<(warmup + trials) {
+        for index in 0..<total {
             try engine.reset()
             let before = try engine.counters()
             var times = [UInt64](), tokens = [Int32]()
