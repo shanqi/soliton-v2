@@ -8,11 +8,13 @@ import sys
 import time
 
 import pytest
-from test_bench import ENV, FINGERPRINT, MS, FakeEngines, Readings, ne_arm  # noqa: F401
+from test_bench import ENV, FINGERPRINT, MS, FakeEngines, Readings, driver, ne_arm  # noqa: F401
 
 from soliton_harness import bench, energy, store
 
 S = 10**9
+# `driver`, imported above, is test_bench's fixture for every test: a bench names its driver, and these runs never
+# start one, so none has to be built
 
 
 def plist(elapsed_ns, end_ns=None, **powers):
