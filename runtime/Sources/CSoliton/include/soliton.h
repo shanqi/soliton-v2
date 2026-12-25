@@ -13,7 +13,11 @@
  * ABI 2 (ADR-048) keeps every call of ABI 1 as it was and adds the speculative driver: a session asks for its driver
  * by name (`driver`), and a speculative session steps by soliton_speculate. Fields added to an option struct begin past
  * the end of its ABI 1 sizeof (a `reserved` field fills what was its tail padding), so an ABI 1 caller's struct never
- * reaches them. */
+ * reaches them.
+ *
+ * ABI 3 keeps every call of ABI 2 as it was and adds soliton_stop_tokens, the tokens a speculative session's steps
+ * end at. It also refuses, with SOLITON_E_INVALID, every prefill and step of a session that an earlier call left
+ * part-way, until soliton_reset: ABI 2 ran them on states its position did not describe. */
 #ifndef SOLITON_H
 #define SOLITON_H
 
@@ -24,7 +28,7 @@
 extern "C" {
 #endif
 
-#define SOLITON_ABI_VERSION 2u
+#define SOLITON_ABI_VERSION 3u
 
 typedef enum {
     SOLITON_OK = 0,
@@ -172,14 +176,19 @@ soliton_status soliton_prepare(soliton_session* s);
 /* Every token of `tokens` into the states, by the session's prefill route: the prefill program over the bundle's
  * chunks, or decode steps (always where the bundle has no prefill program). It gives no logits and draws nothing from
  * the session's sampler; a prompt's last token goes through soliton_decode. The two routes compute the states by
- * different functions, so the logits that follow differ by their rounding. A prefill that fails leaves the session
- * part-way through: reset it. A speculative session prefills by the prefill program (verify calls where the bundle has
- * none), its drafter taking the prompt's hidden rows, and a prompt's last token goes through soliton_speculate; a
- * prefill refused for the KV capacity changes nothing. */
+ * different functions, so the logits that follow differ by their rounding. A speculative session prefills by the
+ * prefill program (verify calls where the bundle has none), its drafter taking the prompt's hidden rows, and a
+ * prompt's last token goes through soliton_speculate.
+ *
+ * A prefill or a step refused for its arguments or the KV capacity changes nothing. So does one of an autoregressive
+ * session that fails before any of its calls wrote a state other than a KV cache (a function that does not load, say):
+ * it may be made again. Any other failure leaves the session part-way through the call: its states hold some of the
+ * call's tokens, which its position does not count, and every later soliton_prefill, soliton_decode and
+ * soliton_speculate is refused with SOLITON_E_INVALID until soliton_reset. */
 soliton_status soliton_prefill(soliton_session* s, const int32_t* tokens, size_t n);
 
 /* One decode step of `token` at the session's position: its logits, and the token the program samples. Refused on a
- * speculative session. */
+ * speculative session. A step that fails may leave the session part-way (soliton_prefill). */
 soliton_status soliton_decode(soliton_session* s, int32_t token);
 
 /* ABI 2. One step of a speculative session from `token`, the token at its position: the verify program checks
@@ -191,9 +200,17 @@ soliton_status soliton_decode(soliton_session* s, int32_t token);
  * rollback (iii)), the KV capacity and `max_tokens` - 1 allow. A prompt's last token's step (the first after a
  * prefill, a reset or the session's creation) verifies no draft: the token goes through verify with one live row
  * (ADR-047), or through decode with SOLITON_RESIDENT_VERIFY_DECODE. Refused on an autoregressive session. A step that
- * fails leaves the session part-way: reset it. */
+ * fails past its arguments and the KV capacity leaves the session part-way (soliton_prefill). */
 soliton_status soliton_speculate(soliton_session* s, int32_t token, const int32_t* drafts, size_t n_drafts,
                                  int32_t* out_tokens, size_t max_tokens, size_t* out_n);
+
+/* ABI 3. The tokens a speculative session's steps end at, `n` of them (0: none, the default; `tokens` may then be
+ * NULL), in place of any set before; a reset keeps them. A step emits such a token last: a draft after it is not
+ * accepted, however right, and is rolled back as a rejected one, so the position and the states are those of plain
+ * decoding to that token. A caller that ends a turn at a token (an end-of-text id, say) names it here first: without
+ * it, the step that emits the token may accept drafts after it, which the states then hold and the next turn follows.
+ * Refused on an autoregressive session, whose steps emit one token each. */
+soliton_status soliton_stop_tokens(soliton_session* s, const int32_t* tokens, size_t n);
 
 /* The last decode step's float32 logits, n of them (the vocabulary); valid until the session's next call. After a
  * speculative step, the rows its emitted tokens were chosen from, one after another: n is their number times the

@@ -5,6 +5,7 @@ or a second session repeats a run; and the C ABI refuses what it refuses with th
 runs on the Neural Engine here. The library is the newest build (`make build`) or $SOLITON_RUNTIME_LIB."""
 import ctypes
 import os
+import re
 
 import numpy as np
 import pytest
@@ -27,6 +28,52 @@ def lib():
         return binding.library()
     except (FileNotFoundError, OSError) as exc:
         pytest.skip(f"no runtime library here: {exc}")
+
+
+def test_the_binding_declares_every_function_of_the_header(lib):
+    """Each function soliton.h declares has its argument types declared here: a call the binding does not know would
+    be made with ctypes' guesses."""
+    header = (binding.RUNTIME / "Sources" / "CSoliton" / "include" / "soliton.h").read_text()
+    declared = sorted(set(re.findall(r"^[a-z_0-9* ]+?\b(soliton_[a-z_]+)\(", header, re.MULTILINE)))
+    assert {"soliton_abi_version", "soliton_speculate", "soliton_stop_tokens"} <= set(declared)
+    assert [name for name in declared if getattr(lib, name).argtypes is None] == []
+
+
+class StepsOfTwo:
+    """The calls of a session's `generate`, in place of the library: each speculative step emits the next two tokens
+    of 1, 2, 3, ..."""
+
+    def __init__(self):
+        self.calls, self.next = [], 1
+
+    def soliton_prefill(self, handle, tokens, n):
+        self.calls.append(("prefill", n))
+        return 0
+
+    def soliton_stop_tokens(self, handle, tokens, n):
+        self.calls.append(("stop_tokens", [tokens[i] for i in range(n)]))
+        return 0
+
+    def soliton_speculate(self, handle, token, drafts, n_drafts, out, max_tokens, out_n):
+        n = min(2, max_tokens)
+        for i in range(n):
+            out[i] = self.next + i
+        self.next += n
+        out_n._obj.value = n
+        self.calls.append(("speculate", token))
+        return 0
+
+
+def test_generate_gives_a_speculative_session_its_stop_tokens():
+    """A speculative session's `generate` hands `stop` to the runtime before its prefill, so that the step that emits
+    one of them ends at it; none clears the tokens of an earlier call."""
+    calls = StepsOfTwo()
+    session = binding.Session(calls, None, "speculative")
+    assert session.generate([9, 8], 8, stop={4, 30}, keep_logits=False) == ([1, 2, 3, 4], [])
+    assert calls.calls == [("stop_tokens", [4, 30]), ("prefill", 1), ("speculate", 8), ("speculate", 2)]
+    calls.calls = []
+    assert session.generate([9, 8], 3, keep_logits=False) == ([5, 6, 7], [])
+    assert calls.calls[0] == ("stop_tokens", [])
 
 
 def prototype_run(path, prompt, n, prefill=True):

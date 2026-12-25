@@ -823,3 +823,148 @@ final class Held: @unchecked Sendable {
     #expect(throws: SolitonError.self) { try session.prefill([4, 5, 6]) }
     #expect(session.logits == nil && session.nextToken == nil)
 }
+
+// -------------------------------------------------------------------- a call that fails part-way through its program
+
+/// The loads and calls of `twoCalls` that fail next, each once, by function.
+final class Failures: @unchecked Sendable {
+    var loads: Set<String> = [], calls: Set<String> = []
+}
+
+/// Loads the functions of `inner` but those `failures` refuses.
+final class RefusingLoader: FunctionLoader, @unchecked Sendable {
+    let inner: RowLoader, failures: Failures
+
+    init(_ inner: RowLoader, _ failures: Failures) {
+        self.inner = inner
+        self.failures = failures
+    }
+
+    func load(_ spec: FunctionSpec, bundle: URL) throws -> LoadedFunction {
+        if failures.loads.remove(spec.key) != nil { throw SolitonError(.residency, "\(spec.key): cannot load") }
+        return try inner.load(spec, bundle: bundle)
+    }
+}
+
+/// A runtime whose decode program calls two functions, each loaded when the run calls it: the speculative tests'
+/// target (a recurrence kept in a state, which fails a call that is not at the position its states hold), then a
+/// function without states.
+func twoCalls(_ failures: Failures) -> Runtime {
+    let kv = StateSpec(kind: "kv", layers: [0], shapePerLayer: [1, nil], dtype: "fp16", names: ["kv"], buckets: [64],
+                       pattern: "readonly_io")
+    let recurrent = StateSpec(kind: "recurrent", layers: [0], shapePerLayer: [1], dtype: "fp32", names: ["s"],
+                              buckets: [], pattern: nil)
+    let count = StateSpec(kind: "conv", layers: [0], shapePerLayer: [1], dtype: "fp32", names: ["n"], buckets: [],
+                          pattern: nil)
+    let first = spec("sb00.decode_t64", rows: 1, state: true, inputs: ["position"])
+    let second = spec("sb01.decode_t64", rows: 1, state: false, inputs: ["position"], head: false)
+    let ports = [("position", "position"), ("tokens", "tokens")]
+    let program = [
+        step(0, op: "predict", function: first.key, named: ports,
+             out: [("hidden_out", "h_out"), ("next", "next_token"), ("logits", "logits")], states: ["s[0]", "n[0]"],
+             attrs: ["shape": .array([.number("1"), .number("2"), .number("1"), .number("1")])]),
+        step(1, op: "predict", function: second.key, named: ports, out: [("hidden_out", "h2")]),
+    ]
+    let target = targetBody(capacity: 64)
+    func failing(_ key: String, _ body: RowFunction.Body? = nil) -> RowFunction.Body {
+        { inputs, state, outputs, rows in
+            if failures.calls.remove(key) != nil { throw SolitonError.runtime("the call of \(key) failed") }
+            try body?(inputs, state, outputs, rows)
+        }
+    }
+    let loader = RefusingLoader(RowLoader([first.key: failing(first.key, target), second.key: failing(second.key)]),
+                                failures)
+    let manifest = BundleManifest(url: URL(fileURLWithPath: "/nonexistent"), component: "text",
+                                  states: [kv, recurrent, count], functions: [first.key: first, second.key: second],
+                                  programs: ["decode_t64": program])
+    return Runtime(bundle: manifest, loader: loader, loading: .onCall)
+}
+
+/// The error of `body`, which must fail.
+func failure(_ body: () throws -> Void) -> SolitonError? {
+    do {
+        try body()
+        Issue.record("the call did not fail")
+    } catch let e as SolitonError {
+        return e
+    } catch {
+        Issue.record("\(error)")
+    }
+    return nil
+}
+
+@Test(arguments: [(["sb01.decode_t64"], [String]()), (["sb00.decode_t64"], []), ([], ["sb01.decode_t64"])])
+func aCallAfterOneThatFailedPartWayIsRefusedUntilAReset(_ calls: [String], _ loads: [String]) throws {
+    // A decode step fails after its program's first call advanced the states by the step's token (the second
+    // function's call or load fails), or in that call itself. The step made again would run its token on states
+    // that may hold it already and give another token than plain decode's, without an error: it is refused, and so
+    // is every other call, until a reset.
+    let failures = Failures()
+    let session = try twoCalls(failures).session()
+    let want = reference([3], 4)
+    if loads.isEmpty { #expect(try session.decode(3).next == want[0]) }      // a load fails in the first step
+    let token = loads.isEmpty ? want[0] : 3, position = session.position
+    failures.calls = Set(calls)
+    failures.loads = Set(loads)
+    let first = try #require(failure { try session.decode(token) })
+    #expect(first.kind == (loads.isEmpty ? .runtime : .residency) && session.position == position)
+    let retries: [() throws -> Void] = [{ _ = try session.decode(token) }, { try session.prefill([token]) }]
+    for again in retries {
+        let refused = try #require(failure(again))
+        #expect(refused.kind == .invalid && refused.message.contains("reset the session"), "\(refused.message)")
+        #expect(refused.message.contains(first.message) && session.position == position)
+    }
+    try session.reset()
+    #expect(try session.generate([3], maxTokens: 4).0 == want)
+}
+
+@Test func aStepThatFailsBeforeItsProgramChangesAStateMayBeMadeAgain() throws {
+    // The first function's load fails before any call: the states are as they were, and the step made again is plain
+    // decode's.
+    let failures = Failures()
+    let session = try twoCalls(failures).session()
+    let want = reference([3], 3)
+    failures.loads = ["sb00.decode_t64"]
+    #expect(failure { try session.decode(3) }?.kind == .residency && session.position == 0)
+    #expect(try session.decode(3).next == want[0] && session.decode(want[0]).next == want[1])
+    #expect(try session.decode(want[1]).next == want[2] && session.position == 3)
+}
+
+/// A caller's drafter that proposes nothing and fails to take the target's rows when asked.
+final class FailingDrafter: Drafter {
+    let name = "failing", functions: Set<String> = []
+    var fails = false
+
+    func reset() throws {}
+    func release() throws {}
+    func prepare() throws {}
+
+    func accept(_ rows: TargetRows) throws {
+        if fails {
+            fails = false
+            throw SolitonError.runtime("the drafter took no rows")
+        }
+    }
+
+    func propose(after token: Int32, at position: Int, count: Int) throws -> [Int32] { [] }
+}
+
+@Test func aSpeculativeStepAfterOneThatFailedIsRefusedUntilAReset() throws {
+    // The drafter fails to take the rows a step's verify call put into the states: the position is past the step's
+    // token, which the step made again would run a second time.
+    let drafter = FailingDrafter()
+    let speculation = try Speculation(session: try speculativeRuntime().0.session(), drafter: .custom(drafter))
+    let prompt: [Int32] = [6, 5, 4], want = reference(prompt, 5)
+    try speculation.prefill(Array(prompt.dropLast()))
+    #expect(try speculation.step(4) == [want[0]])
+    drafter.fails = true
+    let first = try #require(failure { _ = try speculation.step(want[0]) })
+    #expect(first.kind == .runtime)
+    let retries: [() throws -> Void] = [{ _ = try speculation.step(want[0]) }, { try speculation.prefill([want[0]]) }]
+    for again in retries {
+        let refused = try #require(failure(again))
+        #expect(refused.kind == .invalid && refused.message.contains("reset the session"), "\(refused.message)")
+    }
+    try speculation.reset()
+    #expect(try speculation.generate(prompt, maxTokens: 5) == want)
+}

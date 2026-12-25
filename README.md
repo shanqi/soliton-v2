@@ -9,7 +9,7 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 > of the 27B bundle is planned on the Neural Engine (`ne_planned`). Traced placement and the run against
 > the M1 contract in `tasks/m1-qwen38-27b-4bit-exact/` come next, after the Qwen3.5-9B rung. M2 adds
 > native 4-bit encodings (`lut4-gN`, `int8-pc`) and speculative decoding with the model's MTP head, which
-> the Swift runtime's C ABI 2 runs (`soliton speculate` records its streams for the exactness oracle).
+> the Swift runtime's C ABI runs (`soliton speculate` records its streams for the exactness oracle).
 
 ## Repository layout
 

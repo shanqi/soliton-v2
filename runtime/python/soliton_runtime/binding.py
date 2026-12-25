@@ -15,7 +15,7 @@ import pathlib
 
 import numpy as np
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 STATUS = {1: "SOLITON_E_INVALID", 2: "SOLITON_E_IO", 3: "SOLITON_E_FORMAT", 4: "SOLITON_E_UNSUPPORTED_OS",
           5: "SOLITON_E_RESIDENCY", 6: "SOLITON_E_RUNTIME", 7: "SOLITON_E_CAPACITY", 8: "SOLITON_E_MEMORY"}
 UNITS = {"cpu_and_ne": 0, "cpu_only": 1}
@@ -104,6 +104,7 @@ def library(path=None):
         "soliton_decode": (status, [handle, i32]),
         "soliton_speculate": (status, [handle, i32, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(i32),
                                        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]),
+        "soliton_stop_tokens": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t]),
         "soliton_logits": (status, [handle, ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
                                     ctypes.POINTER(ctypes.c_size_t)]),
         "soliton_sample": (status, [handle, ctypes.POINTER(Sampling), ctypes.POINTER(i32)]),
@@ -198,6 +199,13 @@ class Session:
         tokens = [int(t) for t in out[:n.value]]
         return (tokens, self.logits().reshape(len(tokens), -1)) if logits else tokens
 
+    def stop_tokens(self, ids):
+        """The tokens a speculative session's steps end at from now on (none by default), in place of any set before:
+        a step emits one last, and the drafts after it are rolled back, so the states are plain decode's to it."""
+        ids = np.ascontiguousarray(sorted(ids), np.int32)
+        _check(self.lib, self.lib.soliton_stop_tokens(
+            self.handle, ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if len(ids) else None, len(ids)))
+
     def logits(self):
         """The last step's logits, a copy: (V,) after a decode step, the speculative rows one after another after a
         speculative step."""
@@ -229,10 +237,12 @@ class Session:
         """The prompt prefilled but its last token, which decode (or, speculative, each step) takes and continues
         from: ([tokens], [logits]), up to `max_tokens` tokens or a token of `stop`, kept last; without `keep_logits`
         the logits are not copied out (an empty list). A speculative session's drafts are its bundle drafter's or, for a
-        caller's drafter, `drafts(tokens so far)`'s, and no step emits past `max_tokens`; a step that emits a token of
-        `stop` may have accepted drafts after it, which the states hold."""
+        caller's drafter, `drafts(tokens so far)`'s, and no step emits past `max_tokens`; `stop` becomes its stop
+        tokens (`stop_tokens`), so the step that emits one ends at it and the states hold nothing past it."""
         if not prompt:
             raise SolitonError(1, "an empty prompt")
+        if self.driver == "speculative":
+            self.stop_tokens(stop)
         self.prefill(list(prompt[:-1]))
         token, tokens, logits = prompt[-1], [], []
         while len(tokens) < max_tokens:

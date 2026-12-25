@@ -231,6 +231,19 @@ public func soliton_speculate(_ s: OpaquePointer?, _ token: Int32, _ drafts: Uns
 }
 
 @c @implementation
+public func soliton_stop_tokens(_ s: OpaquePointer?, _ tokens: UnsafePointer<Int32>?, _ n: Int) -> soliton_status {
+    call {
+        let h = try handle(s)
+        guard let speculation = h.speculation else {
+            throw SolitonError.invalid("soliton_stop_tokens: the session's driver is autoregressive, whose steps "
+                                       + "emit one token each")
+        }
+        guard n >= 0, tokens != nil || n == 0 else { throw SolitonError.invalid("soliton_stop_tokens: no tokens") }
+        speculation.stop = n == 0 ? [] : Set(UnsafeBufferPointer(start: tokens, count: n))
+    }
+}
+
+@c @implementation
 public func soliton_logits(_ s: OpaquePointer?, _ out: UnsafeMutablePointer<UnsafePointer<Float>?>?,
                            _ n: UnsafeMutablePointer<Int>?) -> soliton_status {
     call {

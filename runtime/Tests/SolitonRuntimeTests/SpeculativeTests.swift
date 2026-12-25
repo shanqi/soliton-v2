@@ -612,6 +612,49 @@ func theBundlesDrafterIsHandedTheRightRowsThroughRollbacks(_ prefill: Bool, _ dr
     #expect(Array(back.halves()) == Array(t.halves()))
 }
 
+/// A prompt and a stop token that plain decoding emits third after it and nowhere else in its first five tokens: the
+/// step after the prompt's last token's takes it as its second draft, with a right draft after it.
+func stopCase() -> (prompt: [Int32], stop: Int32, want: [Int32]) {
+    for last in Int32(0)..<Int32(vocab) {
+        let prompt: [Int32] = [5, 9, 2, last]
+        let want = reference(prompt, 8)
+        if !want[0..<2].contains(want[2]) && !want[3...4].contains(want[2]) { return (prompt, want[2], want) }
+    }
+    fatalError("no prompt whose third token is a stop token inside a step")
+}
+
+@Test func aStopTokenEndsItsStepAndTheStatesHoldNothingPastIt() throws {
+    // A turn stops at a token its step accepted as a draft, with right drafts after it. The states must then hold
+    // what plain decode's hold, the tokens before the stop token, so that the next turn is plain decode of the
+    // conversation: the drafts after the stop token are rolled back as rejected ones are.
+    let (prompt, stop, want) = stopCase()
+    let turn: [Int32] = [9, 8, 7]
+    let plain = try speculativeRuntime().0.session()
+    let first = try plain.generate(prompt, maxTokens: 8, stop: [stop]).0
+    let position = plain.position
+    let second = try plain.generate([stop] + turn, maxTokens: 6).0
+    #expect(first == Array(want[0...2]) && position == prompt.count + 2)
+    #expect(second == reference(prompt + first + turn, 6))
+
+    let (runtime, _) = speculativeRuntime()
+    let speculation = try Speculation(session: try runtime.session(), drafter: .bundle, depth: 3)
+    #expect(try speculation.generate(prompt, maxTokens: 8, stop: [stop]) == first)
+    #expect(speculation.session.position == position && speculation.stop.isEmpty)
+    #expect(speculation.session.stats.draftedTokens == 3 && speculation.session.stats.acceptedTokens == 1)
+    #expect(try speculation.generate([stop] + turn, maxTokens: 6) == second)
+
+    // the same by steps, with the caller's drafts and the driver's own stop tokens
+    let caller = try Speculation(session: try speculativeRuntime().0.session(), drafter: .caller, depth: 3)
+    caller.stop = [stop]
+    try caller.prefill(Array(prompt.dropLast()))
+    #expect(try caller.step(prompt.last!) == [want[0]])
+    #expect(try caller.step(want[0], drafts: Array(want[1...3])) == Array(want[1...2]))
+    #expect(caller.session.position == position && caller.replay == [want[0], want[1]])
+    caller.stop = []                                           // and without them a step emits every draft it accepts
+    #expect(try caller.step(stop, drafts: Array(want[3...5])) == Array(want[3...6]))
+    #expect(caller.session.stats.restores == 1 && caller.session.stats.replayedRows == 2)
+}
+
 // ------------------------------------------------------------------------------------------- the C ABI (ABI 2)
 
 func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: UInt32 = 0)
@@ -705,6 +748,42 @@ func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: 
     #expect(Unmanaged<SessionHandle>.fromOpaque(UnsafeRawPointer(session!)).takeUnretainedValue().speculation == nil)
     soliton_session_destroy(session)
     soliton_bundle_close(handle)
+}
+
+@Test func theCABIEndsASpeculativeStepAtTheSessionsStopTokens() throws {
+    let (prompt, stop, want) = stopCase()
+    let (runtime, _) = speculativeRuntime()
+    var (status, s, b) = abiSession(runtime, driver: SOLITON_DRIVER_AUTOREGRESSIVE.rawValue)
+    #expect(status == SOLITON_OK)
+    #expect(soliton_stop_tokens(s, [stop], 1) == SOLITON_E_INVALID)
+    #expect(lastError().contains("the session's driver is autoregressive"))
+    soliton_session_destroy(s)
+    soliton_bundle_close(b)
+    (status, s, b) = abiSession(runtime, driver: SOLITON_DRIVER_SPECULATIVE.rawValue,
+                                drafter: SOLITON_DRAFTER_CALLER.rawValue, depth: 3)
+    defer {
+        soliton_session_destroy(s)
+        soliton_bundle_close(b)
+    }
+    try #require(status == SOLITON_OK, "\(lastError())")
+    var out = [Int32](repeating: -1, count: 8), n = 0
+    var stats = soliton_step_stats()
+    stats.size = UInt32(MemoryLayout<soliton_step_stats>.size)
+    #expect(soliton_stop_tokens(s, nil, 1) == SOLITON_E_INVALID && lastError().contains("no tokens"))
+    #expect(soliton_stop_tokens(s, [stop, 77], 2) == SOLITON_OK, "\(lastError())")
+    for turn in 0..<2 {                                        // a reset keeps the stop tokens
+        #expect(soliton_prefill(s, prompt, prompt.count - 1) == SOLITON_OK)
+        #expect(soliton_speculate(s, prompt.last!, nil, 0, &out, 8, &n) == SOLITON_OK && n == 1 && out[0] == want[0])
+        #expect(soliton_speculate(s, want[0], Array(want[1...3]), 3, &out, 8, &n) == SOLITON_OK, "\(lastError())")
+        #expect(n == 2 && Array(out[0..<2]) == Array(want[1...2]))
+        #expect(soliton_stats(s, &stats) == SOLITON_OK)
+        #expect(Int(stats.position) == prompt.count + 2 && stats.drafted_tokens == 3 && stats.accepted_tokens == 1)
+        if turn == 0 { #expect(soliton_reset(s) == SOLITON_OK) }
+    }
+    #expect(soliton_stop_tokens(s, nil, 0) == SOLITON_OK)       // none: the next step emits every draft it accepts
+    #expect(soliton_speculate(s, stop, Array(want[3...5]), 3, &out, 8, &n) == SOLITON_OK, "\(lastError())")
+    #expect(n == 4 && Array(out[0..<4]) == Array(want[3...6]))
+    #expect(soliton_stats(s, &stats) == SOLITON_OK && stats.restores == 1 && stats.replayed_rows == 2)
 }
 
 @Test func theOpenOptionsSetTheResidentSet() throws {

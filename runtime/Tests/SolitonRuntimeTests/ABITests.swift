@@ -208,3 +208,23 @@ final class Seen: @unchecked Sendable {
     opts.loading = SOLITON_LOAD_ON_CALL.rawValue
     #expect(try policy(opts) == .onCall)
 }
+
+@Test func theCABIRefusesACallAfterOneThatFailedPartWay() throws {
+    let failures = Failures()
+    let (status, s, b) = abiSession(twoCalls(failures), driver: SOLITON_DRIVER_AUTOREGRESSIVE.rawValue)
+    defer {
+        soliton_session_destroy(s)
+        soliton_bundle_close(b)
+    }
+    try #require(status == SOLITON_OK, "\(lastError())")
+    let want = reference([3], 2)
+    var token: Int32 = -1
+    #expect(soliton_decode(s, 3) == SOLITON_OK && soliton_sample(s, nil, &token) == SOLITON_OK && token == want[0])
+    failures.calls = ["sb01.decode_t64"]
+    #expect(soliton_decode(s, want[0]) == SOLITON_E_RUNTIME)
+    #expect(soliton_decode(s, want[0]) == SOLITON_E_INVALID && lastError().contains("reset the session"))
+    #expect(soliton_prefill(s, [want[0]], 1) == SOLITON_E_INVALID && lastError().contains("reset the session"))
+    #expect(soliton_reset(s) == SOLITON_OK && soliton_decode(s, 3) == SOLITON_OK)
+    #expect(soliton_decode(s, want[0]) == SOLITON_OK && soliton_sample(s, nil, &token) == SOLITON_OK)
+    #expect(token == want[1])
+}

@@ -255,6 +255,14 @@ public final class Session {
     public private(set) var logits: Tensor?
     public private(set) var nextToken: Int32?
     private var predictNanos: UInt64 = 0
+    /// The states a later call does not write over: every state but the KV caches, whose columns at and past a call's
+    /// position its mask never reads and its stores overwrite. A snapshot covers them (`StateSnapshot`).
+    let snapshotBindings: Set<String>
+    /// The failure that left these states part-way through a call: a step program that failed in or after a call that
+    /// writes one of them, or a speculative step or prefill that failed past its checks. The position does not say
+    /// what they hold, so the same call made again would give other tokens than plain decode's: every run is refused
+    /// until a reset.
+    private(set) var partWay: String?
 
     struct Group: Hashable {
         let package: String
@@ -294,6 +302,7 @@ public final class Session {
         }
         self.capacity = capacity ?? kv?.buckets.max()
         persistentNames = runtime.bundle.persistent
+        snapshotBindings = Set(runtime.bundle.states.filter { $0.kind != "kv" }.flatMap(\.bindings))
     }
 
     var bundle: BundleManifest { runtime.bundle }
@@ -323,7 +332,8 @@ public final class Session {
 
     /// Every token of `ids` into the states, by the session's route: the prefill program over the prompt's chunks,
     /// stage by stage, or decode steps (always where the bundle has no prefill program). It draws nothing from the
-    /// sampler. A prefill that fails leaves the states part-way through the prompt.
+    /// sampler. A prefill that fails after it changed a state leaves the states part-way through the prompt, and the
+    /// session refuses every call until a reset (`partWay`).
     public func prefill(_ ids: [Int32]) throws {
         runtime.lock.lock()
         defer { runtime.lock.unlock() }
@@ -398,7 +408,9 @@ public final class Session {
     /// One decode step of `token` at the session's position: (logits (V,), the next token). The logits tensor is the
     /// session's, rewritten in place by its next decode step: copy what must outlive that. A step that loads nothing
     /// is one of the runtime's measured steps; the first step after a one-chunk prefill by the prefill program, which
-    /// loads the decode program's functions again, completes a measured cost of that route.
+    /// loads the decode program's functions again, completes a measured cost of that route. A step that fails before
+    /// its program changed a state (a function that does not load, say) may be made again; one that fails after
+    /// leaves the session part-way, refusing every call until a reset.
     @discardableResult
     public func decode(_ token: Int32) throws -> (logits: Tensor, next: Int32) {
         runtime.lock.lock()
@@ -461,6 +473,7 @@ public final class Session {
         for tensor in persistent.values { try tensor.ensureHostAccess() }
         for tensor in persistent.values { tensor.zero() }
         groups = [:]
+        partWay = nil
         sampler.reseed()
         stagedPrefill = nil
         position = 0
@@ -474,6 +487,19 @@ public final class Session {
             throw SolitonError.capacity("the KV cache holds \(capacity) positions; \(n) more at position \(position) "
                                         + "would overflow it")
         }
+    }
+
+    /// Refuses a call on a session an earlier call left part-way.
+    func intact() throws {
+        if let partWay {
+            throw SolitonError.invalid("an earlier call failed and left the session's states part-way through it: "
+                                       + "reset the session (the failure: \(partWay))")
+        }
+    }
+
+    /// Notes that the call `error` ended left the states part-way through it.
+    func leavePartWay(_ error: Error) {
+        if partWay == nil { partWay = (error as? SolitonError)?.message ?? "\(error)" }
     }
 
     func scalar(_ value: Int) throws -> Tensor { try Tensor(.int32, []).filled(Int32(value)) }
@@ -529,9 +555,23 @@ public final class Session {
     /// otherwise hold every segment's results. A kept run of one chunk (a decode step) reuses the tensors and call
     /// sites of the program's last such run. The bindings `keeping` names are never dropped (a speculative driver's
     /// hidden rows); the functions the session is `holding` stay resident beside the run's own eager ones. Returns
-    /// each chunk's bindings, the persistent ones included.
+    /// each chunk's bindings, the persistent ones included. A run that fails in or after a call that writes a state
+    /// other than a KV cache leaves the session part-way, and no run starts on such a session.
     func run(_ name: String, _ chunks: [[String: Tensor]], keep: Bool, keeping: Set<String> = [])
         throws -> [[String: Tensor]] {
+        try intact()
+        var changed = false
+        do {
+            return try steps(name, chunks, keep: keep, keeping: keeping, changed: &changed)
+        } catch {
+            if changed { leavePartWay(error) }
+            throw error
+        }
+    }
+
+    /// `run`'s steps; `changed` is set before the first of them that writes a state other than a KV cache.
+    private func steps(_ name: String, _ chunks: [[String: Tensor]], keep: Bool, keeping: Set<String>,
+                       changed: inout Bool) throws -> [[String: Tensor]] {
         guard let program = bundle.programs[name] else { throw SolitonError.invalid("no step program \(name)") }
         let reuse = keep && chunks.count == 1
         try runtime.hold(eager(name).union(holding))
@@ -571,7 +611,7 @@ public final class Session {
                         try load(step.function!)
                         try loadAhead(sequence, from: k)
                     }
-                    results = try predict(step, program: name, &local[c], cached: reuse)
+                    results = try predict(step, program: name, &local[c], cached: reuse, changed: &changed)
                     if released.contains(i) { try runtime.host.release([step.function!]) }
                 } else {
                     results = try host(step, &local[c])
@@ -579,7 +619,10 @@ public final class Session {
             } catch let e as SolitonError {
                 throw e.within("component \(bundle.component): step \(s) of \(name) (\(step.function ?? step.op))")
             }
-            for (b, r) in results { try assign(b, r, &local[c]) }
+            for (b, r) in results {
+                if snapshotBindings.contains(b) { changed = true }
+                try assign(b, r, &local[c])
+            }
             if !keep && (i + 1 == order.count || order[i + 1].stage != n || order[i + 1].chunk != c) {
                 for b in local[c].keys where (last[b] ?? -1) <= n && !keeping.contains(b) { local[c][b] = nil }
             }
@@ -649,8 +692,9 @@ public final class Session {
         return Array(zip(step.outputs, results))
     }
 
-    /// A `predict` step's outputs by binding: its function run by Core ML on its package's MLState.
-    func predict(_ step: Step, program: String, _ local: inout [String: Tensor], cached: Bool)
+    /// A `predict` step's outputs by binding: its function run by Core ML on its package's MLState, which the call
+    /// may have written even when it fails (`changed`).
+    func predict(_ step: Step, program: String, _ local: inout [String: Tensor], cached: Bool, changed: inout Bool)
         throws -> [(String, Tensor)] {
         let key = step.function!
         let (function, generation) = try load(key)
@@ -683,6 +727,7 @@ public final class Session {
             stats.kvHandOvers += site.handOvers
             runtime.signposter.endInterval("predict", interval)
         }
+        if state != nil { changed = true }
         try site.run(state: state)
         return results
     }

@@ -307,7 +307,9 @@ public enum DrafterSource {
 /// tokens, and after a step that rejects one, the next step puts the snapshot back and replays the accepted rows since
 /// it in its own call, before its token and drafts; the KV columns rejected rows wrote lie past the position of every
 /// later call, whose mask does not read them and whose stores write over them. A step with rows to replay verifies as
-/// many drafts as fit in the verify program's rows beside them.
+/// many drafts as fit in the verify program's rows beside them. A step ends at a token of `stop`: the drafts its call
+/// verified after one are rolled back the same way, so that a caller who stops there leaves the states as plain
+/// decoding to that token would.
 public final class Speculation {
     public let session: Session
     public let drafter: Drafter?
@@ -329,6 +331,9 @@ public final class Speculation {
     public private(set) var logits: (tensor: Tensor, row: Int, count: Int)?
     /// The last token the last step emitted.
     public private(set) var lastToken: Int32?
+    /// The tokens a step ends at (none by default): one the verifier chooses is the last the step emits, and a draft
+    /// after it is not accepted, however right. A reset keeps them.
+    public var stop: Set<Int32> = []
     private let tokens: Tensor, position: Tensor, lengths: Tensor
 
     /// The starting depth S-1 chose [E:EXP-0051].
@@ -400,11 +405,23 @@ public final class Speculation {
     /// `ids` into the states after the rows a step left to replay: by the prefill program (its functions alone
     /// resident, the target's and the drafter's released, as ADR-035 asks), or by verify calls where the component has
     /// none; the drafter takes their hidden rows. The next step takes a prompt's last token. A prefill refused for the
-    /// KV capacity changes nothing; one that fails otherwise leaves the session part-way: reset it.
+    /// KV capacity changes nothing; one that fails otherwise leaves the session part-way, and every step and prefill
+    /// is refused until a reset.
     public func prefill(_ ids: [Int32]) throws {
         lock.lock()
         defer { lock.unlock() }
+        try session.intact()
         try session.room(ids.count)
+        do {
+            try fill(ids)
+        } catch {
+            session.leavePartWay(error)
+            throw error
+        }
+    }
+
+    /// A prefill past its checks.
+    private func fill(_ ids: [Int32]) throws {
         try settle()
         logits = nil
         lastToken = nil
@@ -479,10 +496,12 @@ public final class Speculation {
     /// One step from `token`, the token at the session's position: the drafts (the drafter's, or `given`, the caller's:
     /// as many as the step can verify, at most the depth and `limit` − 1) verified in one call after the rows to
     /// replay; returns the drafts accepted and the verifier's greedy choice after them, at most `limit` tokens, and
-    /// advances the position past `token` and the accepted drafts. A prompt's last token's step (the first after a
-    /// prefill, a reset or the session's start) verifies no draft: the token goes through verify with one live row,
-    /// as ADR-047 decides, or through decode when the decode program is resident. A step that fails leaves the session
-    /// part-way: reset it.
+    /// advances the position past `token` and the accepted drafts. A draft the verifier chose that is a token of
+    /// `stop` is accepted as the step's last token: the drafts after it are rejected. A prompt's last token's step
+    /// (the first after a prefill, a reset or the session's start) verifies no draft: the token goes through verify
+    /// with one live row, as ADR-047 decides, or through decode when the decode program is resident. A step refused
+    /// for its arguments or the KV capacity changes nothing; one that fails otherwise leaves the session part-way,
+    /// and every step and prefill is refused until a reset.
     public func step(_ token: Int32, drafts given: [Int32]? = nil, limit: Int = .max) throws -> [Int32] {
         lock.lock()
         defer { lock.unlock() }
@@ -490,11 +509,22 @@ public final class Speculation {
             throw SolitonError.invalid("this session's drafts are its drafter's; it takes none from the caller")
         }
         guard limit >= 1 else { throw SolitonError.invalid("a step that may emit \(limit) tokens") }
+        try session.intact()
+        try session.room(1)
+        do {
+            return try emit(token, given, limit)
+        } catch {
+            session.leavePartWay(error)
+            throw error
+        }
+    }
+
+    /// A step past its checks.
+    private func emit(_ token: Int32, _ given: [Int32]?, _ limit: Int) throws -> [Int32] {
         let start = Clock.now()
         logits = nil
         lastToken = nil
         let p = session.position
-        try session.room(1)
         defer { session.stats.lastSpeculateNanos = Clock.now() - start }
         session.holding = resident
         if fresh, let decode {
@@ -541,7 +571,7 @@ public final class Speculation {
         let out = try run(callRows, at: at)
         let next = out["next_token"]!.ints()
         var a = 0
-        while a < drafts.count && drafts[a] == next[off + a] { a += 1 }
+        while a < drafts.count && drafts[a] == next[off + a] && !stop.contains(drafts[a]) { a += 1 }
         let emitted = Array(drafts[0..<a]) + [next[off + a]]
         session.stats.replayedRows += off
         replay = a == drafts.count ? [] : Array(callRows[0...(off + a)])
@@ -576,18 +606,19 @@ public final class Speculation {
     }
 
     /// `prompt` prefilled but its last token, which the steps take and continue from, until `maxTokens` tokens (no
-    /// step emits past them) or a token of `stop` (kept as the last; the states then hold any drafts its step accepted
-    /// after it).
+    /// step emits past them) or a token of `stop` or of the driver's own stop tokens, kept as the last: its step ends
+    /// at it, so the states hold the tokens before it and no more, as plain decoding's do.
     public func generate(_ prompt: [Int32], maxTokens: Int, stop: Set<Int32> = []) throws -> [Int32] {
         guard let last = prompt.last else { throw SolitonError.invalid("an empty prompt") }
+        let own = self.stop
+        self.stop = own.union(stop)
+        defer { self.stop = own }
         try prefill(Array(prompt.dropLast()))
         var token = last, out: [Int32] = []
         while out.count < maxTokens {
-            for t in try step(token, limit: maxTokens - out.count) {
-                out.append(t)
-                token = t
-                if stop.contains(t) { return out }
-            }
+            out += try step(token, limit: maxTokens - out.count)
+            token = out.last!
+            if self.stop.contains(token) { break }
         }
         return out
     }

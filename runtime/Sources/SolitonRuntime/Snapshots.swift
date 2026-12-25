@@ -30,9 +30,6 @@ public final class StateSnapshot {
 }
 
 extension Session {
-    /// The bindings a snapshot covers: every state the bundle declares but its KV caches.
-    var snapshotBindings: Set<String> { Set(bundle.states.filter { $0.kind != "kv" }.flatMap(\.bindings)) }
-
     /// The session's states but its KV caches, at its position, copied into `snapshot` (its tensors reused): from the
     /// MLStates the session's functions made, from the values held on the host after their release, and from the
     /// host tensors of states a function takes as inputs.
