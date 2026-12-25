@@ -25,12 +25,18 @@ bundle directory.
   (`verify`, `decode`). Where the text has a verify program, a `speculative` pipeline (ABI 2's driver, ADR-048)
   names the text and its drafter, so that only ABI 2 runtimes read the bundle; and the bundle's fidelity mode leaves
   out every drafter component's encodings (kind `draft` in the spec): a draft's encodings never change the text.
-- A bundle is `degraded` when a function is not planned wholly on the Neural Engine (stage 3's residency oracle) or
-  stage 2's replay checks did not run, each reason named; the writer refuses to write one unless allowed. The planned
-  residency must be the residency of these packages (each compiled package's digest).
+- A bundle is `degraded` when a function is not planned wholly on the Neural Engine (stage 3's residency oracle),
+  stage 2's replay checks did not run for a module it was lowered from, or a module does not record its trace, each
+  reason named; the writer refuses to write one unless allowed. The planned residency must be the residency of these
+  packages (each compiled package's digest).
 - `content_hash` covers every file but `reports/bench/`, `reports/verification.json` and Finder's `.DS_Store`, the
-  manifest with its hash blanked. The bundle is built aside and replaces the old one, which must be a bundle, only
-  once whole."""
+  manifest with its hash blanked. A bundle holds directories and regular files only: the hash refuses a symbolic link
+  (to a file or a directory) and any other kind of file, which it could not cover, as the readers' hashes do. The
+  bundle is built aside and replaces the old one, which must be a bundle, only once whole.
+- The lowered modules must be the authored spec's: each records the sha256 of the `authored/spec.json` it was traced
+  from (`trace.spec_sha256`) and whether stage 2 replayed it against MLX (`trace.replay`), and the writer refuses
+  modules traced from another spec; modules that record neither (a workspace traced before they did) make the bundle
+  degraded."""
 import errno
 import hashlib
 import json
@@ -79,10 +85,35 @@ def tree_digest(root):
     return "sha256:" + hashlib.sha256(lines.encode()).hexdigest()
 
 
+def bundle_files(root):
+    """A bundle's files as (relative path, path), in path order (part by part, as pathlib orders paths), without
+    Finder's `.DS_Store`. BundleError for a symbolic link, to a file or a directory, and for anything else that is
+    neither a directory nor a regular file: a hash of the bundle's files would not cover what a reader finds there."""
+    root, found = pathlib.Path(root), []
+
+    def walk(directory, parts):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                rel = (*parts, entry.name)
+                if entry.is_symlink():
+                    raise BundleError(f"{root}: {'/'.join(rel)} is a symbolic link; a bundle holds only directories "
+                                      "and regular files")
+                if entry.is_dir(follow_symlinks=False):
+                    walk(entry.path, rel)
+                elif not entry.is_file(follow_symlinks=False):
+                    raise BundleError(f"{root}: {'/'.join(rel)} is neither a directory nor a regular file")
+                elif entry.name != ".DS_Store":
+                    found.append((rel, pathlib.Path(entry.path)))
+
+    walk(root, ())
+    return [("/".join(rel), path) for rel, path in sorted(found)]
+
+
 def content_hash(root):
-    """sha256 over each hashed file's path and digest in path order; the manifest's with its `content_hash` blanked."""
+    """sha256 over each hashed file's path and digest in path order; the manifest's with its `content_hash` blanked.
+    BundleError for a bundle that holds anything but directories and regular files (bundle_files)."""
     lines = []
-    for rel, path in _files(root):
+    for rel, path in bundle_files(root):
         if rel in UNHASHED or rel.startswith("reports/bench/"):
             continue
         if rel == "manifest.json":
@@ -361,6 +392,24 @@ def destination(out):
     return out
 
 
+def _traces(work, modules):
+    """How the lowered modules (by back end key) are bound to the workspace's authored spec and to stage 2's replay
+    checks, from what each records of its trace (`trace.spec_sha256`, `trace.replay`), never from traced/ as it is
+    now, which a later trace may have replaced: (the modules that record no spec, the replay status). The status is
+    `passed` when every module's trace replayed it, `skipped` when any was traced unchecked, None when a module
+    records none. BundleError for a module traced from another authored spec than `authored/spec.json` is now."""
+    current = "sha256:" + file_digest(pathlib.Path(work) / "authored" / "spec.json")
+    recorded = {key: m.metadata.get("trace", {}).get("spec_sha256") for key, m in sorted(modules.items())}
+    other = [key for key, digest in recorded.items() if digest is not None and digest != current]
+    if other:
+        raise BundleError(f"the lowered module {other[0]}" + (f" (and {len(other) - 1} more)" if other[1:] else "") +
+                          f" was traced from the authored spec {recorded[other[0]]}, and authored/spec.json has "
+                          f"changed since ({current}): re-run soliton trace and soliton lower")
+    replays = {m.metadata.get("trace", {}).get("replay") for m in modules.values()}
+    replay = "skipped" if "skipped" in replays else None if None in replays else "passed"
+    return [key for key, digest in recorded.items() if digest is None], replay
+
+
 def write(work, out, store, embedding, residency, toolchain, device=None, allow_degraded=False, log=print):
     """The bundle of workspace `work` at `out` (a `.soliton` directory): `store` is the checkpoint's weight store (the
     embedding table, tokenizer and sampling defaults come from its directory), `embedding` the parameter the runtime's
@@ -388,8 +437,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
         raise BundleError(f"the lowered modules hold component {', '.join(stale)}, which authored/spec.json does not "
                           "declare: re-run soliton trace and soliton lower")
     source = json.loads((work / "authored" / "source.json").read_text())
-    checks = work / "traced" / "checks.json"
-    replay = json.loads(checks.read_text()).get("replay") if checks.is_file() else None
+    unbound, replay = _traces(work, modules)
     partial = out.with_name(out.name + ".partial")
     shutil.rmtree(partial, ignore_errors=True)
     try:
@@ -452,9 +500,13 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
         every = [f for c in order for f in functions[c]]
         reasons = [f"{f['package'].rsplit('/', 1)[-1].removesuffix('.mlpackage')}.{f['name']} is planned "
                    f"{f['planned_residency']}" for f in every if f["planned_residency"] != {"neural_engine": 1.0}]
+        if unbound:
+            reasons.append(f"{len(unbound)} lowered modules ({unbound[0]}, …) do not record the authored spec they "
+                           "were traced from (re-run soliton trace and soliton lower)")
         if replay != "passed":
             reasons.append("stage 2's replay checks " + ("were skipped (soliton trace --no-check)" if replay else
-                                                         "are not recorded (traced/checks.json)"))
+                                                         "are not recorded in the lowered modules (re-run soliton "
+                                                         "trace and soliton lower)"))
         if reasons and not allow_degraded:
             raise BundleError("the bundle would be degraded: " + "; ".join(reasons[:4]) +
                               (f" (and {len(reasons) - 4} more)" if len(reasons) > 4 else "") +
@@ -540,19 +592,66 @@ def _programs(modules, index, fmt):
     return programs
 
 
+def path_problem(bundle, rel):
+    """Why a path the manifest names does not stay inside the bundle, or None: it must be a relative path without
+    `..`, no part of it a symbolic link, and its resolved path under the bundle's."""
+    bundle = pathlib.Path(bundle)
+    if not isinstance(rel, str) or not rel:
+        return f"no path ({rel!r})"
+    parts = pathlib.PurePosixPath(rel).parts
+    if rel.startswith("/") or ".." in parts or "\x00" in rel:
+        return f"{rel} leaves the bundle"
+    path = bundle
+    for part in parts:
+        path = path / part
+        if path.is_symlink():
+            return f"{rel} passes the symbolic link {path.relative_to(bundle).as_posix()}"
+    if not path.resolve().is_relative_to(bundle.resolve()):
+        return f"{rel} leaves the bundle"
+    return None
+
+
 def verify(bundle):
-    """The problems of a bundle on disk, as messages: its content hash against its files, and every path the manifest
-    names."""
+    """The problems of a bundle on disk, as messages: its content hash against its files, anything in it that is
+    neither a directory nor a regular file, and every path the manifest names, which must stay inside the bundle and
+    exist. A manifest that is not shaped as one is a problem too, never an exception; ValueError or OSError for a
+    manifest that cannot be read."""
     bundle = pathlib.Path(bundle)
     problems = []
     manifest = json.loads((bundle / "manifest.json").read_text())
-    if content_hash(bundle) != manifest.get("content_hash"):
-        problems.append("content hash differs from the files: the bundle changed after it was written")
-    for c in manifest["components"]:
-        for f in c["functions"]:
-            if not (bundle / f["package"]).is_dir():
-                problems.append(f"function {f['name']}: no package {f['package']}")
-    for p in manifest["pipelines"]:
-        if not (bundle / p["host"]["embedding"]).is_dir():
-            problems.append(f"pipeline {p['name']}: no host data {p['host']['embedding']}")
+    if not isinstance(manifest, dict):
+        return [f"the manifest is a JSON {type(manifest).__name__}, not an object"]
+    try:
+        if content_hash(bundle) != manifest.get("content_hash"):
+            problems.append("content hash differs from the files: the bundle changed after it was written")
+    except BundleError as e:
+        problems.append(str(e).removeprefix(f"{bundle}: "))
+
+    def items(value, what):
+        """The objects of a list field; anything else is a problem."""
+        if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+            problems.append(f"{what} is not a list of objects")
+            return []
+        return value
+
+    def named(where, rel, what, present):
+        """A path the manifest names at `where` for `what`: inside the bundle, and there (`present`)."""
+        problem = path_problem(bundle, rel)
+        if problem is not None:
+            problems.append(f"{where}: {problem}")
+        elif not present(bundle / rel):
+            problems.append(f"{where}: no {what} {rel}")
+
+    fidelity = manifest.get("fidelity")
+    if isinstance(fidelity, dict) and "encodings" in fidelity:
+        named("the fidelity's encodings", fidelity["encodings"], "file", pathlib.Path.is_file)
+    for c in items(manifest.get("components"), "the manifest's components"):
+        for f in items(c.get("functions"), f"component {c.get('name')}'s functions"):
+            named(f"function {f.get('name')}", f.get("package"), "package", pathlib.Path.is_dir)
+    for p in items(manifest.get("pipelines"), "the manifest's pipelines"):
+        host = p.get("host")
+        if not isinstance(host, dict):
+            problems.append(f"pipeline {p.get('name')}: no host data")
+            continue
+        named(f"pipeline {p.get('name')}", host.get("embedding"), "host data", pathlib.Path.is_dir)
     return problems

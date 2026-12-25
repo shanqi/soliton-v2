@@ -453,28 +453,42 @@ def inspect(args):
     except (OSError, ValueError) as e:
         print(f"soliton inspect: {e}", file=sys.stderr)
         return 1
-    print(f"{m['model']['source']} ({m['model']['family']}, revision {m['model']['revision']}): {m['status']}, "
-          f"{m['fidelity']['mode']}, {m['backend']['kind']} for macOS {m['backend']['min_os'].get('macOS')}")
+    try:
+        lines = summary(m)
+    except (KeyError, TypeError, AttributeError, ValueError) as e:
+        print(f"soliton inspect: {args.bundle}: its manifest is not a bundle manifest ({type(e).__name__}: {e}); "
+              "soliton verify names what is wrong with it", file=sys.stderr)
+        return 1
+    print("\n".join(lines))
+    return 0
+
+
+def summary(m):
+    """A bundle manifest's summary, as lines; KeyError, TypeError, AttributeError or ValueError for a manifest that
+    is not shaped as one."""
+    lines = [f"{m['model']['source']} ({m['model']['family']}, revision {m['model']['revision']}): {m['status']}, "
+             f"{m['fidelity']['mode']}, {m['backend']['kind']} for macOS {m['backend']['min_os'].get('macOS')}"]
     f = m["footprint"]
-    print(f"footprint: weights {f['weights_bytes'] / 1e9:.2f} GB, host {f['host_bytes'] / 1e9:.2f} GB, states "
-          f"{f['fixed_state_bytes'] / 1e6:.1f} MB fixed + {f['state_bytes_per_token']} B per token")
+    lines.append(f"footprint: weights {f['weights_bytes'] / 1e9:.2f} GB, host {f['host_bytes'] / 1e9:.2f} GB, states "
+                 f"{f['fixed_state_bytes'] / 1e6:.1f} MB fixed + {f['state_bytes_per_token']} B per token")
     for c in m["components"]:
         loads = {}
         for fn in c["functions"]:
             loads.setdefault(fn["load"], []).append(fn)
         wholly = sum(fn["planned_residency"] == {"neural_engine": 1.0} for fn in c["functions"])
         counts = ", ".join(f"{len(v)} {k}" for k, v in loads.items())
-        print(f"component {c['name']}: {len(c['functions'])} functions ({counts}; {wholly} planned wholly on the "
-              "Neural Engine)")
+        lines.append(f"component {c['name']}: {len(c['functions'])} functions ({counts}; {wholly} planned wholly on "
+                     "the Neural Engine)")
         for s in c["states"]:
-            print(f"  state {s['kind']}: layers {s['layers']}, {s['shape_per_layer']} {s['dtype']}")
+            lines.append(f"  state {s['kind']}: layers {s['layers']}, {s['shape_per_layer']} {s['dtype']}")
         for name, steps in c["step_programs"].items():
             ops = {}
             for step in steps:
                 ops[step["op"]] = ops.get(step["op"], 0) + 1
-            print(f"  step program {name}: {len(steps)} steps ({', '.join(f'{k} × {v}' for k, v in ops.items())})")
-    print(f"content hash {m['content_hash']}")
-    return 0
+            lines.append(f"  step program {name}: {len(steps)} steps "
+                         f"({', '.join(f'{k} × {v}' for k, v in ops.items())})")
+    lines.append(f"content hash {m['content_hash']}")
+    return lines
 
 
 def add_verify(subparsers):
@@ -485,6 +499,9 @@ def add_verify(subparsers):
 
 
 def verify(args):
+    """`soliton verify`: every problem of the manifest against its schema, then of the bundle on disk (its content
+    hash, symbolic links, the paths the manifest names); status 1 with any. A manifest too malformed for the second
+    half still gets the first half's problems printed."""
     import jsonschema
 
     from soliton import bundle
@@ -494,10 +511,13 @@ def verify(args):
         manifest = json.loads((args.bundle / "manifest.json").read_text())
         problems = [f"manifest: {e.message} (at /{'/'.join(map(str, e.absolute_path))})" for e in
                     jsonschema.Draft202012Validator(json.loads(schema.read_text())).iter_errors(manifest)]
-        problems += bundle.verify(args.bundle)
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError) as e:
         print(f"soliton verify: {e}", file=sys.stderr)
         return 1
+    try:
+        problems += bundle.verify(args.bundle)
+    except (OSError, ValueError, LookupError, TypeError, AttributeError) as e:
+        problems.append(f"the bundle could not be checked further ({type(e).__name__}: {e})")
     for problem in problems:
         print(f"soliton verify: {problem}", file=sys.stderr)
     if not problems:

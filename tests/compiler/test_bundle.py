@@ -536,6 +536,8 @@ def test_a_component_lowered_before_it_was_authored_away_is_named(drafted, tmp_p
 def test_the_fidelity_mode_leaves_out_a_drafter_by_its_kind(drafted, tmp_path):
     """The same component authored as another kind counts toward the bundle's fidelity mode: its lut4-g32 head beside
     the exact text makes the mode mixed, where as a drafter it leaves the text's `exact`."""
+    from test_lower_stage import rebind
+
     from soliton import authoring
     from soliton.models.qwen3_5 import FAMILY
     from soliton.trace.stage import weight_store
@@ -546,6 +548,9 @@ def test_the_fidelity_mode_leaves_out_a_drafter_by_its_kind(drafted, tmp_path):
     spec = json.loads((work / "authored" / "spec.json").read_text())
     spec["components"][1]["kind"] = "encoder"
     (work / "authored" / "spec.json").write_text(json.dumps(spec))
+    with pytest.raises(bundle.BundleError, match="authored/spec.json has changed since"):
+        bundle.write(work, tmp_path / "encoder.soliton", store, FAMILY.embedding, residency(work), {})
+    rebind(work, "lowered")                 # as if traced and lowered again from the edited spec
     manifest = bundle.write(work, tmp_path / "encoder.soliton", store, FAMILY.embedding, residency(work), {},
                             log=lambda *a: None)
     assert manifest["fidelity"]["mode"] == "mixed"
@@ -590,3 +595,118 @@ def test_a_two_part_bundle_records_its_decay_and_both_halves(tmp_path):
                       modules[decode].templates)
     with pytest.raises(ValueError, match="plain and two_part"):
         bundle._states({**modules, decode: plain})
+
+
+def edit_config(checkpoint, **text):
+    config = json.loads((checkpoint / "config.json").read_text())
+    config["text_config"].update(text)
+    (checkpoint / "config.json").write_text(json.dumps(config))
+
+
+def test_a_workspace_authored_again_since_its_trace_is_not_packaged(tmp_path, capsys):
+    """author, trace, lower, then the checkpoint's config changed and authored again: lowered/ holds the old spec's
+    IR, and package refuses it (it wrote a `converted` bundle before, whose provenance named the new config)."""
+    work, checkpoint = workspace(tmp_path / "stale", "decode=1,128", "head=1")
+    edit_config(checkpoint, rms_norm_eps=1e-5)
+    assert run("author", checkpoint, "-w", work) == 0
+    capsys.readouterr()
+    out = tmp_path / "stale.soliton"
+    assert package(work, out, residency(work)) == 1
+    err = capsys.readouterr().err
+    assert "was traced from the authored spec sha256:" in err and "re-run soliton trace and soliton lower" in err
+    assert package(work, out, residency(work), "--allow-degraded") == 1         # no leave makes it another spec's
+    assert not out.exists() and not (tmp_path / "stale.soliton.partial").exists()
+
+
+def test_the_replay_status_is_the_lowered_modules_own(tmp_path, capsys):
+    """lowered/ made from unchecked traces stays unchecked when traced/ is later replaced by a checked trace: the
+    status comes from what each lowered module records of its trace, not from traced/checks.json as it is now (which
+    labelled such a bundle `converted`)."""
+    work, checkpoint = workspace(tmp_path / "unchecked", "decode=1,128", "head=1", check=False)
+    assert run("trace", checkpoint, "-w", work, "--shape", "head=1") == 0
+    assert json.loads((work / "traced" / "checks.json").read_text()) == {"replay": "passed"}
+    capsys.readouterr()
+    out = tmp_path / "unchecked.soliton"
+    assert package(work, out, residency(work)) == 1
+    assert "replay checks were skipped" in capsys.readouterr().err
+    assert package(work, out, residency(work), "--allow-degraded") == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["status"] == "degraded"
+    assert manifest["degraded_reasons"] == ["stage 2's replay checks were skipped (soliton trace --no-check)"]
+
+
+def test_a_workspace_lowered_before_modules_recorded_their_trace_is_degraded(lowered, tmp_path, capsys):
+    """Lowered modules without `trace.spec_sha256` and `trace.replay` (a workspace traced before modules recorded
+    them): nothing says which spec they are or whether they were replayed, so the bundle is degraded, each reason
+    named, and is written only with leave."""
+    work = tmp_path / "w"
+    shutil.copytree(lowered[0], work, symlinks=True)
+    for path in (work / "lowered").rglob("*.ir.json"):
+        module = json.loads(path.read_text())
+        del module["metadata"]["trace"]["spec_sha256"], module["metadata"]["trace"]["replay"]
+        path.write_text(json.dumps(module))
+    out = tmp_path / "old.soliton"
+    assert package(work, out, residency(work)) == 1
+    err = capsys.readouterr().err
+    assert "do not record the authored spec they were traced from" in err
+    assert package(work, out, residency(work), "--allow-degraded") == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    jsonschema.validate(manifest, SCHEMA)
+    assert manifest["status"] == "degraded" and len(manifest["degraded_reasons"]) == 2
+    assert "replay checks are not recorded in the lowered modules" in manifest["degraded_reasons"][1]
+
+
+def test_verify_finds_a_symbolic_link(packaged, tmp_path, capsys):
+    """A directory behind a symbolic link was outside the content hash (the hash walked past it), so a bundle with
+    one verified; a link to a file was followed. Both are refused now, by the hash and by `soliton verify`."""
+    copy = tmp_path / "copy.soliton"
+    shutil.copytree(packaged, copy)
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "weight.bin").write_bytes(b"\0" * 16)
+    (copy / "components" / "text" / "extra").symlink_to(tmp_path / "outside")
+    assert run("verify", copy) == 1
+    assert "components/text/extra is a symbolic link" in capsys.readouterr().err
+    with pytest.raises(bundle.BundleError, match="components/text/extra is a symbolic link"):
+        bundle.content_hash(copy)
+    (copy / "components" / "text" / "extra").unlink()
+    assert run("verify", copy) == 0
+    (copy / "reports" / "notes.json").symlink_to(tmp_path / "outside" / "weight.bin")
+    assert any("reports/notes.json is a symbolic link" in p for p in bundle.verify(copy))
+
+
+@pytest.mark.parametrize("path", ["../outside/embedding", "host/../../outside/embedding", "ABSOLUTE", "LINKED"])
+def test_verify_finds_a_manifest_path_that_leaves_the_bundle(packaged, tmp_path, path):
+    """A manifest path is held inside the bundle by the writer's verify, as by the readers: no absolute path, no
+    `..`, no symbolic link on the way (only the schema's pattern said so before)."""
+    copy = tmp_path / "copy.soliton"
+    shutil.copytree(packaged, copy)
+    shutil.copytree(copy / "host" / "embedding", tmp_path / "outside" / "embedding")
+    if path == "LINKED":
+        shutil.rmtree(copy / "host")
+        (copy / "host").symlink_to(tmp_path / "outside")
+    named = {"ABSOLUTE": str(tmp_path / "outside" / "embedding"), "LINKED": "host/embedding"}.get(path, path)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    manifest["pipelines"][0]["host"]["embedding"] = named
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    problems = bundle.verify(copy)
+    wanted = "passes the symbolic link host" if path == "LINKED" else "leaves the bundle"
+    assert any(p.startswith("pipeline chat: ") and wanted in p for p in problems), problems
+
+
+@pytest.mark.parametrize("text, schema_problem", [
+    ("{}", "manifest: 'format' is a required property"),
+    ("[]", "manifest: [] is not of type 'object'"),
+    ('{"format": "soliton-bundle", "components": 3, "pipelines": [{"name": "chat"}]}',
+     "manifest: 3 is not of type 'array'"),
+])
+def test_a_malformed_manifest_gets_its_problems_and_no_traceback(tmp_path, capsys, text, schema_problem):
+    """`soliton verify` prints the schema's problems for a manifest too malformed to check further (it lost them to a
+    KeyError, and a manifest that is no object ended in a traceback), and `soliton inspect` says the manifest is not
+    one; both exit 1."""
+    out = tmp_path / "bad.soliton"
+    out.mkdir()
+    (out / "manifest.json").write_text(text)
+    assert run("verify", out) == 1
+    assert schema_problem in capsys.readouterr().err
+    assert run("inspect", out) == 1
+    assert "is not a bundle manifest" in capsys.readouterr().err

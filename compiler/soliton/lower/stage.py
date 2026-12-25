@@ -7,7 +7,10 @@ to it; a component's entry points must declare every state they share alike. A d
 head DRAFT_HEAD in every mode: a draft's encodings change how many drafts are accepted, never the text. The back
 end's half (P11's packages) is the caller's, as this package may not import a back end; it takes the modules by key,
 a main component's file name or `<component>/<file name>`. lowered/ is built aside and replaces the old one only when
-the whole stage succeeds."""
+the whole stage succeeds. The traced modules must be the authored spec's: each records the sha256 of the
+`authored/spec.json` it was traced from (`trace.spec_sha256`), which must be the workspace's now, and the lowered
+modules keep it, with whether the trace replayed them (`trace.replay`), for the package stage."""
+import hashlib
 import json
 import pathlib
 import shutil
@@ -144,6 +147,33 @@ def kinds_of(work, components):
     return kinds
 
 
+def spec_digest(work):
+    """The sha256 of the workspace's `authored/spec.json`, as traced modules record it; None without the file."""
+    authored = pathlib.Path(work) / "authored" / "spec.json"
+    return "sha256:" + hashlib.sha256(authored.read_bytes()).hexdigest() if authored.is_file() else None
+
+
+def check_spec(work, modules, log=print):
+    """ValueError unless every traced module (as (component, path, module)) that records the authored spec it was
+    traced from records the workspace's `authored/spec.json` as it is now: a spec authored again since the trace (a
+    changed config, say) would otherwise be packaged with the old spec's IR. Modules that record none (traced before
+    modules did) are named through `log` and lowered: nothing says which spec they are."""
+    current = spec_digest(work)
+    unbound = [path.name for _, path, m in modules if "spec_sha256" not in m.metadata.get("trace", {})]
+    for component, path, module in modules:
+        recorded = module.metadata.get("trace", {}).get("spec_sha256")
+        if recorded is not None and recorded != current:
+            authored = pathlib.Path(work) / "authored" / "spec.json"
+            what = f"{authored} is missing: run soliton author, then" if current is None else \
+                f"{authored} has changed since ({current}):"
+            raise ValueError(f"{module_key(component, path.name)} was traced from the authored spec {recorded}, and "
+                             f"{what} re-run soliton trace")
+    if unbound:
+        log(f"warning: {len(unbound)} traced modules ({unbound[0]}, …) do not record the authored spec they were "
+            "traced from, so nothing holds them to authored/spec.json and a bundle of them is degraded: re-run "
+            "soliton trace")
+
+
 def encoding_of(kind, entry, mode, int8):
     """(mode, int8 selectors) a module of a component of `kind` lowers in: the stage's, but for a drafter the stage's
     mode without the selectors, and DRAFT_HEAD for its head."""
@@ -160,8 +190,8 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None,
     `verify_states`, each verify module a second time as its `states` variant (variant_file); then
     `backend(directory, modules)`, if given, writes the back end's output for the lowered modules (by key,
     module_key) into the new lowered/ before it replaces the old. Returns the IR files written. ValueError, before the
-    back end runs, for a selector that chooses no weight in any of the main component's modules, or `verify_states`
-    without a traced verify module."""
+    back end runs, for traced modules of another authored spec than the workspace's (check_spec), a selector that
+    chooses no weight in any of the main component's modules, or `verify_states` without a traced verify module."""
     work = pathlib.Path(work)
     main = work / "traced" / COMPONENT
     found = components_of(work / "traced")
@@ -169,6 +199,7 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None,
         raise FileNotFoundError(f"{main} holds no IR modules: run soliton trace first")
     kinds = kinds_of(work, found)
     modules = [(c, path, ir.loads(path.read_text())) for c, files in found.items() for path in files]
+    check_spec(work, modules, log)
     if verify_states and not any(m.metadata.get("trace", {}).get("entry") == "verify" for _, _, m in modules):
         raise ValueError(f"{main} holds no verify module for --verify-states: trace the verify entry point")
     out, partial = work / "lowered", work / "lowered.partial"

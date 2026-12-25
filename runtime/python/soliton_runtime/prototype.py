@@ -200,14 +200,16 @@ class Runtime:
                           for f in self.component["functions"]}
         self.units, self.models, self.sessions = UNITS[units], {}, weakref.WeakSet()
         pipeline = next(p for p in self.bundle.manifest["pipelines"] if component in p["components"])
-        self.table = EmbeddingTable(self.bundle.path / pipeline["host"]["embedding"])
+        self.table = EmbeddingTable(self.bundle.inside(pipeline["host"]["embedding"],
+                                                       f"pipeline {pipeline.get('name')}"))
 
     def model(self, key):
         """The function `package.name`, loaded from the package's compiled form beside it."""
         if key not in self.models:
             f = self.functions[key]
-            package = self.bundle.path / f["package"]
-            compiled = package.parent / "compiled" / f"{package.stem}.mlmodelc"
+            package = pathlib.PurePosixPath(f["package"])
+            compiled = self.bundle.inside((package.parent / "compiled" / f"{package.stem}.mlmodelc").as_posix(),
+                                          f"function {key}")
             self.models[key] = ct.models.CompiledMLModel(str(compiled), self.units, function_name=f["name"])
         return self.models[key]
 
