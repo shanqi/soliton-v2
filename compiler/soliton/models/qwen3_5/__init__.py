@@ -18,9 +18,13 @@ SUPPORT = [
      "exact: converted, its generation's 20 functions placed on the Neural Engine at L1 and L2 (EXP-0055's "
      "method), its 12 verify functions at L1 (EXP-0060); parity, the greedy pins and long context fail at a few "
      "decode positions (EXP-0061)"),
-    ("Qwen3.8-27B 4-bit", "decode, prefill, verify, head", "exact, fp16", "planned: the target (step 1.12)"),
+    ("Qwen3.8-27B 4-bit", "decode, prefill, verify, head", "exact, fp16",
+     "exact: converted, every function planned on the Neural Engine at L1 (ne_planned); not traced there, and not "
+     "run against the M1 contract, which waits for the 9B (the target, step 1.12)"),
     ("its MTP head 4-bit (mlx-community/Qwen3.8-27B-MTP-4bit), the mtp component", "prefill, extend, draft, head",
-     "exact, fp16 (its head lut4-g32)", "planned: the drafter (step 2.8)"),
+     "exact, fp16 (its head lut4-g32)",
+     "exact: converted beside the text component (step 2.8); the drafter of the Swift runtime's speculative decoding, "
+     "resident with the 27B's verify functions on 24 GB (EXP-0056)"),
 ]
 
 MTP = ExtraComponent("mtp", mtp.build, mtp.guards, mtp.config_levels, mtp.quantization, tracing=mtp,

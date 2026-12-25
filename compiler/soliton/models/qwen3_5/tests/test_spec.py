@@ -14,7 +14,7 @@ from mlx_lm.utils import load_model
 
 from soliton import authoring
 from soliton.authoring import Checkpoint
-from soliton.models.qwen3_5 import FAMILY, build_spec
+from soliton.models.qwen3_5 import FAMILY, SUPPORT, build_spec
 
 from .configs import REAL, real, tiny
 
@@ -183,3 +183,15 @@ def test_the_source_comes_from_a_hub_snapshot_path(tmp_path):
     assert spec.source["repo"] == "mlx-community/Qwen3.8-27B-4bit" and spec.source["revision"] == "ab" * 20
     assert "text_config.hidden_size" in spec.config_keys["consumed"] and "architectures" in spec.config_keys["consumed"]
     assert "text_config.layer_types" in spec.config_keys["ignored"]
+
+
+def test_the_readmes_rungs_are_the_support_matrixs():
+    """The README gives the rungs' state "as this package records it": every rung it names has a row of the support
+    matrix, and the two agree on whether the checkpoint is converted."""
+    readme = (pathlib.Path(__file__).resolve().parents[5] / "README.md").read_text(encoding="utf-8")
+    table = readme.split("| Rung | State |\n|---|---|\n", 1)[1].split("\n\n", 1)[0]
+    rungs = dict(line.strip("|").split("|", 1) for line in table.splitlines())
+    assert len(rungs) == 4
+    for rung, state in rungs.items():
+        (status,) = [status for checkpoint, _, _, status in SUPPORT if checkpoint.startswith(rung.strip())]
+        assert state.strip().startswith(("converted", "converts")) == status.startswith("exact: converted"), rung
