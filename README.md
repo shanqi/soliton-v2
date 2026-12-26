@@ -21,7 +21,7 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 | `schemas/` | JSON schemas (v1) for the model spec, IR, bundle manifest, device profile, harness records, evaluation reports, benchmark matrices and prompt sets, with valid and invalid fixtures |
 | `tests/` | tests for the compiler, the passes, the runtime and the harness; repository checks and schema conformance |
 | `tasks/` | protected task contracts: objective, workload, oracle commands, gates |
-| `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms), `check_skips.py` (a test run's skipped tests, against the expected ones) |
+| `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms), `check_skips.py` (a test run's skipped tests, against the expected ones), `check_commit_emails.py` (every commit's author and committer address, a GitHub noreply address) |
 | `.githooks/` | the pre-commit guard |
 | `.github/` | the CI workflow (the checks, the Swift build and tests, and every Python test; nothing in it runs a bundle), the skips expected of its test runs, and the code owners of the protected files |
 | `conftest.py` | the rules that skip, on a macOS older than a bundle needs, the tests that need a bundle to run, and on a machine with no Neural Engine or on a virtual machine, the tests that need that hardware |
@@ -112,6 +112,10 @@ root `conftest.py`, and run on any Mac that has the hardware.
 A skipped test checks nothing, so `tools/check_skips.py` compares the skips of each test run with
 `.github/expected-skips.toml`: a test that newly skips there, or a count that changes, fails the job until that
 file records it.
+CI also reads every commit of the branch (`tools/check_commit_emails.py`): an author or committer address that is
+not a GitHub noreply address fails the run, as a merge made on github.com from an account that does not keep its
+address private leaves one. The check reports it; only that account setting prevents it. A job that fails keeps
+its test reports as an artifact of the run for two weeks.
 
 ### Convert and run
 

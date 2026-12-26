@@ -122,6 +122,34 @@ def test_the_workflow_has_no_more_rights_than_it_needs(workflow, repo):
             assert step.get("uses", "actions/").startswith("actions/"), step     # GitHub's own actions only
 
 
+def test_ci_reads_the_addresses_of_every_commit_of_the_branch(workflow):
+    """The whole history is fetched, and the commit checked is the branch's own: on a pull request its head, since
+    the checkout there is a merge commit GitHub makes, which is not the branch's."""
+    checkout = next(step for step in steps(workflow, "checks") if step.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["fetch-depth"] == 0
+    check = [step for step in steps(workflow, "checks") if "tools/check_commit_emails.py" in step.get("run", "")]
+    assert len(check) == 1 and check[0]["if"] == "${{ !cancelled() }}"
+    assert check[0]["env"] == {"HEAD_COMMIT": "${{ github.event.pull_request.head.sha || github.sha }}"}
+    assert check[0]["run"] == 'python tools/check_commit_emails.py "$HEAD_COMMIT"'
+
+
+def test_a_failed_job_keeps_the_reports_its_skips_were_read_from(workflow):
+    """Each job's last step, on failure only, under a name of its own (a matrix job's with its part)."""
+    names = set()
+    for name, job in workflow["jobs"].items():
+        keep = job["steps"][-1]
+        assert keep["uses"].startswith("actions/upload-artifact@") and keep["if"] == "${{ failure() }}", name
+        assert keep["with"]["if-no-files-found"] == "ignore" and keep["with"]["retention-days"] == 14, name
+        check = next(step for step in job["steps"] if "tools/check_skips.py" in step.get("run", ""))
+        kept = keep["with"]["path"].removeprefix("${{ runner.temp }}/")
+        assert kept != keep["with"]["path"] and kept.endswith(".xml"), name
+        stem = kept.removesuffix(".xml").rstrip("*")
+        assert f'"$RUNNER_TEMP/{stem}' in check["run"] or f"for run in {stem}" in check["run"], name
+        names.add(keep["with"]["name"])
+        assert ("${{ matrix.part }}" in keep["with"]["name"]) == ("strategy" in job), name
+    assert len(names) == len(workflow["jobs"])
+
+
 def test_only_a_pull_requests_older_run_is_cancelled(workflow):
     """A pull request's runs share a group; every other run, a commit on main among them, is a group of its own."""
     assert workflow["concurrency"] == {

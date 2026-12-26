@@ -1,6 +1,7 @@
 # Three jobs, on the runner's macOS (26, older than the 27.0.1 a bundle needs) and its Xcode:
-# - `checks`: the repository checks and the tests of the tools, the schemas and the packages. Standard library,
-#   pytest, jsonschema and pyyaml only, so it answers in about a minute. The `python` job runs these tests again.
+# - `checks`: the repository checks, among them that every commit carries noreply addresses only, and the tests of
+#   the tools, the schemas and the packages. Standard library, pytest, jsonschema and pyyaml only, so it answers in
+#   about a minute. The `python` job runs these tests again.
 # - `swift`: the Swift build, the interface check on what it built, and the Swift tests of the runtime and of the
 #   bench driver (`make build`, `make check-binaries`, `make test-swift`).
 # - `python`: every Python test (`make test-python`) in the whole environment (`make env`) against the Swift build,
@@ -9,6 +10,8 @@
 # each with that reason. A skipped test checks nothing, so each test run's skips are compared with
 # .github/expected-skips.toml (tools/check_skips.py): a skip that is not recorded there fails the job.
 # tools/check_names.py does not run here: its denylist stays outside the repository.
+# A job that fails keeps its test reports as an artifact of the run, for two weeks, so that a failure can be read
+# test by test without the log.
 # tests/tools/test_ci_workflow.py holds this file to the Makefile and to the rules above.
 name: CI
 
@@ -41,6 +44,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0         # the check of the commits' addresses reads every commit
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -63,6 +67,12 @@ jobs:
       - name: Protected files (check_trust_policy)
         if: ${{ !cancelled() }}
         run: python tools/check_trust_policy.py
+      # Every commit of the branch: on a pull request its head, not the merge commit GitHub makes to test it.
+      - name: Commit addresses (check_commit_emails)
+        if: ${{ !cancelled() }}
+        env:
+          HEAD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python tools/check_commit_emails.py "$HEAD_COMMIT"
       - name: Tests of the tools, the schemas and the packages
         if: ${{ !cancelled() }}
         run: python -m pytest -q tests/tools tests/schemas tests/test_packages.py --junitxml="$RUNNER_TEMP/fast.xml"
@@ -75,6 +85,14 @@ jobs:
             "$RUNNER_TEMP/fast.xml" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || failed=1
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           exit $failed
+      - name: Keep the test reports of a failed job
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports-checks
+          path: ${{ runner.temp }}/fast.xml
+          if-no-files-found: ignore
+          retention-days: 14
 
   swift:
     name: Swift build and tests
@@ -113,6 +131,14 @@ jobs:
           done
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           exit $failed
+      - name: Keep the test reports of a failed job
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports-swift
+          path: ${{ runner.temp }}/swift-*.xml
+          if-no-files-found: ignore
+          retention-days: 14
 
   python:
     name: Python tests (${{ matrix.part }})
@@ -167,3 +193,11 @@ jobs:
             --run "python-${{ matrix.part }}" "$RUNNER_TEMP/python.xml" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || failed=1
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           exit $failed
+      - name: Keep the test reports of a failed job
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports-python-${{ matrix.part }}
+          path: ${{ runner.temp }}/python.xml
+          if-no-files-found: ignore
+          retention-days: 14

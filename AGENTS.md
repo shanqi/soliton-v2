@@ -6,6 +6,7 @@ committed; paths below that start with `knowledge/` exist only in a full working
 
 ## Repository scope
 - Commit code, schemas, tests, tools and task contracts only; never commit anything under `knowledge/`. — `.gitignore` + `.githooks/pre-commit`
+- Author and commit with a GitHub noreply address; no other address enters the history. — `tools/check_commit_emails.py` (CI, on every commit of the branch)
 
 ## Interfaces and names
 - Use documented, public interfaces only: no code loaded dynamically or looked up by string, no symbols bound by name, no underscore-prefixed members of third-party packages, and no frameworks, headers or build flags the SDK does not provide. — `tools/check_interfaces.py` (sources; `--binaries` on build products) + review checklist
