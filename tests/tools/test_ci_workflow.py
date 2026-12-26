@@ -1,4 +1,5 @@
 """.github/workflows/ci.yml: CI runs what `make` runs here, on every test, with no more rights than it needs."""
+import json
 import pathlib
 import re
 import tomllib
@@ -148,6 +149,31 @@ def test_a_failed_job_keeps_the_reports_its_skips_were_read_from(workflow):
         names.add(keep["with"]["name"])
         assert ("${{ matrix.part }}" in keep["with"]["name"]) == ("strategy" in job), name
     assert len(names) == len(workflow["jobs"])
+
+
+def test_the_checkpoint_ci_downloads_is_the_one_its_tests_name(workflow, repo):
+    """One part of the Python tests runs a real checkpoint. Its tests skip without the checkpoint's files, so CI
+    gets the repo and revision their record names, from an earlier run's cache or else by download, before the
+    tests, and expects no skip of that part."""
+    matrix = workflow["jobs"]["python"]["strategy"]["matrix"]["include"]
+    (part,) = [entry for entry in matrix if "checkpoint" in entry or "revision" in entry]
+    (record,) = (repo / part["tests"]).glob("*.json")
+    record = json.loads(record.read_text(encoding="utf-8"))
+    assert (part["checkpoint"], part["revision"]) == (record["checkpoint"], record["revision"])
+    assert re.fullmatch(r"[0-9a-f]{40}", part["revision"])              # a commit, which no later upload moves
+    expected = tomllib.loads((repo / ".github" / "expected-skips.toml").read_text(encoding="utf-8"))
+    assert expected[f"python-{part['part']}"] == []
+    names = [step.get("name") or step.get("uses") for step in steps(workflow, "python")]
+    (kept,) = [step for step in steps(workflow, "python") if step.get("uses", "").startswith("actions/cache@")]
+    (download,) = [step for step in steps(workflow, "python") if "hf download" in step.get("run", "")]
+    assert kept["if"] == "${{ matrix.checkpoint }}"
+    assert kept["with"]["key"] == "checkpoint-${{ matrix.checkpoint }}-${{ matrix.revision }}"
+    assert download["if"] == f"${{{{ matrix.checkpoint && steps.{kept['id']}.outputs.cache-hit != 'true' }}}}"
+    assert download["env"]["CHECKPOINT"] == "${{ matrix.checkpoint }}"
+    assert download["env"]["REVISION"] == "${{ matrix.revision }}"
+    assert download["run"] == '.venv/bin/hf download "$CHECKPOINT" --revision "$REVISION"'
+    order = [names.index(step.get("name")) for step in (kept, download)] + [names.index("Tests")]
+    assert order == sorted(order) and names.index("The whole environment, at the locked versions") < order[0]
 
 
 def test_only_a_pull_requests_older_run_is_cancelled(workflow):

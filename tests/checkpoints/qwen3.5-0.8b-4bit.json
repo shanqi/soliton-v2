@@ -1,0 +1,167 @@
+{
+ "checkpoint": "mlx-community/Qwen3.5-0.8B-4bit",
+ "revision": "da28692b5f139cb0ec58a356b437486b7dac7462",
+ "trace": ["--buckets", "512"],
+ "lower": ["--mode", "exact"],
+ "cost": {
+  "decode@S1,T512": {
+   "calls": 6,
+   "functions": 1,
+   "host_ops": {
+    "host.kv_store": 12,
+    "host.make_mask": 1,
+    "host.predict": 6,
+    "host.rope_tables": 1
+   },
+   "device_ops": {
+    "ne.add": 726,
+    "ne.concat": 66,
+    "ne.conv1x1": 186,
+    "ne.exp": 138,
+    "ne.grouped_conv1x1": 186,
+    "ne.matmul": 60,
+    "ne.maximum": 366,
+    "ne.minimum": 54,
+    "ne.mul": 1920,
+    "ne.real_div": 216,
+    "ne.reduce_max": 114,
+    "ne.reduce_sum": 522,
+    "ne.reshape": 960,
+    "ne.rsqrt": 114,
+    "ne.slice": 132,
+    "ne.softmax": 6,
+    "ne.sub": 270,
+    "ne.transpose": 12
+   },
+   "states": 66,
+   "weights": {
+    "exact": {"tensors": 186, "values": 62201856},
+    "fp16": {"tensors": 132, "values": 497472}
+   }
+  },
+  "head@S1": {
+   "calls": 4,
+   "functions": 4,
+   "host_ops": {
+    "host.logits_merge": 1,
+    "host.predict": 4
+   },
+   "device_ops": {
+    "ne.add": 8,
+    "ne.conv1x1": 4,
+    "ne.grouped_conv1x1": 4,
+    "ne.maximum": 8,
+    "ne.mul": 32,
+    "ne.real_div": 4,
+    "ne.reduce_max": 4,
+    "ne.reduce_sum": 12,
+    "ne.reshape": 12,
+    "ne.rsqrt": 4
+   },
+   "states": 0,
+   "weights": {
+    "exact": {"tensors": 1, "values": 31784960},
+    "fp16": {"tensors": 1, "values": 1024}
+   }
+  },
+  "head@S8": {
+   "calls": 4,
+   "functions": 4,
+   "host_ops": {
+    "host.logits_merge": 1,
+    "host.predict": 4
+   },
+   "device_ops": {
+    "ne.add": 8,
+    "ne.conv1x1": 4,
+    "ne.grouped_conv1x1": 4,
+    "ne.maximum": 8,
+    "ne.mul": 32,
+    "ne.real_div": 4,
+    "ne.reduce_max": 4,
+    "ne.reduce_sum": 12,
+    "ne.reshape": 12,
+    "ne.rsqrt": 4
+   },
+   "states": 0,
+   "weights": {
+    "exact": {"tensors": 1, "values": 31784960},
+    "fp16": {"tensors": 1, "values": 1024}
+   }
+  },
+  "prefill@S64,T512": {
+   "calls": 6,
+   "functions": 1,
+   "host_ops": {
+    "host.conv_select": 1,
+    "host.kv_store": 12,
+    "host.make_mask": 1,
+    "host.predict": 6,
+    "host.rope_tables": 1,
+    "host.row_mask": 2
+   },
+   "device_ops": {
+    "ne.add": 744,
+    "ne.concat": 480,
+    "ne.conv1x1": 186,
+    "ne.exp": 174,
+    "ne.grouped_conv1x1": 186,
+    "ne.matmul": 582,
+    "ne.maximum": 366,
+    "ne.minimum": 54,
+    "ne.mul": 2226,
+    "ne.real_div": 216,
+    "ne.reduce_max": 114,
+    "ne.reduce_sum": 558,
+    "ne.reshape": 960,
+    "ne.rsqrt": 114,
+    "ne.slice": 852,
+    "ne.softmax": 6,
+    "ne.sub": 594,
+    "ne.transpose": 30
+   },
+   "states": 66,
+   "weights": {
+    "exact": {"tensors": 186, "values": 62201856},
+    "fp16": {"tensors": 132, "values": 497472}
+   }
+  },
+  "verify@S8,T512": {
+   "calls": 6,
+   "functions": 1,
+   "host_ops": {
+    "host.conv_select": 1,
+    "host.kv_store": 12,
+    "host.make_mask": 1,
+    "host.predict": 6,
+    "host.rope_tables": 1,
+    "host.row_mask": 2
+   },
+   "device_ops": {
+    "ne.add": 744,
+    "ne.concat": 264,
+    "ne.conv1x1": 186,
+    "ne.exp": 174,
+    "ne.grouped_conv1x1": 186,
+    "ne.matmul": 330,
+    "ne.maximum": 366,
+    "ne.minimum": 54,
+    "ne.mul": 2226,
+    "ne.real_div": 216,
+    "ne.reduce_max": 114,
+    "ne.reduce_sum": 558,
+    "ne.reshape": 960,
+    "ne.rsqrt": 114,
+    "ne.slice": 474,
+    "ne.softmax": 6,
+    "ne.sub": 396,
+    "ne.transpose": 30
+   },
+   "states": 66,
+   "weights": {
+    "exact": {"tensors": 186, "values": 62201856},
+    "fp16": {"tensors": 132, "values": 497472}
+   }
+  }
+ }
+}

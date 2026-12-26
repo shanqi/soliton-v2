@@ -35,6 +35,7 @@ committed; paths below that start with `knowledge/` exist only in a full working
 - No run-time op between a compressed constant and its consumer. — IR verifier
 - No fp32 or bool values and no integer arithmetic inside Neural Engine regions; integers appear only as compressed-constant data. — IR verifier
 - Split a function into more segments when it is too big or compiles too slowly, at block boundaries first, and report the added call overhead. — partitioner + review
+- Record a change of what a real checkpoint's lowered programs cost (a step's calls, the ops of each kind, the weights in each encoding) in `tests/checkpoints/`, in the same change. — `tests/checkpoints` (CI, on the checkpoint it downloads)
 - Every bug fix adds a regression test that fails at the merge base. — review checklist (Unenforced)
 - Every schema change ships valid and invalid fixtures, each invalid one with the error it must raise; definitions shared by several schemas stay identical. — `tests/schemas/test_schemas.py`
 

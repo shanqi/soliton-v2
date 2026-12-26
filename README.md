@@ -19,7 +19,7 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 | `runtime/` | Swift package `SolitonRuntime`, which runs a bundle's step programs, and its C ABI `CSoliton`; in `runtime/python/`, `soliton_runtime`: the bundle reader, the prototype runtime and the binding to the C ABI |
 | `harness/` | Python package `soliton_harness`, the judge: strict records, verdict statistics and the results store; device probes (`soliton probe`), placement verification (`soliton placement`), benchmarks against `mlx/gpu` (`soliton bench`), evaluation against MLX references (`soliton eval`) and the speculative driver's recorded streams (`soliton speculate`); the Swift bench driver in `harness/driver/` (bundle runs through the C ABI, compute-plan reports, signposted diagnostic runs, weight residency) |
 | `schemas/` | JSON schemas (v1) for the model spec, IR, bundle manifest, device profile, harness records, evaluation reports, benchmark matrices and prompt sets, with valid and invalid fixtures |
-| `tests/` | tests for the compiler, the passes, the runtime and the harness; repository checks and schema conformance |
+| `tests/` | tests for the compiler, the passes, the runtime and the harness; a real small checkpoint through the compiler (`tests/checkpoints`); repository checks and schema conformance |
 | `tasks/` | protected task contracts: objective, workload, oracle commands, gates |
 | `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms), `check_skips.py` (a test run's skipped tests, against the expected ones), `check_commit_emails.py` (every commit's author and committer address, a GitHub noreply address) |
 | `.githooks/` | the pre-commit guard |
@@ -103,9 +103,19 @@ with the reason (`needs macOS 27.0.1 to open a bundle`), by the `opensABundle` c
 
 **CI** (`.github/workflows/ci.yml`) runs on GitHub's macOS 26 runner, for every pull request and every commit
 on `main`: the checks, the Swift build with the interface check on its binaries, the Swift tests, and every
-Python test in the environment of `requirements.lock`, in three parts side by side (`make test-python
+Python test in the environment of `requirements.lock`, in four parts side by side (`make test-python
 PYTEST_ARGS=...` runs one part here). It runs no bundle and nothing on the Neural Engine, since the runner's
 macOS is older than 27.0.1, and it does not run `check_names.py`, whose denylist stays outside the repository.
+One part, `tests/checkpoints`, runs a real checkpoint through the compiler, which the tiny random models of the
+other tests cannot stand in for: `mlx-community/Qwen3.5-0.8B-4bit` (652 MB), downloaded at a pinned revision and
+kept from run to run. It is authored, traced and lowered, and two things are held: what the lowered programs
+compute, in the reference interpreter's emulation of the device against the checkpoint in MLX at fp32, under
+`soliton eval`'s logit gates; and what they cost (the calls of a step, the ops of each kind, the weights in each
+encoding), against the record in `tests/checkpoints/qwen3.5-0.8b-4bit.json`, so that a change of cost is a
+change of that file, seen in review. That is the interpreter, not the device: Core ML, the runtimes and the
+Neural Engine's own speed and arithmetic are not in it. Elsewhere these tests run when the checkpoint is in the
+local Hugging Face cache (`hf download mlx-community/Qwen3.5-0.8B-4bit --revision <the record's>`), and are
+skipped when it is not.
 The runner is a virtual machine with no Neural Engine: the three tests that expect Core ML to plan on one, and
 the one that expects TF32 to change a GPU matmul, are skipped there with the reason, by two more rules in the
 root `conftest.py`, and run on any Mac that has the hardware.

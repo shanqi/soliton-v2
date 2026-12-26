@@ -5,7 +5,11 @@
 # - `swift`: the Swift build, the interface check on what it built, and the Swift tests of the runtime and of the
 #   bench driver (`make build`, `make check-binaries`, `make test-swift`).
 # - `python`: every Python test (`make test-python`) in the whole environment (`make env`) against the Swift build,
-#   in three parts that run side by side: tests/passes, tests/compiler, and all the rest.
+#   in four parts that run side by side: tests/passes, tests/compiler, tests/checkpoints, and all the rest.
+#   tests/checkpoints runs a real checkpoint, a small one, through the compiler: that part downloads it from
+#   Hugging Face, with no account, at the revision its tests name, and keeps it from run to run. Its tests hold
+#   what the lowered programs compute, in the interpreter's emulation of the device against MLX, and what they
+#   cost; they would be skipped without the checkpoint, and that part's expected skips are none.
 # No job runs a bundle or the Neural Engine: the tests that need a bundle to run are skipped below macOS 27.0.1,
 # each with that reason. A skipped test checks nothing, so each test run's skips are compared with
 # .github/expected-skips.toml (tools/check_skips.py): a skip that is not recorded there fails the job.
@@ -154,11 +158,17 @@ jobs:
           - part: compiler
             tests: tests/compiler
             python: "3.13"
+          # The checkpoint and revision of tests/checkpoints/qwen3.5-0.8b-4bit.json (652 MB, Apache-2.0).
+          - part: checkpoints
+            tests: tests/checkpoints
+            python: "3.13"
+            checkpoint: mlx-community/Qwen3.5-0.8B-4bit
+            revision: da28692b5f139cb0ec58a356b437486b7dac7462
           # Everything the other parts do not name, so a new folder of tests runs here without a change to this
           # file. On Python 3.13.7, the release the evaluation's kept documents were taken from: the test that
           # compares them with the interpreter's own texts runs on no other.
           - part: rest
-            tests: --ignore=tests/passes --ignore=tests/compiler
+            tests: --ignore=tests/passes --ignore=tests/compiler --ignore=tests/checkpoints
             python: "3.13.7"
     steps:
       - uses: actions/checkout@v7
@@ -172,6 +182,21 @@ jobs:
           cache-dependency-path: requirements.lock
       - name: The whole environment, at the locked versions
         run: make env PYTHON=python
+      # Only the part that names a checkpoint: its files from an earlier run, or from Hugging Face.
+      - name: The checkpoint's files, kept from run to run
+        if: ${{ matrix.checkpoint }}
+        id: checkpoint
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/huggingface/hub
+          key: checkpoint-${{ matrix.checkpoint }}-${{ matrix.revision }}
+      - name: Download the checkpoint
+        if: ${{ matrix.checkpoint && steps.checkpoint.outputs.cache-hit != 'true' }}
+        env:
+          CHECKPOINT: ${{ matrix.checkpoint }}
+          REVISION: ${{ matrix.revision }}
+          HF_HUB_DISABLE_TELEMETRY: "1"
+        run: .venv/bin/hf download "$CHECKPOINT" --revision "$REVISION"
       - name: Build the runtime and the bench driver, which the tests run against
         run: make build
       # What the tests' outcomes depend on, for reading a failure: whether this is a virtual machine, and the
