@@ -87,6 +87,13 @@ def virtual_machine():
     return proc.stdout.strip() == "1"
 
 
+@pytest.fixture(scope="session")
+def on_a_virtual_machine():
+    """Whether the tests run on a virtual machine, whose cores other machines share: a test that holds two timings
+    of one run to each other asks for it, and does not hold them there."""
+    return virtual_machine()
+
+
 def refusal(gate):
     """What a bundle reader says of the writer's minimum on this macOS (soliton_runtime.bundle.refusals and the
     Swift runtime's Bundle.refusals)."""
