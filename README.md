@@ -23,8 +23,8 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 | `tasks/` | protected task contracts: objective, workload, oracle commands, gates |
 | `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms), `check_skips.py` (a test run's skipped tests, against the expected ones), `check_commit_emails.py` (every commit's author and committer address, a GitHub noreply address) |
 | `.githooks/` | the pre-commit guard |
-| `.github/` | the CI workflow (the checks, the Swift build and tests, and every Python test; nothing in it runs a bundle), the skips expected of its test runs, and the code owners of the protected files |
-| `conftest.py` | the rules that skip, on a macOS older than a bundle needs, the tests that need a bundle to run, and on a machine with no Neural Engine or on a virtual machine, the tests that need that hardware |
+| `.github/` | the CI workflow (the checks, the Swift build and tests, and every Python test; bundles run in it on the CPU only), the skips expected of its test runs, and the code owners of the protected files |
+| `conftest.py` | the rules that skip, on a macOS older than a bundle needs, the tests that need a bundle to run; on a machine with no Neural Engine or on a virtual machine, the tests that need that hardware; and, where Core ML crashes in it, one test of the back end's packages |
 | `Makefile`, `requirements.lock` | developer entry points; the pinned Python environment |
 | `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` | the license (Apache-2.0) and the notices of third-party material |
 | `AGENTS.md` | rules for contributors and coding agents (`CLAUDE.md` links to it) |
@@ -96,16 +96,18 @@ two tests of energy runs fail asking for `make build`. `make` on its own builds 
 stages, the lowering passes, the schemas and the tools all work. The tests that need a
 bundle to run are skipped there, each with the reason (`needs macOS 27.0.1 to run a bundle`), and so is one
 test, in its four variants, that hands a back-end package straight to Core ML, which crashes the interpreter on
-26.7.3. `conftest.py` at the root holds both rules, and pytest's summary lists every skip. The Swift tests
+26.7.3 (and on a virtual machine at 27.0.1, where the same rule skips it). `conftest.py` at the root holds both
+rules, and pytest's summary lists every skip. The Swift tests
 (`make test-swift`) pass there too: the runtime's tests that open a bundle as the running macOS are skipped
 with the reason (`needs macOS 27.0.1 to open a bundle`), by the `opensABundle` condition in
 `runtime/Tests/SolitonRuntimeTests/Support.swift`.
 
-**CI** (`.github/workflows/ci.yml`) runs on GitHub's macOS 26 runner, for every pull request and every commit
-on `main`: the checks, the Swift build with the interface check on its binaries, the Swift tests, and every
-Python test in the environment of `requirements.lock`, in four parts side by side (`make test-python
-PYTEST_ARGS=...` runs one part here). It runs no bundle and nothing on the Neural Engine, since the runner's
-macOS is older than 27.0.1, and it does not run `check_names.py`, whose denylist stays outside the repository.
+**CI** (`.github/workflows/ci.yml`) runs on GitHub's `xcode-27` runner, which is macOS 27.0.1, for every pull
+request and every commit on `main`: the checks, the Swift build with the interface check on its binaries, the
+Swift tests, and every Python test in the environment of `requirements.lock`, in four parts side by side
+(`make test-python PYTEST_ARGS=...` runs one part here). The runner's macOS is the one a bundle needs, so the
+tests that run a bundle run there, on the CPU. It runs nothing on the Neural Engine, and it does not run
+`check_names.py`, whose denylist stays outside the repository.
 One part, `tests/checkpoints`, runs a real checkpoint through the compiler, which the tiny random models of the
 other tests cannot stand in for: `mlx-community/Qwen3.5-0.8B-4bit` (652 MB), downloaded at a pinned revision and
 kept from run to run. It is authored, traced and lowered, and two things are held: what the lowered programs
@@ -118,7 +120,8 @@ local Hugging Face cache (`hf download mlx-community/Qwen3.5-0.8B-4bit --revisio
 skipped when it is not.
 The runner is a virtual machine with no Neural Engine: the three tests that expect Core ML to plan on one, and
 the one that expects TF32 to change a GPU matmul, are skipped there with the reason, by two more rules in the
-root `conftest.py`, and run on any Mac that has the hardware.
+root `conftest.py`, and run on any Mac that has the hardware. The test that hands a back-end package straight
+to Core ML is skipped there too: Core ML ends the process in it on the runner at 27.0.1 as well.
 A skipped test checks nothing, so `tools/check_skips.py` compares the skips of each test run with
 `.github/expected-skips.toml`: a test that newly skips there, or a count that changes, fails the job until that
 file records it.

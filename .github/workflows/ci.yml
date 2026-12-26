@@ -1,4 +1,4 @@
-# Three jobs, on the runner's macOS (26, older than the 27.0.1 a bundle needs) and its Xcode:
+# Three jobs, on GitHub's `xcode-27` runner: macOS 27.0.1, the macOS a bundle needs, and its Xcode:
 # - `checks`: the repository checks, among them that every commit carries noreply addresses only, and the tests of
 #   the tools, the schemas and the packages. Standard library, pytest, jsonschema and pyyaml only, so it answers in
 #   about a minute. The `python` job runs these tests again.
@@ -10,8 +10,8 @@
 #   Hugging Face, with no account, at the revision its tests name, and keeps it from run to run. Its tests hold
 #   what the lowered programs compute, in the interpreter's emulation of the device against MLX, and what they
 #   cost; they would be skipped without the checkpoint, and that part's expected skips are none.
-# No job runs a bundle or the Neural Engine: the tests that need a bundle to run are skipped below macOS 27.0.1,
-# each with that reason. A skipped test checks nothing, so each test run's skips are compared with
+# The tests that run a bundle run here, on the CPU: the runner is a virtual machine with no Neural Engine, and no
+# job runs anything on one. A skipped test checks nothing, so each test run's skips are compared with
 # .github/expected-skips.toml (tools/check_skips.py): a skip that is not recorded there fails the job.
 # tools/check_names.py does not run here: its denylist stays outside the repository.
 # A job that fails keeps its test reports as an artifact of the run, for two weeks, so that a failure can be read
@@ -42,7 +42,7 @@ defaults:
 jobs:
   checks:
     name: Checks and fast tests
-    runs-on: macos-26            # Apple silicon; the interface check reads the macOS SDK of the runner's Xcode
+    runs-on: xcode-27            # Apple silicon; the interface check reads the macOS SDK of the runner's Xcode
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -100,7 +100,7 @@ jobs:
 
   swift:
     name: Swift build and tests
-    runs-on: macos-26            # Apple silicon, with the Xcode whose SDK the interface check reads
+    runs-on: xcode-27            # Apple silicon, with the Xcode whose SDK the interface check reads
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -146,7 +146,7 @@ jobs:
 
   python:
     name: Python tests (${{ matrix.part }})
-    runs-on: macos-26            # Apple silicon: MLX and Core ML run here, on the CPU and the GPU
+    runs-on: xcode-27            # Apple silicon: MLX and Core ML run here, on the CPU and the GPU
     timeout-minutes: 45
     strategy:
       fail-fast: false

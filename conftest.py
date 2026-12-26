@@ -8,8 +8,9 @@ run are skipped, each with the reason, instead of failing:
   that refusal counts, for exactly the writer's minimum and this macOS, in the failure itself, in what a failed
   child process printed, or in what the failing phase printed (a command's `error:` line). A test that fails
   without it still fails, and on a macOS that runs bundles nothing here changes any result;
-- the tests in CRASH_BELOW_MIN_OS are skipped before they run. They hand a package of the back end straight to
+- the tests in CRASH_ON_CORE_ML are skipped before they run. They hand a package of the back end straight to
   Core ML, with no bundle and so no refusal between, and on an older macOS Core ML ends the whole process in them.
+  They are skipped on a virtual machine too, whatever its macOS: Core ML ends the process there as well.
 
 Two more rules skip tests that need hardware a virtual machine, such as CI's runner, does not have. On a machine
 that has it nothing here changes any result:
@@ -25,9 +26,11 @@ import pytest
 
 # Every variant of one test. Core ML's CPU slice kernel ends the process with a segmentation fault in it on macOS
 # 26.7.3: each time in its exact, lut4-g32 and int8-pc variants, and once in ten runs in its fp16 variant (the
-# file's other tests pass there). Not established: that macOS 27.0.1 is where it starts to pass; it runs, unskipped,
-# on every macOS from the writer's minimum.
-CRASH_BELOW_MIN_OS = ("tests/passes/test_p11_package.py::test_a_segment_instance_packages_decode_and_prefill_together",)
+# file's other tests pass there). It ends the process on GitHub's macOS 27.0.1 runner as well, a virtual M1, so the
+# rule is not the macOS alone. Not established: which variant crashes there, whether that is the virtual machine or
+# 27.0.1 itself, and that a Mac at the writer's minimum passes it; it runs, unskipped, on every such Mac that is
+# not a virtual machine.
+CRASH_ON_CORE_ML = ("tests/passes/test_p11_package.py::test_a_segment_instance_packages_decode_and_prefill_together",)
 
 # Tests that assert what Core ML's compute plan puts on the Neural Engine. With no Neural Engine the plan puts
 # every op on the CPU (seen on GitHub's macOS 26 runner, a virtual M1), and they fail.
@@ -41,6 +44,8 @@ NEED_A_NEURAL_ENGINE = (
 # machine's GPU or the M1 under it; the rule is keyed on the virtual machine, the one place it was seen.
 NEED_TF32 = ("tests/harness/test_eval_refs.py::test_the_matmul_check_sees_tf32[1-False]",)
 NO_NEURAL_ENGINE = "needs a Neural Engine for Core ML to plan on; the bench driver finds none on this machine"
+CRASH_ON_A_VIRTUAL_MACHINE = ("runs a back-end package on Core ML, which crashes the interpreter here: this is a "
+                              "virtual machine, where it crashes at the bundle writer's MIN_OS too")
 NO_TF32 = ("needs a GPU whose matmul TF32 changes; this is a virtual machine, where the error is the same with "
            "TF32 on")
 
@@ -96,13 +101,17 @@ def pytest_report_header(config):
 
 
 def pytest_collection_modifyitems(config, items):
-    crashing = [item for item in items if item.nodeid.split("[")[0] in CRASH_BELOW_MIN_OS]
+    crashing = [item for item in items if item.nodeid.split("[")[0] in CRASH_ON_CORE_ML]
     gate = os_gate() if crashing else None
+    crash = None
     if gate:
+        crash = (f"runs a back-end package on Core ML, which crashes the interpreter here: needs macOS {gate[0]} "
+                 f"(the bundle writer's MIN_OS); this is {gate[1]}")
+    elif crashing and virtual_machine():
+        crash = CRASH_ON_A_VIRTUAL_MACHINE
+    if crash:
         for item in crashing:
-            item.add_marker(pytest.mark.skip(
-                reason=f"runs a back-end package on Core ML, which crashes the interpreter here: needs macOS "
-                       f"{gate[0]} (the bundle writer's MIN_OS); this is {gate[1]}"))
+            item.add_marker(pytest.mark.skip(reason=crash))
     for names, lacking, reason in ((NEED_A_NEURAL_ENGINE, no_neural_engine, NO_NEURAL_ENGINE),
                                    (NEED_TF32, virtual_machine, NO_TF32)):
         needing = [item for item in items if item.nodeid in names]

@@ -1,5 +1,6 @@
 """conftest.py at the root: on a macOS older than the bundle writer's minimum, the tests that need a bundle to run
-are skipped with that reason, and every other failure stays a failure."""
+are skipped with that reason, and every other failure stays a failure. The test that Core ML crashes in is skipped
+there before it runs, and on a virtual machine whatever its macOS."""
 import re
 import subprocess
 import sys
@@ -77,17 +78,20 @@ def printed():
 def test_a_segment_instance_packages_decode_and_prefill_together(mode):
     if mode == "exact":
         import os
-        os._exit(70)    # the process ends there, as it does when Core ML crashes on an older macOS
+        os._exit(70)    # the process ends there, as it does when Core ML crashes
 '''
 CRASHING = "tests/passes/test_p11_package.py"
 
 
-def run(repo, tmp_path, running):
-    """The outcomes of the inner tests under the root conftest.py, on a macOS that says it is `running`."""
+def run(repo, tmp_path, running, virtual_machine=False):
+    """The outcomes of the inner tests under the root conftest.py, on a macOS that says it is `running`, on a
+    machine that is virtual or not whatever the one the tests run on is."""
     root = tmp_path / running
     (root / "tests" / "passes").mkdir(parents=True)
     says = f'import platform\nplatform.mac_ver = lambda: ("{running}", ("", "", ""), "arm64")\n'
-    (root / "conftest.py").write_text(says + (repo / "conftest.py").read_text(encoding="utf-8"), encoding="utf-8")
+    machine = f"\n\ndef virtual_machine():\n    return {virtual_machine}\n"
+    (root / "conftest.py").write_text(says + (repo / "conftest.py").read_text(encoding="utf-8") + machine,
+                                      encoding="utf-8")
     (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
     (root / CRASHING).write_text(INNER.format(running=running, needed=NEEDED), encoding="utf-8")
     proc = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-rA", "--rootdir", root,
@@ -123,8 +127,27 @@ def test_on_a_macos_that_runs_bundles_nothing_is_skipped(repo, tmp_path, running
     assert "test_p11_package.py FEFFFF.FFF" in proc.stdout and proc.returncode == 70, (proc.returncode, proc.stdout)
 
 
+@pytest.mark.parametrize("running", [NEEDED, "99.0"])
+def test_on_a_virtual_machine_the_test_core_ml_crashes_in_is_skipped_on_a_macos_that_runs_bundles(repo, tmp_path,
+                                                                                                 running):
+    """Only that test: the refusals fail there as on any machine, and the inner process ends as pytest ends it."""
+    proc, outcomes, skipped = run(repo, tmp_path, running, virtual_machine=True)
+    assert proc.returncode == 1 and "a bundle needs" not in proc.stdout, (proc.returncode, proc.stdout)
+    assert len(skipped) == 1 and skipped[0].split()[1] == "[2]", skipped                   # both variants
+    assert ("crashes the interpreter here: this is a virtual machine, where it crashes at the bundle writer's "
+            "MIN_OS too") in skipped[0], skipped
+    assert outcomes.pop("test_passes") == "passed", outcomes
+    assert len(outcomes) == 9 and set(outcomes.values()) == {"failed", "error"}, outcomes   # none of them skipped
+
+
+def test_on_an_older_macos_a_virtual_machine_gives_the_macos_as_the_reason(repo, tmp_path):
+    proc, outcomes, skipped = run(repo, tmp_path, OLDER, virtual_machine=True)
+    crashes = [line for line in skipped if "crashes the interpreter here" in line]
+    assert len(crashes) == 1 and f"needs macOS {NEEDED}" in crashes[0] and "virtual machine" not in crashes[0], skipped
+
+
 def test_the_tests_skipped_before_they_run_exist(repo):
-    """CRASH_BELOW_MIN_OS names tests by id; a renamed test would run again, and crash, on an older macOS."""
+    """CRASH_ON_CORE_ML names tests by id; a renamed test would run again, and crash, where the rule skips it."""
     name = "test_a_segment_instance_packages_decode_and_prefill_together"
     assert f'("{CRASHING}::{name}",)' in (repo / "conftest.py").read_text(encoding="utf-8")
     assert f"\ndef {name}(" in (repo / CRASHING).read_text(encoding="utf-8")
