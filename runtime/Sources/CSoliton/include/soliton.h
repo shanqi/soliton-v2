@@ -21,7 +21,8 @@
  *
  * ABI 4 keeps every call of ABI 3 as it was and adds soliton_prefill_rows, a prompt that holds something other than
  * text (a picture, say) as rows the caller gives, and soliton_picture_rows and soliton_encode_picture, which make a
- * picture's rows by the bundle's picture encoder. */
+ * picture's rows by the bundle's picture encoder. The caller's drafts given with a prompt's last token are now verified
+ * beside it: ABI 2 and 3 verified none there and gave one token. A caller that gives none there steps as before. */
 #ifndef SOLITON_H
 #define SOLITON_H
 
@@ -69,7 +70,8 @@ typedef enum {
     SOLITON_RESIDENT_VERIFY = 0,       /* a speculative session holds the verify program's functions and its drafter's,
                                           in place of the decode program's (step 2.9's set, the default); a prompt's
                                           last token goes through verify */
-    SOLITON_RESIDENT_VERIFY_DECODE = 1, /* the decode program's too; a prompt's last token goes through decode */
+    SOLITON_RESIDENT_VERIFY_DECODE = 1, /* the decode program's too; a prompt's last token goes through decode,
+                                          unless the caller's drafts go beside it */
     SOLITON_RESIDENT_ALL = 2           /* every session, speculative or not: each function a run has loaded, until the
                                           bundle closes, so a prompt after the first waits for no load; for a machine
                                           whose memory holds every function's weights at once. A library older than
@@ -232,9 +234,10 @@ soliton_status soliton_decode(soliton_session* s, int32_t token);
  * next step's `token`. The drafts are the bundle drafter's (`drafts` NULL, `n_drafts` 0) or, with
  * SOLITON_DRAFTER_CALLER, the caller's: the step verifies as many as its depth, its call's rows (after any it replays,
  * rollback (iii)), the KV capacity and `max_tokens` - 1 allow. A prompt's last token's step (the first after a
- * prefill, a reset or the session's creation) verifies no draft: the token goes through verify with one live row
- * (ADR-047), or through decode with SOLITON_RESIDENT_VERIFY_DECODE. Refused on an autoregressive session. A step that
- * fails past its arguments and the KV capacity leaves the session part-way (soliton_prefill). */
+ * prefill, a reset or the session's creation) verifies the caller's drafts too (ABI 4), but none of the bundle
+ * drafter's (ADR-047). With no draft to verify, the token goes through verify with one live row, or through decode with
+ * SOLITON_RESIDENT_VERIFY_DECODE. Refused on an autoregressive session. A step that fails past its arguments and the KV
+ * capacity leaves the session part-way (soliton_prefill). */
 soliton_status soliton_speculate(soliton_session* s, int32_t token, const int32_t* drafts, size_t n_drafts,
                                  int32_t* out_tokens, size_t max_tokens, size_t* out_n);
 

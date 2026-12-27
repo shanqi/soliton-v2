@@ -7,7 +7,8 @@ public enum SpeculativeResidency: Sendable, Equatable {
     /// The verify program's functions and the drafter's, in place of the decode program's: EXP-0056's set, which fits
     /// the 27B on 24 GB (17.6 GB by ADR-031's measure). A prompt's last token goes through verify (ADR-042).
     case verify
-    /// The decode program's functions too: a prompt's last token goes through decode, as ABI 1 sends it (ADR-034).
+    /// The decode program's functions too: a prompt's last token goes through decode, as ABI 1 sends it (ADR-034),
+    /// unless the caller's drafts go beside it, through verify.
     case verifyAndDecode
     /// Every function a run has loaded, until the runtime goes: no run releases another's, so a prompt after the first
     /// loads nothing. It takes the memory of every function's weights at once, which 24 GB does not give the 27B
@@ -505,10 +506,11 @@ public final class Speculation {
     /// replay; returns the drafts accepted and the verifier's greedy choice after them, at most `limit` tokens, and
     /// advances the position past `token` and the accepted drafts. A draft the verifier chose that is a token of
     /// `stop` is accepted as the step's last token: the drafts after it are rejected. A prompt's last token's step
-    /// (the first after a prefill, a reset or the session's start) verifies no draft: the token goes through verify
-    /// with one live row, as ADR-047 decides, or through decode when the decode program is resident. A step refused
-    /// for its arguments or the KV capacity changes nothing; one that fails otherwise leaves the session part-way,
-    /// and every step and prefill is refused until a reset.
+    /// (the first after a prefill, a reset or the session's start) verifies the caller's drafts beside it, as any other
+    /// step does. The bundle's drafter proposes none for it (ADR-047). With no draft to verify, the token goes through
+    /// verify with one live row, or through decode when the decode program is resident. A step refused for its
+    /// arguments or the KV capacity changes nothing; one that fails otherwise leaves the session part-way, and every
+    /// step and prefill is refused until a reset.
     public func step(_ token: Int32, drafts given: [Int32]? = nil, limit: Int = .max) throws -> [Int32] {
         lock.lock()
         defer { lock.unlock() }
@@ -534,7 +536,11 @@ public final class Speculation {
         let p = session.position
         defer { session.stats.lastSpeculateNanos = Clock.now() - start }
         session.holding = resident
-        if fresh, let decode {
+        let off = replay.count
+        let room = (session.capacity ?? Int.max) - p - 1
+        var count = max(0, min(depth, rows - 1 - off, room, limit - 1))
+        if fresh { count = drafter == nil ? min(count, given?.count ?? 0) : 0 }   // the drafter's: none (ADR-047)
+        if fresh, count == 0, let decode {
             fresh = false
             let (l, next) = try session.step(token)
             if let drafter {
@@ -549,11 +555,7 @@ public final class Speculation {
             session.stats.emittedTokens += 1
             return [next]
         }
-        let first = fresh                               // a prompt's last token: one live row (ADR-047)
         fresh = false
-        let off = replay.count
-        let room = (session.capacity ?? Int.max) - p - 1
-        let count = first ? 0 : max(0, min(depth, rows - 1 - off, room, limit - 1))
         var drafts: [Int32]
         if let drafter {
             let t0 = Clock.now()

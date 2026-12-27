@@ -389,9 +389,9 @@ def test_verifying_a_bundle_holds_a_chunk_at_a_time_not_the_bundle(lib, tiny, tm
 def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(lib, speculating):  # noqa: F811
     """With the bundle's MTP drafter, with plain decode's own continuation as the caller's drafts, and with none: each
     step emits the drafts the verifier accepted and its token after them, each the argmax of the logits row it was
-    chosen from; a prompt's last token goes through verify alone (ADR-047); offered plain decode's own continuation,
-    every later step that does not part from it accepts every draft; the stats count them; a reset, or a second
-    session, repeats the stream bit for bit."""
+    chosen from; the bundle's drafter drafts nothing beside a prompt's last token (ADR-047), and the caller's drafts
+    go beside it; offered plain decode's own continuation, every step that does not part from it accepts every draft;
+    the stats count them; a reset, or a second session, repeats the stream bit for bit."""
     path, _ = speculating
     with binding.open(path, units="cpu_only") as bundle:
         with bundle.session() as session:
@@ -410,7 +410,7 @@ def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(
                         if given is not None:
                             assert emitted[:-1] == given[:len(emitted) - 1]
                         k = len(tokens)
-                        if k == 0:                                     # the prompt's last token: one live row
+                        if k == 0 and not given:                       # the prompt's last token: one live row
                             assert len(emitted) == 1 and session.stats()["drafted_tokens"] == drafted
                         elif given and tokens == plain[:k] and emitted == plain[k:k + len(emitted)]:
                             assert len(emitted) == 4, (k, emitted)     # every one of the 3 drafts accepted
@@ -547,17 +547,23 @@ def test_the_c_abi_refuses_a_driver_what_it_cannot_run(lib, speculating, verifyi
 
 def test_with_the_decode_program_resident_a_prompts_last_token_goes_through_decode(lib, speculating):  # noqa: F811
     """`resident="verify_decode"`: a speculative session's first step after a prefill is plain decode's own step
-    (its logits bit for bit, no draft verified, the caller's ignored); its later steps verify drafts."""
+    (its logits bit for bit, no draft verified) unless the caller gives drafts, which go beside the token through
+    verify, as in every later step."""
     path, _ = speculating
     with binding.open(path, units="cpu_only", resident="verify_decode") as bundle:
         with bundle.session() as session:
             plain, rows = session.generate(PROMPT, 8)
         with bundle.session(driver="speculative", drafter="caller") as session:
             session.prefill(PROMPT[:-1])
-            first, logits = session.speculate(PROMPT[-1], plain[:3], logits=True)
+            first, logits = session.speculate(PROMPT[-1], logits=True)
             assert first == plain[:1] and np.array_equal(logits[0], rows[0])
             assert session.stats()["drafted_tokens"] == 0
             more = session.speculate(first[-1], plain[1:4])
             assert session.stats()["drafted_tokens"] == 3 and len(more) >= 1
+            session.reset()
+            session.prefill(PROMPT[:-1])
+            beside, logits = session.speculate(PROMPT[-1], plain[:3], logits=True)
+            assert session.stats()["drafted_tokens"] == 3 and beside[:-1] == plain[:len(beside) - 1]
+            assert [int(np.argmax(r)) for r in logits] == beside
         with bundle.session(driver="speculative") as session:
             assert len(session.generate(PROMPT, 8)[0]) == 8

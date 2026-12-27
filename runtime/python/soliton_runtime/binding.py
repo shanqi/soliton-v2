@@ -318,9 +318,10 @@ def open(path, units="cpu_and_ne", verify_hash=False, component="text", kv_buffe
     on background threads ("ahead", the default: at most `load_window` on-demand functions held at once and
     `load_threads` loads in flight, 0 for the library's defaults of 2 and 4) or as a run calls them ("on_call"); its
     speculative sessions holding the verify program's functions and their drafter's between steps ("verify", the
-    default) or the decode program's too ("verify_decode", a prompt's last token then going through decode), or every
-    session holding each function it has loaded until the bundle closes ("all"). A library older than an option
-    ignores it (the C ABI's appended fields), and one older than "all" refuses that."""
+    default) or the decode program's too ("verify_decode", a prompt's last token then going through decode unless the
+    caller's drafts go beside it), or every session holding each function it has loaded until the bundle closes
+    ("all"). A library older than an option ignores it (the C ABI's appended fields), and one older than "all" refuses
+    that."""
     lib = library(lib)
     opts = OpenOpts(ctypes.sizeof(OpenOpts), UNITS[units], int(verify_hash), KV_BUFFERS[kv_buffers], component.encode(),
                     LOADING[loading], load_window, load_threads, 0, RESIDENT[resident])
