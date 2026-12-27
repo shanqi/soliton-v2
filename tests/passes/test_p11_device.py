@@ -42,9 +42,10 @@ def runs_in_fp16_as_declared(traced, entry, mode, int8=(), variant=None):
         model = coreml.convert(coreml.emit(module, name, weights, instance), "fp16")
         codes = sum(1 for v in f.values if (v.const or {}).get("exact") == "codes")
         scaled = sum(1 for v in f.values if v.dtype == "int8" and "exact" not in v.const)
-        palettized = sum(1 for v in f.values if v.dtype == "uint4")
+        palettized = sum(1 for v in f.values if v.dtype in ("uint2", "uint4"))
         assert mil_ops(model).count("constexpr_blockwise_shift_scale") == codes + scaled, name
-        assert mil_ops(model).count("constexpr_lut_to_dense") == palettized, name
+        lookups = mil_ops(model).count("constexpr_lut_to_dense") + mil_ops(model).count("constexpr_lut_to_sparse")
+        assert lookups == palettized, name
         if mode == "exact" and not int8:
             assert codes > 0, name
         if mode.startswith("lut4") and not int8:            # lut4-g16-pc scales an 8-bit weight per row

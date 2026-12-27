@@ -120,10 +120,11 @@ def test_lut_mode_computes_what_its_tables_hold(traced, entry, mode):
         np.testing.assert_array_equal(a, b)
 
 
-def test_the_scaled_lut_mode_scales_8_bit_weights_per_row():
-    """lut4-g16-pc gives a projection of whole tables one scale per row beside them, an MLX affine weight of 8 bits an
-    int8-pc encoding, which keeps them, and a small projection fp16."""
+def test_the_scaled_lut_mode_keeps_the_bits_a_weight_is_stored_with():
+    """lut4-g16-pc gives a projection of whole tables one scale per row beside them, of 16 entries for an MLX affine
+    weight of 4 bits and of 4 for one of 2; one of 8 bits takes an int8-pc encoding, and a small projection fp16."""
     for rows, bits, want in ((64, 4, "lut4-g16-pc"), (72, 4, "fp16"), (48, 4, "fp16"), (64, 8, "int8-pc"),
+                             (64, 2, "lut2-g16-pc"), (72, 2, "fp16"), (48, 2, "fp16"),
                              (72, 8, "int8-pc"), (48, 8, "fp16")):
         affine = {"kind": "affine", "bits": bits, "group_size": 64}
         assert P5._target(ir.WeightRef("w", "w", (rows, 80), affine, None, "sha256:" + "0" * 64), "lut4-g16-pc") == want

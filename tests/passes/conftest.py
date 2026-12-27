@@ -28,8 +28,8 @@ def traced(tmp_path_factory):
     DeltaNet has one value head per key head and value heads narrower than key heads (dk 32, dv 16) as "…/gdn", of
     one with two schedule periods (8 blocks) as "…/deep", of one with eight (32 blocks, Qwen3.5-9B's superblocks) as
     "…/eight", of one whose DeltaNet has two value heads per key head (Qwen3.5-9B's 2:1) as "…/ratio2", of one whose
-    LM head is 8-bit in groups of 32 and down projections 8-bit in groups of 128 as "…/mixed", and of one whose LM
-    head is not quantized as "…/densehead". The
+    LM head is 8-bit in groups of 32, down projections 8-bit in groups of 128 and up projections 2-bit as "…/mixed",
+    and of one whose LM head is not quantized as "…/densehead". The
     base and bfloat16 variants have a drafter checkpoint of their MTP head too, traced as "mtp.prefill", "mtp.extend",
     "mtp.draft", "mtp.head" and "mtp.head_s8" (with the suffix), its MLX model as out["drafter" + suffix]. Each
     module's store is out["store" + suffix]. "decode/gemma4", "prefill/gemma4", "verify/gemma4" and "head/gemma4", and
@@ -40,6 +40,8 @@ def traced(tmp_path_factory):
     def mixed(path, m):
         if path.endswith("lm_head"):
             return {"group_size": 32, "bits": 8}
+        if path.endswith("up_proj"):
+            return {"group_size": 64, "bits": 2}
         return {"group_size": 128, "bits": 8} if path.endswith("down_proj") else hasattr(m, "to_quantized")
     variants = ((mx.float32, "", {}, None), (mx.float32, "/hd256", {"head_dim": 256}, None),
                 (mx.bfloat16, "/bf16", {}, None),

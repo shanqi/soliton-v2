@@ -13,8 +13,9 @@
   constant becomes the (O, I) int8 codes of its decoded matrix, one fp16 scale per output channel, which P6 lowers as
   a plain 1×1 conv's kernel. Every other weight is fp16, as in the lut modes.
 - `lut4-g16-pc`: as `lut4-g16`, with an fp16 scale per output channel (target `lut4-g16-pc`), which P6 multiplies the
-  conv's rows by; an MLX affine weight of 8 bits is scaled per row (target `int8-pc`) and keeps them. A weight stored
-  with a scale per output channel, as quantization-aware training per channel leaves it, keeps its values.
+  conv's rows by. Each weight keeps the bits it is stored with: an MLX affine weight of 2 bits takes tables of 4 entries
+  (target `lut2-g16-pc`, uint2 indices), and one of 8 bits is scaled per row (target `int8-pc`). A weight stored with a
+  scale per output channel, as quantization-aware training per channel leaves it, keeps its values.
 
 `int8` selectors make the weights they choose `int8-pc` in any mode, whatever their size; the module is then `mixed`,
 which the bundle reads from its weights' encodings. INT8_SELECTORS: `lm_head`, the weight of the projection that makes
@@ -33,6 +34,7 @@ from .rewrite import Graph, consistent, logits_of, stamp
 
 PASS = "P5"
 LUTS = ("lut4-g8", "lut4-g16", "lut4-g32", "lut4-g16-pc")
+BY_BITS = {2: "lut2-g16-pc", 4: "lut4-g16-pc", 8: views.SCALED}   # lut4-g16-pc's encodings, by a weight's own bits
 SCALED = views.SCALED           # int8-pc
 MODES = ("exact", "fp16", *LUTS, SCALED)
 MIN_ROWS = 64                   # a projection of fewer output channels stays fp16 in the lut and int8-pc modes
@@ -45,9 +47,10 @@ def _target(ref, mode):
     affine = ref.source_format["kind"] == "affine"
     if mode == "exact" and affine:
         return "exact"
-    if views.lut_scaled(mode) and affine and ref.shape[0] >= MIN_ROWS and ref.source_format["bits"] == 8:
-        return SCALED
-    if mode in LUTS and affine and ref.shape[0] >= MIN_ROWS and ref.shape[0] % views.lut_encoding(mode)[1] == 0:
+    if views.lut_scaled(mode) and affine:
+        mode = BY_BITS[ref.source_format["bits"]]
+    lut = views.lut_encoding(mode)
+    if lut and affine and ref.shape[0] >= MIN_ROWS and ref.shape[0] % lut[1] == 0:
         return mode
     if mode == SCALED and affine and ref.shape[0] >= MIN_ROWS:
         return SCALED
@@ -75,8 +78,8 @@ def selected(module, selectors):
 
 def _decoded(f, refs):
     """f with each affine weight constant that is not `exact` declared as the (O, I) matrix it stands for (fp16, a
-    palettized one's uint4 indices or a scaled one's int8 codes), and the projections that read them without their
-    bits and group size."""
+    palettized one's uint4 or uint2 indices or a scaled one's int8 codes), and the projections that read them
+    without their bits and group size."""
     decoded = {}
     values = []
     for v in f.values:
@@ -103,7 +106,7 @@ def _decoded(f, refs):
 
 def run(module, mode="exact", int8=()):
     """P5 over the module for fidelity mode `mode`, the weights the `int8` selectors choose (selected()) int8-pc;
-    ValueError for a mode, a selector, or an MLX affine bit width (MLX also has 2, 3, 5 and 6 bits) the pass does not
+    ValueError for a mode, a selector, or an MLX affine bit width (MLX also has 3, 5 and 6 bits) the pass does not
     encode, or a chosen weight that is not an MLX affine one."""
     if mode not in MODES:
         raise ValueError(f"fidelity mode {mode!r} has no weights pass (Soliton has {', '.join(MODES)})")
@@ -111,7 +114,7 @@ def run(module, mode="exact", int8=()):
                  set(quant.AFFINE_BITS))
     if odd:
         raise ValueError(f"MLX affine weights of {', '.join(map(str, odd))} bits: the {mode} encoding takes "
-                         f"{' and '.join(map(str, quant.AFFINE_BITS))}")
+                         f"{', '.join(map(str, quant.AFFINE_BITS))}")
     chosen = selected(module, int8)
     for w in module.weights:
         if w.id in chosen and w.source_format["kind"] != "affine":

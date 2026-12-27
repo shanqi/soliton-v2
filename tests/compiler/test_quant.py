@@ -286,7 +286,7 @@ def packed(codes, bits):
     return (q << (np.arange(per, dtype=np.uint32) * bits)).sum(-1, dtype=np.uint32)
 
 
-@pytest.mark.parametrize("bits, target", [(4, "lut4-g16-pc"), (8, "int8-pc")])
+@pytest.mark.parametrize("bits, target", [(2, "lut2-g16-pc"), (4, "lut4-g16-pc"), (8, "int8-pc")])
 def test_a_weight_stored_with_a_scale_per_row_keeps_its_values(bits, target):
     """An affine weight whose groups all repeat their row's scale, its bias −2^(bits − 1) times it (how a checkpoint
     trained for symmetric codes per channel is stored), is encoded without error: the codes stay, and the tables take
@@ -296,17 +296,17 @@ def test_a_weight_stored_with_a_scale_per_row_keeps_its_values(bits, target):
     row = quant.to_fp16(rng.uniform(0.002, 0.2, 32).astype(np.float32))
     scales = np.repeat(row[:, None], 2, 1)
     source = {"kind": "affine", "bits": bits, "group_size": 32}
-    make = views.Palettized if target.startswith("lut4") else views.Scaled
+    make = views.Palettized if target.startswith("lut") else views.Scaled
     data = quant.encode((packed(codes, bits), scales, -half * scales), source, target)
     np.testing.assert_array_equal(make(*data).dense(), ((codes - half) * row[:, None]).astype(np.float32))
-    if target.startswith("lut4"):
-        assert 0.5 < data[2].max() <= 1
+    if target.startswith("lut"):
+        assert 0.5 < data[2].max() <= 1 and data[1].shape == (2, 2 ** bits) and data[0].max() < 2 ** bits
     moved = scales.copy()
     moved[3, 1] *= 2
     assert quant.per_channel(packed(codes, bits), moved, -half * moved, bits) is None
     dense = quant.affine_to_dense(packed(codes, bits), moved, -half * moved, bits, 32)
     assert np.abs(make(*quant.encode((packed(codes, bits), moved, -half * moved), source, target)).dense() -
-                  dense).max() < 0.2 * np.abs(dense).max()
+                  dense).max() < (0.6 if bits == 2 else 0.2) * np.abs(dense).max()
 
 
 def test_a_scale_fp16_cannot_hold_is_not_kept():
@@ -319,16 +319,15 @@ def test_a_scale_fp16_cannot_hold_is_not_kept():
         assert quant.per_channel(codes, s, b, 4) is None
 
 
-@pytest.mark.parametrize("target", ["lut4-g16-pc", "int8-pc"])
-def test_a_stored_row_of_scale_zero_stays_zero(target):
+@pytest.mark.parametrize("bits, target", [(2, "lut2-g16-pc"), (4, "lut4-g16-pc"), (8, "int8-pc")])
+def test_a_stored_row_of_scale_zero_stays_zero(bits, target):
     """Its codes stand for nothing, whatever they are; the other rows keep their values. (Codes of −128 have no
     symmetric int8 code: a weight that has them is scaled anew, within half a step.)"""
-    bits = 4 if target.startswith("lut4") else 8
     codes = rng.integers(1, 2 ** bits, (16, 32))
     scales = np.full((16, 1), 0.25, np.float32)
     scales[3] = 0
     source = {"kind": "affine", "bits": bits, "group_size": 32}
-    make = views.Palettized if bits == 4 else views.Scaled
+    make = views.Scaled if bits == 8 else views.Palettized
     dense = make(*quant.encode((packed(codes, bits), scales, -2.0 ** (bits - 1) * scales), source, target)).dense()
     np.testing.assert_array_equal(dense, ((codes - 2 ** (bits - 1)) * scales).astype(np.float32))
     if bits == 8:

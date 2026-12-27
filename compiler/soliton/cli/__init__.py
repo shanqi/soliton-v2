@@ -175,7 +175,8 @@ def lower_options(p):
     """The options of the lowering that `soliton lower` and `soliton convert` share."""
     p.add_argument("--mode", choices=["exact", "fp16", "lut4-g8", "lut4-g16", "lut4-g32", "lut4-g16-pc", "int8-pc"],
                    default="exact",
-                   help="the fidelity mode of the weights (08-weights.md)")
+                   help="the fidelity mode of the weights (08-weights.md); lut4-g16-pc keeps each weight's own 2, 4 "
+                        "or 8 bits: tables of 4 or 16 entries with a scale per row, or int8 codes with one")
     p.add_argument("--int8", action="append", choices=["lm_head"], metavar="WEIGHTS",
                    help="encode these weights int8-pc (symmetric int8, a scale per row) whatever the mode, which makes "
                         "it mixed: lm_head, the projection that makes the logits (repeatable)")

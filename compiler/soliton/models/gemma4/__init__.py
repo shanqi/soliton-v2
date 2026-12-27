@@ -21,7 +21,8 @@ SUPPORT = [
      "on a macOS its bundle supports"),
     ("Gemma 4 E2B trained for mobile (google/gemma-4-E2B-it-qat-mobile-ct), its text model written as an MLX "
      "checkpoint with its projections' limits", "decode, prefill, verify, head", "lut4-g16-pc",
-     "as the 4-bit checkpoint; `soliton` has no converter to that MLX checkpoint yet"),
+     "as the 4-bit checkpoint, each weight in the 2, 4 or 8 bits it was trained with; `soliton` has no converter to "
+     "that MLX checkpoint yet"),
 ]
 
 FAMILY = register(Family("gemma4", ("gemma4",), "mlx_lm.models.gemma4", build_spec, GUARDS, config_levels, OVERRIDES,

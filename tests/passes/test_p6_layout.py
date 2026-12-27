@@ -149,10 +149,10 @@ def test_exact_mode_reads_its_compressed_kernels_only_as_grouped_conv_weights(tr
     jsonschema.validate(ir.to_dict(after), schema)
 
 
-@pytest.mark.parametrize("bits, group", [(4, 32), (4, 128), (8, 64), (8, 128)])
+@pytest.mark.parametrize("bits, group", [(2, 64), (4, 32), (4, 128), (8, 64), (8, 128)])
 def test_the_decomposition_holds_for_each_affine_format(bits, group):
-    """Within 1e-5 of the dequantized projection for 4- and 8-bit codes and each group size, codes at their extremes
-    included."""
+    """Within 1e-5 of the dequantized projection for 2-, 4- and 8-bit codes and each group size, codes at their
+    extremes included."""
     rng = np.random.default_rng(bits * group)
     o, i, s = 6, 256, 5
     q = rng.integers(0, 2 ** bits, (o, i)).astype(np.uint32)
@@ -182,7 +182,8 @@ def test_the_decomposition_holds_for_each_affine_format(bits, group):
 
 @pytest.mark.parametrize("entry", ["decode/mixed", "prefill/mixed", "head/mixed"])
 def test_exact_mode_takes_each_layers_own_bits_and_group_size(traced, entry):
-    """8-bit down projections in groups of 128 and an 8-bit LM head in groups of 32 beside 4-bit group-64 layers: each
+    """8-bit down projections in groups of 128, 2-bit up projections, whose codes are kept in int4, and an 8-bit LM head
+    in groups of 32 beside 4-bit group-64 layers: each
     projection's decomposition reads its own format, within 5e-6 of the dequantized reference."""
     module, _ = traced[entry]
     before = lowered(module, "exact")

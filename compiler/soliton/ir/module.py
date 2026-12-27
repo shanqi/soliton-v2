@@ -5,7 +5,8 @@ persistent states, block templates and device regions. Field for field it mirror
 from dataclasses import dataclass, field
 
 FORMAT, FORMAT_VERSION = "soliton-ir", 1
-DTYPES = frozenset({"fp32", "fp16", "bf16", "int8", "int16", "int32", "uint8", "uint32", "bool", "int4", "uint4"})
+DTYPES = frozenset({"fp32", "fp16", "bf16", "int8", "int16", "int32", "uint8", "uint32", "bool", "int4", "uint4",
+                    "uint2"})
 STAGES = ("traced", "raised", "lowered")
 ENTRIES = frozenset({"decode", "prefill", "head", "verify", "extend", "draft", "block", "reference"})
 DEVICES = frozenset({"ne", "gpu", "cpu", "host"})

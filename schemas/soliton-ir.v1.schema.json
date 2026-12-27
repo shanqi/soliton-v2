@@ -85,17 +85,17 @@
               "required": ["kind", "bits", "group_size"],
               "properties": {
                 "kind": {"const": "affine"},
-                "bits": {"enum": [4, 8]},
+                "bits": {"enum": [2, 4, 8]},
                 "group_size": {"enum": [32, 64, 128]}
               }
             }
           ]
         },
         "target_encoding": {
-          "description": "The weight's encoding on the device (08-weights.md), null until P5 chooses it: 'fp16' dense; 'exact' an MLX affine weight as stored, read through its exact views; 'lut4-gN' palettized, one 16-entry fp16 table per N output channels, its constants the uint4 indices (O, I) in their consumer's shape, a rows view taking whole tables; 'lut4-g16-pc' the same with one fp16 scale per output channel, read through its two palette views, the scales multiplying what the projection makes of the entries; 'int8-pc' scaled per output channel, its constants the symmetric int8 codes (O, I) in their consumer's shape, one fp16 scale per row, a rows view taking any rows with their scales.",
+          "description": "The weight's encoding on the device (08-weights.md), null until P5 chooses it: 'fp16' dense; 'exact' an MLX affine weight as stored, read through its exact views; 'lut4-gN' palettized, one 16-entry fp16 table per N output channels, its constants the uint4 indices (O, I) in their consumer's shape, a rows view taking whole tables; 'lut4-g16-pc' the same with one fp16 scale per output channel, read through its two palette views, the scales multiplying what the projection makes of the entries; 'lut2-g16-pc' the same with 4-entry tables and uint2 indices; 'int8-pc' scaled per output channel, its constants the symmetric int8 codes (O, I) in their consumer's shape, one fp16 scale per row, a rows view taking any rows with their scales.",
           "oneOf": [
             {"type": "null"},
-            {"enum": ["fp16", "exact", "int4-pc", "lut4-g8", "lut4-g16", "lut4-g32", "lut4-g16-pc", "int8-pc"]}
+            {"enum": ["fp16", "exact", "int4-pc", "lut4-g8", "lut4-g16", "lut4-g32", "lut4-g16-pc", "lut2-g16-pc", "int8-pc"]}
           ]
         },
         "content_hash": {"$ref": "#/$defs/sha256"}
@@ -262,7 +262,7 @@
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
     "version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)*([+-][0-9A-Za-z.+-]+)?$"},
     "revision": {"oneOf": [{"type": "string", "pattern": "^[0-9a-f]{40}$"}, {"type": "null"}]},
-    "dtype": {"enum": ["fp32", "fp16", "bf16", "int8", "int16", "int32", "uint8", "uint32", "bool", "int4", "uint4"]},
+    "dtype": {"enum": ["fp32", "fp16", "bf16", "int8", "int16", "int32", "uint8", "uint32", "bool", "int4", "uint4", "uint2"]},
     "dim": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^[A-Z][A-Za-z0-9_]*$"}]},
     "shape": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/dim"}},
     "state_kind": {"enum": ["kv", "conv", "recurrent"]}

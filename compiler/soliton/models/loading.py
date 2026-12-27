@@ -7,7 +7,7 @@ import json
 import mlx.core as mx
 from mlx_lm import utils
 
-BITS, GROUPS = (4, 8), (32, 64, 128)
+BITS, GROUPS = (2, 4, 8), (32, 64, 128)
 SAFETENSORS_DTYPES = {"U8": mx.uint8, "U32": mx.uint32, "F16": mx.float16, "BF16": mx.bfloat16, "F32": mx.float32}
 
 

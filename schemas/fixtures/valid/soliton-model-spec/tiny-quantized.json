@@ -21,7 +21,11 @@
         "bits": 8,
         "group_size": 64
       },
-      "language_model.model.embed_tokens": false
+      "language_model.model.embed_tokens": false,
+      "language_model.model.layers.0.mlp.up_proj": {
+        "bits": 2,
+        "group_size": 64
+      }
     }
   },
   "fidelity_modes": [

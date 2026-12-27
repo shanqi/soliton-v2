@@ -30,7 +30,7 @@ class ViewError(ValueError):
 @dataclasses.dataclass(frozen=True, eq=False)
 class Palettized:
     """A palettized weight's data (08-weights.md, `lut4-gN`): `indices` (O, I) uint8 into one table per `rows` output
-    channels, `tables` (O / rows, 2^bits) float32 holding fp16 values; and, of a `lut4-gN-pc` one, `scales` (O,)
+    channels, `tables` (O / rows, 2^bits) float32 holding fp16 values; and, of a `lut<b>-gN-pc` one, `scales` (O,)
     float32 holding fp16 values, which row r's entries are multiplied by."""
     indices: np.ndarray
     tables: np.ndarray

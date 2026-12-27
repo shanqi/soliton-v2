@@ -142,6 +142,33 @@ def test_a_palettized_kernel_computes_on_the_cpu_in_fp16_as_its_tables_say(rows)
     np.testing.assert_allclose(got[0, :, 0, :], want, rtol=0, atol=5e-3 * np.abs(want).max())
 
 
+@pytest.mark.parametrize("zeros", [0, 0.2, 0.4, 1])
+@pytest.mark.parametrize("precision", ["fp16", "fp32"])
+def test_a_2_bit_kernel_computes_what_its_tables_say_with_its_zeros_left_out_or_not(zeros, precision):
+    """2-bit indices into tables of 4, which hold zero at an index of their own: from coreml.ZEROS of zeros on, the
+    program holds only the other places' indices; the outputs are the tables' either way, and a kernel of zeros alone
+    is written whole."""
+    rng = np.random.default_rng(int(zeros * 10))
+    indices = np.where(rng.random((64, 48)) < zeros, 2, rng.choice([0, 1, 3], (64, 48))).astype(np.uint8)
+    tables = np.array([[-1, -0.5, 0, 0.5], [-0.75, -0.25, 0, 0.25]] * 2, np.float32)
+    data = views.Palettized(indices, tables)
+    values = [ir.Value("x", (1, 48, 1, 4), "fp16", "bc1s"),
+              ir.Value("w", (64, 48, 1, 1), "uint2", "bc1s", const={"weight": "w"}),
+              ir.Value("y", (1, 64, 1, 4), "fp16", "bc1s")]
+    f = ir.Function("f", "block", [ir.Port("x", "hidden")], [ir.Port("y", "hidden_out")], [], values,
+                    [ir.Op("op0", "ne.conv1x1", ["x", "w"], ["y"])])
+    module = ir.Module("lowered", {}, [f], [ir.WeightRef("w", "w", (64, 48), {"kind": "fp32"}, "lut2-g16-pc",
+                                                         "sha256:" + "0" * 64)])
+    program = coreml.emit(module, "f", {"w": data}, precision=precision)
+    kinds = [op.op_type for op in program.functions["main"].operations if op.op_type.startswith("constexpr")]
+    assert kinds == (["constexpr_lut_to_sparse", "constexpr_sparse_to_dense"] if zeros == 0.4 else
+                     ["constexpr_lut_to_dense"])
+    x = rng.standard_normal((1, 48, 1, 4)).astype(np.float16)
+    got = coreml.convert(program, precision).predict({"hidden": x})["hidden_out"]
+    want = data.dense() @ x[0, :, 0, :].astype(np.float32)
+    np.testing.assert_allclose(got[0, :, 0, :], want, rtol=0, atol=5e-3 * max(np.abs(want).max(), 1e-6))
+
+
 def test_a_lookup_of_entries_times_scales_is_refused():
     """A palettized weight with a scale per row has no single lookup: the emitter takes its `entries` view alone, so
     that no program can leave the scales out."""

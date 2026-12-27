@@ -125,7 +125,7 @@ class Lowering:
         bits, g = op.attrs["bits"], op.attrs["group_size"]
         o, words = v.shape
         n, s = words * 32 // bits // g, self.values[x].shape[3]
-        codes = self.weight_as(w, (n * o, g, 1, 1), f"int{bits}", exact="codes")
+        codes = self.weight_as(w, (n * o, g, 1, 1), f"int{max(4, bits)}", exact="codes")
         bias = self.weight_as(w, (o, n, 1, 1), "fp32", exact="bias")
         groups = self.one("ne.grouped_conv1x1", [x, codes], {"groups": n}, op)                # (1, I/G · O, 1, S)
         main = self.one("ne.reduce_sum", [self.one("ne.reshape", [groups], {"shape": [1, n, o, s]}, op)],
@@ -162,8 +162,8 @@ class Lowering:
         return out, self.one("ne.concat", parts, {"axis": 1}, op)
 
     def projects(self, op, weights):
-        """Whether project() takes each weight: dense, or affine with the op's 4- or 8-bit format."""
-        return all(self.values[w].dtype != "uint32" or (op.attrs.get("bits") in (4, 8) and "group_size" in op.attrs)
+        """Whether project() takes each weight: dense, or affine with the op's 2-, 4- or 8-bit format."""
+        return all(self.values[w].dtype != "uint32" or (op.attrs.get("bits") in (2, 4, 8) and "group_size" in op.attrs)
                    for w in weights)
 
     # -- layouts

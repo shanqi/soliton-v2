@@ -11,7 +11,7 @@ from .views import SCALED, SCALES, lut_encoding, lut_scaled
 
 NE_VALUES = frozenset({"fp16"})
 NE_MAX_RANK = 5
-COMPRESSED = frozenset({"int4", "uint4", "int8", "uint8"})     # the storage dtypes of compressed constants
+COMPRESSED = frozenset({"int4", "uint2", "uint4", "int8", "uint8"})     # the storage dtypes of compressed constants
 CONSTANT_CONSUMERS = {"ne.conv1x1": (1,), "ne.grouped_conv1x1": (1,)}   # ops that read them, at these operands
 FLOATS = frozenset({"fp16", "bf16", "fp32"})
 RUNTIME_INDEXED_WRITES = frozenset({"mlx.DynamicSliceUpdate", "mlx.Scatter", "mlx.ScatterAxis"})
@@ -246,8 +246,8 @@ def _view_problem(v, ref):
         if not v.shape or v.shape[0] != decoded[0] or [d for d in decoded if d != 1] != [d for d in v.shape if d != 1]:
             return f"is declared {list(v.shape)}, which no unit axes make of {ref.id}'s {what} {decoded}"
         return None
-    if v.dtype == "uint4" and ref.target_encoding in ("fp16", "exact"):
-        return f"is uint4, which reads palettized indices, but {ref.id} is encoded {ref.target_encoding}"
+    if v.dtype in ("uint2", "uint4") and ref.target_encoding in ("fp16", "exact"):
+        return f"is {v.dtype}, which reads palettized indices, but {ref.id} is encoded {ref.target_encoding}"
     if v.dtype == "int8" and "exact" not in v.const and ref.target_encoding in ("fp16", "exact"):
         return f"is int8, which reads codes scaled per row, but {ref.id} is encoded {ref.target_encoding}"
     if "exact" in v.const:
@@ -256,7 +256,7 @@ def _view_problem(v, ref):
         bits, g = fmt["bits"], fmt["group_size"]
         groups = stored[1] * 32 // bits // g
         if v.const["exact"] == "codes":
-            want, dtype = (groups * stored[0], g, 1, 1), f"int{bits}"
+            want, dtype = (groups * stored[0], g, 1, 1), f"int{max(4, bits)}"
         else:
             want, dtype = (stored[0], groups, 1, 1), None
         if tuple(v.shape) != want or (dtype and v.dtype != dtype):

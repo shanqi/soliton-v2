@@ -3,14 +3,15 @@ is a dense float32 array, or an MLX affine weight as (codes, scales, biases); `e
 stored (the projections compute it through the grouped-conv decomposition), `fp16` rounds every weight to fp16, an
 affine one decoded to the dense matrix it stands for first, `lut4-gN` palettizes a projection's (O, I) matrix,
 decoded likewise, with a 16-entry table per N output channels (palettize()), `lut4-gN-pc` also scales each of its rows
-(palettize_scaled()), and `int8-pc` scales each of its rows into symmetric int8 codes (scale_rows()). The two encodings
-with a scale per row keep an affine weight's own codes where it is stored that way (per_channel())."""
+(palettize_scaled()), `lut2-gN-pc` likewise with tables of 4 entries, and `int8-pc` scales each of its rows
+into symmetric int8 codes (scale_rows()). The encodings with a scale per row keep an affine weight's own codes where it
+is stored that way (per_channel())."""
 import re
 
 import numpy as np
 
-ENCODINGS = ("fp16", "exact", "lut4-g8", "lut4-g16", "lut4-g32", "lut4-g16-pc", "int8-pc")
-AFFINE_BITS = (4, 8)              # the bit widths whose codes pack whole into uint32 words that Soliton reads
+ENCODINGS = ("fp16", "exact", "lut4-g8", "lut4-g16", "lut4-g32", "lut4-g16-pc", "lut2-g16-pc", "int8-pc")
+AFFINE_BITS = (2, 4, 8)              # the bit widths whose codes pack whole into uint32 words that Soliton reads
 LUT = re.compile(r"lut(\d)-g(\d+)(-pc)?")
 ROUNDS = 3                        # palettize_scaled()'s rounds of fitting its tables, then its rows' scales
 FP16_MIN_NORMAL = 2.0 ** -14      # the Neural Engine flushes fp16 values below it to zero
@@ -24,7 +25,7 @@ def affine_to_dense(codes, scales, biases, bits, group_size):
     """MLX affine (codes packed least significant bits first in uint32 words; w = code · scale + bias per group of
     `group_size` inputs) as the float32 (O, I) matrix it stands for; ValueError for other bit widths."""
     if bits not in AFFINE_BITS:
-        raise ValueError(f"{bits}-bit MLX affine codes: Soliton decodes {' and '.join(map(str, AFFINE_BITS))} bits")
+        raise ValueError(f"{bits}-bit MLX affine codes: Soliton decodes {', '.join(map(str, AFFINE_BITS))} bits")
     per_word = 32 // bits
     codes = np.asarray(codes, np.uint32)
     width = codes.shape[-1] * per_word
@@ -290,7 +291,7 @@ def _kept(codes, scales, rows, bits):
 
 def encode(data, source_format, target, importance=None):
     """A weight's data in `target` (None keeps the source); for `lut4-gN`, palettize()'s (indices, tables), weighted
-    by `importance` (its input channels' mean squares) when given; for `lut4-gN-pc`, palettize_scaled()'s (indices,
+    by `importance` (its input channels' mean squares) when given; for `lut<b>-gN-pc`, palettize_scaled()'s (indices,
     tables, scales), likewise; for `int8-pc`, scale_rows()'s (codes, scales). In the last two, an affine weight of as
     many bits that is stored with a scale per row keeps its codes."""
     affine = source_format.get("kind") == "affine"

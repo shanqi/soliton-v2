@@ -15,8 +15,10 @@ step program calls, as a MIL program whose one function is `main`.
   hold as one (state_blend's KV caches, ADR-029), is refused. Constants are fp16 (fp32 in the check); an `exact`
   codes view is a `constexpr_blockwise_shift_scale` over its signed int4 or int8 codes with one scale per output
   channel, a scaled constant (int8, `int8-pc`) one over its codes with its rows' scales, and a palettized constant
-  (uint4) a `constexpr_lut_to_dense` over its indices with one table per group of output channels, each read only by
-  its conv (EXP-0005, EXP-0028). Core ML's CPU computes an fp16 conv over tables of
+  (uint4, uint2) a `constexpr_lut_to_dense` over its indices with one table per group of output channels, each read
+  only by its conv (EXP-0005, EXP-0028). A uint2 constant that is zero in at least ZEROS of its places is written as
+  the places that are not and their indices (`constexpr_lut_to_sparse`, then `constexpr_sparse_to_dense`): the same
+  weights, which the Neural Engine then reads faster. Core ML's CPU computes an fp16 conv over tables of
   32 rows wrong when S > 1, while 8, 16 and 64 rows are right and the Neural Engine computes 32 and 16 rows alike, bit
   for bit and as fast (EXP-0040), so a table of 32 rows is written twice, as two of 16.
 
@@ -30,6 +32,8 @@ from soliton.ir import views
 
 OPSET = ct.target.iOS18
 CPU_FAULTY_LUT_ROWS = 32    # Core ML's CPU computes an fp16 conv over tables of 32 rows wrong when S > 1 (EXP-0040)
+INDICES = {"uint2": types.np_uint2_dtype, "uint4": types.np_uint4_dtype}     # a palettized constant's storage
+ZEROS = 1 / 3               # the share of zeros from which a 2-bit constant is written without them
 CORE_ML_STATES = frozenset({"conv", "recurrent"})
 BINARY = {"ne.add": "add", "ne.sub": "sub", "ne.mul": "mul", "ne.real_div": "real_div", "ne.maximum": "maximum",
           "ne.minimum": "minimum"}
@@ -55,6 +59,20 @@ def names(ports, next_states=False, taken=()):
         used.add(n)
         out.append(n)
     return out
+
+
+def _lookup(indices, tables, dtype, name):
+    """A palettized constant: `indices` (O, …) into `tables` (O / rows, 1, …, 2^bits, 1), whole or, for 2-bit indices
+    many of which stand for zero, as the places of the others."""
+    if dtype is INDICES["uint2"]:
+        table = np.repeat(tables.reshape(tables.shape[0], -1), indices.shape[0] // tables.shape[0], axis=0)
+        there = np.take_along_axis(table, indices.reshape(indices.shape[0], -1), 1).reshape(indices.shape) != 0
+        if there.any() and 1 - there.mean() >= ZEROS:
+            mask, values = mb.constexpr_lut_to_sparse(indices_mask=there.astype(types.np_uint1_dtype),
+                                                      indices_nonzero_data=indices[there].astype(dtype), lut=tables,
+                                                      name=f"{name}_nonzero")
+            return mb.constexpr_sparse_to_dense(nonzero_data=values, mask=mask, name=name)
+    return mb.constexpr_lut_to_dense(indices=indices.astype(dtype), lut=tables, name=name)
 
 
 def output_names(f):
@@ -128,12 +146,11 @@ def emit(module, name, weights, instance=None, precision="fp16", states="mlstate
             codes, scale = views.scaled(v, data)
             return mb.constexpr_blockwise_shift_scale(data=codes.astype(np.int8), scale=scale.astype(float_np),
                                                       name=f"w_{len(env)}")
-        if v.dtype == "uint4":
+        if v.dtype in INDICES:
             indices, tables = views.palettized(v, data)
             if tables.shape[0] * CPU_FAULTY_LUT_ROWS == indices.shape[0]:
                 tables = np.repeat(tables, 2, axis=0)           # each table twice, one per 16 rows (EXP-0040)
-            return mb.constexpr_lut_to_dense(indices=indices.astype(types.np_uint4_dtype),
-                                             lut=tables.astype(float_np), name=f"w_{len(env)}")
+            return _lookup(indices, tables.astype(float_np), INDICES[v.dtype], f"w_{len(env)}")
         return views.dense(v, data, fmt).astype(float_np)
 
     written = [p.state for p in f.results if p.state is not None and any(q.state == p.state and q.value in held
