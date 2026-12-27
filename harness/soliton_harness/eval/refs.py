@@ -225,7 +225,9 @@ def bundle_source(manifest, reference_checkpoint=None, revision=None):
     return model["source"], revision or model.get("revision")
 
 
-LAYER_BINDING = re.compile(r"\[(\d+)\]$")
+# a layer's state (`kv_k[3]`) or its own token rows (`layer_embeddings_3`): a layer that reads the KV cache of a
+# layer before it has no state of its own
+LAYER_BINDING = re.compile(r"(?:\[(\d+)\]|^layer_embeddings_(\d+))$")
 
 
 def segments(component):
@@ -245,7 +247,7 @@ def segments(component):
         if "hidden_out" not in roles.values():
             continue
         bound = [*step.get("in", {}).values(), *step.get("states", [])]
-        layers = [int(m.group(1)) for b in bound if (m := LAYER_BINDING.search(b))]
+        layers = [int(m.group(1) or m.group(2)) for b in bound if (m := LAYER_BINDING.search(b))]
         if not layers:
             return None
         found.append((step["function"].split(".", 1)[0], max(layers)))

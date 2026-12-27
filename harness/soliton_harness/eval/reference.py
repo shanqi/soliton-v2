@@ -136,7 +136,8 @@ class LayerTap:
                 out = _original(layer, *args, **kwargs)
                 k = self.slot.get(self.index.get(id(layer)))
                 if k is not None and self.rows is not None:
-                    self.pending.append((k, out[0, self.rows]))
+                    hidden = out[0] if isinstance(out, (tuple, list)) else out    # the hidden states come first
+                    self.pending.append((k, hidden[0, self.rows]))
                 return out
 
             cls.__call__ = call
