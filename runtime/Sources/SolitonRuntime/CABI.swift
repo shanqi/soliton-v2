@@ -117,6 +117,7 @@ public func soliton_bundle_open(_ path: UnsafePointer<CChar>?, _ opts: UnsafePoi
             switch field(opts, \.resident) ?? SOLITON_RESIDENT_VERIFY.rawValue {
             case SOLITON_RESIDENT_VERIFY.rawValue: residency = .verify
             case SOLITON_RESIDENT_VERIFY_DECODE.rawValue: residency = .verifyAndDecode
+            case SOLITON_RESIDENT_ALL.rawValue: residency = .all
             case let other: throw SolitonError.invalid("soliton_bundle_open: resident set \(other)")
             }
         }

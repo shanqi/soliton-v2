@@ -1,6 +1,7 @@
 import Foundation
 
-/// The functions a speculative session holds between its steps: a load-time choice (`soliton_open_opts.resident`),
+/// The functions a runtime holds between its sessions' steps, a speculative session's or, with `all`, every one's: a
+/// load-time choice (`soliton_open_opts.resident`),
 /// whose default is the set step 2.9 measured (ADR-047).
 public enum SpeculativeResidency: Sendable, Equatable {
     /// The verify program's functions and the drafter's, in place of the decode program's: EXP-0056's set, which fits
@@ -8,6 +9,10 @@ public enum SpeculativeResidency: Sendable, Equatable {
     case verify
     /// The decode program's functions too: a prompt's last token goes through decode, as ABI 1 sends it (ADR-034).
     case verifyAndDecode
+    /// Every function a run has loaded, until the runtime goes: no run releases another's, so a prompt after the first
+    /// loads nothing. It takes the memory of every function's weights at once, which 24 GB does not give the 27B
+    /// (EXP-0036). A speculative session's prompt ends as with `verifyAndDecode`.
+    case all
 }
 
 /// Rows a target model put into its states, as its drafter reads them: their tokens from `position` on, and each
@@ -363,7 +368,7 @@ public final class Speculation {
         }
         self.depth = d
         var resident = session.eager(verify)
-        if session.runtime.residency == .verifyAndDecode {
+        if session.runtime.residency != .verify {
             let name = session.programName("decode")
             guard session.bundle.programs[name] != nil else {
                 throw SolitonError.invalid("the runtime holds the decode program resident, and the component has no "

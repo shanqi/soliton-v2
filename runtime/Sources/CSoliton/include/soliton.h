@@ -65,7 +65,11 @@ typedef enum {
     SOLITON_RESIDENT_VERIFY = 0,       /* a speculative session holds the verify program's functions and its drafter's,
                                           in place of the decode program's (step 2.9's set, the default); a prompt's
                                           last token goes through verify */
-    SOLITON_RESIDENT_VERIFY_DECODE = 1 /* the decode program's too; a prompt's last token goes through decode */
+    SOLITON_RESIDENT_VERIFY_DECODE = 1, /* the decode program's too; a prompt's last token goes through decode */
+    SOLITON_RESIDENT_ALL = 2           /* every session, speculative or not: each function a run has loaded, until the
+                                          bundle closes, so a prompt after the first waits for no load; for a machine
+                                          whose memory holds every function's weights at once. A library older than
+                                          this value refuses it (SOLITON_E_INVALID) */
 } soliton_resident;
 
 typedef struct soliton_open_opts {

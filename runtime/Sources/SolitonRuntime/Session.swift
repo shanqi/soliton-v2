@@ -125,8 +125,9 @@ public final class Runtime {
     /// Release every function but `keep`, of this component and of its drafter, when opened (function keys are unique
     /// across a bundle's components: another component's packages carry its name). A run of this component's programs
     /// holds what it calls and what its session holds, so a session that does not speculate never leaves a drafter's
-    /// functions loaded beside its own (ADR-035).
+    /// functions loaded beside its own (ADR-035). It releases nothing on a runtime that holds `all` it loads.
     func hold(_ keep: Set<String>) throws {
+        guard residency != .all else { return }
         try host.hold(keep)
         try drafterRuntime?.host.hold(keep)
     }
@@ -562,7 +563,8 @@ public final class Session {
 
     /// Step program `name` over `chunks` (each chunk's inputs), each stage over every chunk before the next, so that a
     /// function loads once for all of them; one that loads on demand is released when the run next calls another.
-    /// The run first releases every function but the eager ones it calls. When it comes to call a function it starts
+    /// The run first releases every function but the eager ones it calls (nothing is ever released on a runtime that
+    /// holds `all` it loads). When it comes to call a function it starts
     /// the loads ahead its runtime's policy allows, so that they run during its calls (ADR-041). Without `keep`, only
     /// the steps that the persistent bindings and those `keeping` names need run (`Stages.needed`), and a chunk's
     /// bindings that no later stage reads are dropped when it finishes a stage, as a long prompt's chunks would
@@ -606,7 +608,9 @@ public final class Session {
         var released = Set<Int>(), after: String? = nil
         for i in order.indices.reversed() where program[order[i].step].isPredict {
             let function = program[order[i].step].function
-            if function != after, bundle.functions[function ?? ""]?.load == .onDemand { released.insert(i) }
+            if function != after, runtime.residency != .all, bundle.functions[function ?? ""]?.load == .onDemand {
+                released.insert(i)
+            }
             after = function
         }
         // The functions the run calls, in order, one entry per run of calls to the same function, and the step of

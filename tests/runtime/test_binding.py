@@ -176,6 +176,25 @@ def test_shared_and_windowed_kv_give_the_prototypes_logits(lib, gemma4, prefill)
     assert loads == 2 + 8 if prefill else loads == 0
 
 
+@pytest.mark.parametrize("family", ["two_segments", "gemma4"])
+def test_a_runtime_that_holds_all_it_loads_loads_each_function_once(lib, request, family):
+    """`resident="all"`, on a bundle whose functions share conv and recurrent states and on one of KV caches alone: the
+    prototype's tokens and logits, bit for bit, for a prompt, for the same after a reset and in a second session; only
+    the first loads anything."""
+    path = request.getfixturevalue(family)
+    path = path if family == "two_segments" else path[0]
+    want_tokens, want_logits = prototype_run(path, PROMPT, 6)
+    with binding.open(path, units="cpu_only", resident="all") as bundle, bundle.session() as session, \
+            bundle.session() as other:
+        loads = []
+        for s in (session, session, other):
+            s.reset()
+            tokens, logits = swift_run(s, PROMPT, 6)
+            assert tokens == want_tokens and same(logits, want_logits)
+            loads.append(session.stats()["loads"] + other.stats()["loads"])
+    assert loads[0] > 0 and loads[1:] == [0, 0], loads
+
+
 @pytest.mark.parametrize("loading, window, threads", [("on_call", 0, 0), ("ahead", 0, 0), ("ahead", 1, 4),
                                                        ("ahead", 3, 1)])
 def test_functions_loaded_ahead_give_the_prototypes_logits(lib, two_segments, loading, window, threads):  # noqa: F811

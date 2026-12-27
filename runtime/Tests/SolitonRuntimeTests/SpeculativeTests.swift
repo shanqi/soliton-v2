@@ -802,6 +802,7 @@ func abiSession(_ runtime: Runtime, driver: UInt32, drafter: UInt32 = 0, depth: 
     }
     #expect(try residency(SOLITON_RESIDENT_VERIFY.rawValue) == .verify)
     #expect(try residency(SOLITON_RESIDENT_VERIFY_DECODE.rawValue) == .verifyAndDecode)
+    #expect(try residency(SOLITON_RESIDENT_ALL.rawValue) == .all)
     #expect(try residency(7) == nil && lastError().contains("resident set 7"))
     #expect(MemoryLayout<soliton_open_opts>.offset(of: \.resident) == 40)
     #expect(try residency(7, size: 40) == .verify)            // ABI 1's sizeof: garbage in its padding is never read
