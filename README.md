@@ -21,9 +21,9 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 | `schemas/` | JSON schemas (v1) for the model spec, IR, bundle manifest, device profile, harness records, evaluation reports, benchmark matrices and prompt sets, with valid and invalid fixtures |
 | `tests/` | tests for the compiler, the passes, the runtime and the harness; a real small checkpoint through the compiler (`tests/checkpoints`); repository checks and schema conformance |
 | `tasks/` | protected task contracts: objective, workload, oracle commands, gates |
-| `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms), `check_skips.py` (a test run's skipped tests, against the expected ones), `check_commit_emails.py` (every commit's author and committer address, a GitHub noreply address) |
+| `tools/` | repository checks: `check_imports.py` (dependency rules), `check_interfaces.py` (interface rules, on sources and binaries), `check_models.py` (model packages' parity and conformance tests), `check_trust_policy.py` (protected files), `check_names.py` (denylisted terms), `check_skips.py` (a test run's skipped tests, against the expected ones), `check_commit_emails.py` (every commit's author and committer address, a GitHub noreply address); and `build_release.py`, which builds and checks the runtime library's release files |
 | `.githooks/` | the pre-commit guard |
-| `.github/` | the CI workflow (the checks, the Swift build and tests, and every Python test; bundles run in it on the CPU only), the skips expected of its test runs, and the code owners of the protected files |
+| `.github/` | the CI workflow (the checks, the Swift build and tests, and every Python test; bundles run in it on the CPU only), the skips expected of its test runs, the release workflow, and the code owners of the protected files |
 | `conftest.py` | the rules that skip, on a macOS older than a bundle needs, the tests that need a bundle to run; on a machine with no Neural Engine or on a virtual machine, the tests that need that hardware; and, where Core ML crashes in it, one test of the back end's packages |
 | `Makefile`, `requirements.lock` | developer entry points; the pinned Python environment |
 | `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md` | the license (Apache-2.0) and the notices of third-party material |
@@ -146,6 +146,31 @@ soliton run out/qwen3.5-0.8b.soliton --prompt "The Neural Engine is" --max-token
 
 `soliton convert` needs `make build` first: it plans every function's placement through the bench driver.
 `soliton <command> --help` describes every option.
+
+## Releases
+
+A release is the runtime library alone, for a program that runs bundles without building Soliton: `libsoliton.dylib`
+(Apple silicon, macOS 15.0 or later), its C header and the licenses, in one archive, with the debug symbols beside it.
+It holds no compiler and no converted model. A bundle names the macOS it needs itself, today 27.0.1 or later.
+
+Three numbers say what fits together. `release.json` in the archive holds them:
+
+| Number | Where | It rises when |
+|---|---|---|
+| version, `0.x.y` | the tag, and the library's own version (`otool -L`) | every release. `x` rises when the ABI or the bundle format does, or when a call behaves differently; `y` for anything else |
+| C ABI | `soliton_abi_version()`, `SOLITON_ABI_VERSION` | the interface grows. Earlier calls, option fields and status codes keep working, so a program built against an older header runs on a newer library |
+| bundle format | `format_version` in a bundle's manifest | an older library could not read the bundle. A library reads the format it names and refuses any other |
+
+The archive's C interface is what `soliton.h` declares. The library also exports Swift symbols, which are not a part
+of it and may change in any release.
+
+A release stays marked as a pre-release until the published file has run on a Mac with a Neural Engine: the machine
+that builds and tests it has none. A published file is never replaced; a fix is a new version.
+
+`make release VERSION=0.1.0` builds the files into `out/release/0.1.0/` and checks them (`tools/build_release.py`
+lists the checks), and publishes nothing. `.github/workflows/release.yml` does the same on GitHub: started by hand it
+is a dry run that keeps the files with the run, and a `v0.1.0` tag on `main` also makes a draft pre-release, which a
+maintainer publishes. The files of a tag carry a build attestation, which the release's notes say how to check.
 
 ## License
 
