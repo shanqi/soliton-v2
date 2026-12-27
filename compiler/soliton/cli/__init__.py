@@ -93,7 +93,7 @@ def author(args):
             if c.source else ""
         layers = f"{c.dims['layers']} layer" + ("s" if c.dims["layers"] != 1 else "")
         print(f"{spec.family}: component {c.name}{own}, {layers}, {entries}; "
-              f"states {', '.join(s.kind for s in c.states)}")
+              + (f"states {', '.join(s.kind for s in c.states)}" if c.states else "no states"))
     print(f"guards passed: {', '.join(spec.guards)}")
     for c in spec.components:
         if c.guards:
@@ -180,6 +180,11 @@ def lower_options(p):
     p.add_argument("--int8", action="append", choices=["lm_head"], metavar="WEIGHTS",
                    help="encode these weights int8-pc (symmetric int8, a scale per row) whatever the mode, which makes "
                         "it mixed: lm_head, the projection that makes the logits (repeatable)")
+    p.add_argument("--encoder-bits", type=int, choices=[8, 4],
+                   help="the bits of an encoder component's weights (a picture encoder's), whatever the mode: 8, a "
+                        "symmetric int8 code with a scale per row, its default in the modes that compress weights; "
+                        "or 4, a table of 16 entries per 16 channels with a scale per row, half the size and less "
+                        "exact")
     p.add_argument("--calibration", type=pathlib.Path,
                    help="a lut4 mode's calibration statistics: a safetensors file of each projection's input mean "
                         "squares by weight path (format soliton-calibration), which its tables are weighted by; "
@@ -314,10 +319,10 @@ def reuse(held, wanted, encode):
 def weighs(kinds, module):
     """Whether calibration statistics weigh a lowered module's palettized tables. They are the main model's own
     inputs, so they weigh no drafter's (a component whose kind in `kinds` is `draft`: its head reads the drafter's
-    output)."""
+    output) and no encoder's (kind `encoder`: it reads a picture)."""
     from soliton.lower import stage
 
-    return kinds[stage.component_of(module)] != stage.DRAFT
+    return kinds[stage.component_of(module)] not in (stage.DRAFT, stage.ENCODER)
 
 
 def encoder(store, importance, kinds):
@@ -354,8 +359,8 @@ def coreml_backend(work, checkpoint=None, statistics=None, fidelity=None):
     """stage.lower's back end: P11's packages in lowered/coreml/, each package's weights bound from the checkpoint by
     encoder(); a palettized weight has its tables weighted by `statistics` (calibration()'s), which functions.json
     records, as it records `fidelity`, the lowering's mode and int8 selectors. Those statistics are the main model's
-    own inputs, so a drafter's palettized weights weigh every value alike (weighs()), and the record names such
-    components (`unweighted`)."""
+    own inputs, so a drafter's or an encoder's palettized weights weigh every value alike (weighs()), and the record
+    names such components (`unweighted`)."""
     from soliton.backends import coreml
     from soliton.lower import stage
 
@@ -382,10 +387,11 @@ def lower(args):
         statistics = calibration(args.calibration) if args.calibration is not None else None
         int8 = tuple(dict.fromkeys(args.int8 or ()))
         decay = args.decay.replace("-", "_")
-        fidelity = {"mode": args.mode, "int8": list(int8), "decay": decay}
+        fidelity = {"mode": args.mode, "int8": list(int8), "decay": decay,
+                    **({"encoder_bits": args.encoder_bits} if args.encoder_bits is not None else {})}
         backend = coreml_backend(args.work, args.checkpoint, statistics, fidelity) if args.backend == "coreml" else None
         stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend, int8=int8,
-                    verify_states=args.verify_states, decay=decay)
+                    verify_states=args.verify_states, decay=decay, encoder_bits=args.encoder_bits)
     except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton lower: {e}", file=sys.stderr)
         return 1
@@ -642,6 +648,7 @@ def convert(args):
     ref, residency = str(args.checkpoint), work / "residency.json"
     lowering = ["--mode", args.mode, "--head-shards", args.head_shards, "--periods", args.periods,
                 *(a for w in dict.fromkeys(args.int8 or ()) for a in ("--int8", w)),
+                *(("--encoder-bits", args.encoder_bits) if args.encoder_bits is not None else ()),
                 *(("--calibration", args.calibration) if args.calibration is not None else ()),
                 *(("--verify-states",) if args.verify_states else ()),
                 "--decay", args.decay]

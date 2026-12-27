@@ -40,7 +40,9 @@ def with_rope_rounding(module):
 
 
 def to_port(array, value):
-    """A standard (B, S, C) array in a port's layout."""
+    """A standard (B, S, C) array, or a (B, S, 1, D) one of a head's values, in a port's layout."""
+    if value.layout == "bc1s_heads":
+        return np.transpose(array, (0, 2, 3, 1))
     return np.transpose(array, (0, 2, 1))[:, :, None, :] if value.layout == "bc1s" else array
 
 

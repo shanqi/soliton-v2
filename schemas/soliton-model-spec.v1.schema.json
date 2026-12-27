@@ -117,7 +117,22 @@
         "source": {"$ref": "#/$defs/source"},
         "quantization": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/quantization"}]},
         "guards": {"$ref": "#/$defs/guards"},
-        "config_keys": {"$ref": "#/$defs/config_keys"}
+        "config_keys": {"$ref": "#/$defs/config_keys"},
+        "image": {"$ref": "#/$defs/image_inputs"}
+      }
+    },
+    "image_inputs": {
+      "description": "What the host makes from a picture for an encoder over its patches: a picture of whole cells of `cell` x `cell` patches of `patch` pixels a side, at most `patches` of them, its patches cell by cell as `hidden`; the sum of two rows of the learned table `positions` (one for a patch's column, one for its row) as `position_rows`; the tables of a rotary embedding of `rotary_dims` values and base `rotary_base`, one half by the column and one by the row, as `cos` and `sin`; and what hides the padding, as `key_mask`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["patch", "cell", "patches", "positions", "rotary_dims", "rotary_base"],
+      "properties": {
+        "patch": {"type": "integer", "minimum": 1},
+        "cell": {"type": "integer", "minimum": 1},
+        "patches": {"type": "integer", "minimum": 1},
+        "positions": {"type": "string", "minLength": 1},
+        "rotary_dims": {"type": "integer", "minimum": 4, "multipleOf": 4},
+        "rotary_base": {"type": "number", "exclusiveMinimum": 0}
       }
     },
     "entry_point": {

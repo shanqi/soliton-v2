@@ -179,7 +179,7 @@ def test_arguments_the_partition_cannot_route_are_refused():
         f = ir.Function("block_t", "block", [ir.Port("h", "hidden"), ir.Port("a", role)],
                         [ir.Port("out", "hidden_out")], [], values, ops)
         return _stack(f)
-    with pytest.raises(ValueError, match=r"neither the hidden, a row input \(embeddings, layer_embeddings\), a state "):
+    with pytest.raises(ValueError, match=r"neither the hidden, a row input \(.*embeddings.*\), a state "):
         partition.run(block("fp32", "decay_c", "add"))
     with pytest.raises(ValueError, match="reads an integer"):
         partition.run(block("int32", "position", "mul"))

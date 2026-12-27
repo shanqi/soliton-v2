@@ -7,6 +7,8 @@ from mlx_lm.utils import load_model
 
 from soliton import authoring
 from soliton.models import gemma4
+from soliton.models.gemma4 import vision
+from soliton.models.gemma4.tests.configs import write_pictures
 from soliton.models.gemma4.tests.configs import write_tiny as write_tiny_gemma4
 from soliton.models.qwen3_5 import FAMILY, mtp
 from soliton.models.qwen3_5.tests.configs import tiny_drafter, write_tiny, write_tiny_drafter
@@ -35,7 +37,8 @@ def traced(tmp_path_factory):
     module's store is out["store" + suffix]. "decode/gemma4", "prefill/gemma4", "verify/gemma4" and "head/gemma4", and
     those of a bfloat16 checkpoint as "…/gemma4-bf16", are the tiny gemma4 checkpoint's, whose blocks attend over a
     sliding window of 12 positions or over all, own their KV cache or share an earlier block's, and take rows of their
-    own; "…/gemma4-limits" those of one with limits on its projections, one of them not quantized."""
+    own; "…/gemma4-limits" those of one with limits on its projections, one of them not quantized. "encode/pictures"
+    and "encode/pictures-bf16" are the tiny gemma4 picture encoder, over 72 patches."""
     out = {}
     def mixed(path, m):
         if path.endswith("lm_head"):
@@ -96,4 +99,13 @@ def traced(tmp_path_factory):
             out[entry + suffix] = (module, store.bind(module))
         module, _ = trace_head(model, gemma4.FAMILY, spec, 1, Weights(store), types)
         out["head" + suffix] = (module, store.bind(module))
+    for dtype, suffix in ((mx.float32, "/pictures"), (mx.bfloat16, "/pictures-bf16")):
+        d = write_pictures(tmp_path_factory.mktemp(suffix.strip("/")), dtype)
+        spec = authoring.author(d, components={vision.NAME: d})
+        store, encoder = weight_store(d, spec, {vision.NAME: d}), vision.load_model(d, None)
+        out["store" + suffix], out["encoder" + suffix] = store, encoder
+        S = spec.component(vision.NAME).entry_points[0].seq_len
+        module, _ = trace_stack(encoder, gemma4.FAMILY, spec, S, None, Weights(store), vision.types(encoder),
+                                entry="encode", component=vision.NAME)
+        out["encode" + suffix] = (module, store.bind(module))
     return out

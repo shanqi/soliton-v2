@@ -425,14 +425,38 @@ def test_the_statistics_weigh_the_texts_tables_and_not_the_drafters(drafted_work
 
 
 def test_a_drafter_is_known_by_its_kind_in_the_spec():
-    """The drafter's encodings follow from the spec's kind `draft`, not from a component's name: another component
-    (an encoder, later) lowers in the stage's mode with its selectors."""
+    """The drafter's encodings follow from the spec's kind `draft`, not from a component's name: another decoder lowers
+    in the stage's mode with its selectors."""
     from soliton.lower import stage
 
-    assert stage.encoding_of("draft", "head", "exact", ("lm_head",)) == ("lut4-g32", ())
-    assert stage.encoding_of("draft", "extend", "fp16", ("lm_head",)) == ("fp16", ())
-    assert stage.encoding_of("encoder", "head", "exact", ("lm_head",)) == ("exact", ("lm_head",))
-    assert stage.encoding_of("decoder", "decode", "lut4-g32", ()) == ("lut4-g32", ())
+    assert stage.encoding_of("draft", "head", "exact", ("lm_head",)) == ("lut4-g32", (), 8)
+    assert stage.encoding_of("draft", "extend", "fp16", ("lm_head",)) == ("fp16", (), 8)
+    assert stage.encoding_of("decoder", "head", "exact", ("lm_head",)) == ("exact", ("lm_head",), 8)
+    assert stage.encoding_of("decoder", "decode", "lut4-g32", (), 4) == ("lut4-g32", (), 8)
+
+
+def test_an_encoder_s_bits_are_its_own():
+    """The kind `encoder`: the stage's mode where that keeps the weights as they are, 8 bits where it compresses them,
+    and the bits asked for in any mode; never the text's int8 selectors."""
+    from soliton.lower import stage
+
+    for mode in ("exact", "fp16"):
+        assert stage.encoding_of("encoder", "encode", mode, ("lm_head",)) == (mode, (), 8)
+    for mode in ("lut4-g8", "lut4-g32", "lut4-g16-pc", "int8-pc"):
+        assert stage.encoding_of("encoder", "encode", mode, ("lm_head",)) == ("int8-pc", (), 8)
+    for mode in ("exact", "lut4-g32", "lut4-g16-pc"):
+        assert stage.encoding_of("encoder", "encode", mode, (), 8) == ("int8-pc", (), 8)
+        assert stage.encoding_of("encoder", "encode", mode, (), 4) == ("lut4-g16-pc", (), 4)
+
+
+def test_encoder_bits_need_an_encoder(drafted_work, tmp_path, capsys):
+    from soliton.lower import stage
+
+    work, _ = copy_of(drafted_work, tmp_path / "w")
+    assert run("lower", work, "--backend", "none", "--encoder-bits", "4") == 1
+    assert "holds no component of kind encoder" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="6 bits for an encoder's weights: Soliton has 8 and 4"):
+        stage.lower(work, encoder_bits=6)
 
 
 def test_a_workspace_with_another_component_needs_its_authored_spec(drafted_work, tmp_path, capsys):
@@ -473,13 +497,13 @@ def test_a_component_traced_before_it_was_authored_away_is_named(drafted_work, t
 
 
 def test_the_kind_not_the_name_makes_a_component_a_drafter(drafted_work, tmp_path, monkeypatch, capsys):
-    """The same component authored as another kind (an encoder) lowers as the text does: its head in the stage's mode
+    """The same component authored as another kind (a decoder) lowers as the text does: its head in the stage's mode
     with the int8 selectors, and the back end weighs its tables by the statistics, which then need its weights."""
     from soliton.lower import stage
 
     work, _ = copy_of(drafted_work, tmp_path / "w")
     spec = json.loads((work / "authored" / "spec.json").read_text())
-    spec["components"][1]["kind"] = "encoder"
+    spec["components"][1]["kind"] = "decoder"
     (work / "authored" / "spec.json").write_text(json.dumps(spec))
     assert run("lower", work, "--backend", "none", "--mode", "exact", "--int8", "lm_head", "--head-shards", "2") == 1
     assert "re-run soliton trace" in capsys.readouterr().err        # the traced modules are another spec's
@@ -488,7 +512,7 @@ def test_the_kind_not_the_name_makes_a_component_a_drafter(drafted_work, tmp_pat
     head = ir.loads((work / "lowered" / "mtp" / "head@S1.ir.json").read_text())
     assert {w.target_encoding for w in head.weights} == {"int8-pc"}
     stats = calibration_file(tmp_path / "stats.safetensors", drafted_work)       # the text's weights only
-    monkeypatch.setattr(stage, "kinds_of", lambda work, components: {"text": "decoder", "mtp": "encoder"})
+    monkeypatch.setattr(stage, "kinds_of", lambda work, components: {"text": "decoder", "mtp": "decoder"})
     capsys.readouterr()
     assert run("lower", drafted_work, "--mode", "lut4-g32", "--calibration", stats, "--head-shards", "2") == 1
     assert "the calibration statistics have no entry for mtp." in capsys.readouterr().err

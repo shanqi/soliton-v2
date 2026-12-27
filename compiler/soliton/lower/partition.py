@@ -18,7 +18,8 @@ periods and the step program that runs them.
   (work a host op should do, P3), a host op that reads the hidden rows (or another row input), a device op that reads
   an integer (a host value or a state), and a float argument that is neither the hidden, a row input nor a state.
 - A row input besides the hidden (`embeddings`, the token rows the mtp drafter reads beside the main model's hidden
-  rows; ADR-045) is an argument of the step program, handed to every segment whose blocks read it: unlike the hidden
+  rows; ADR-045; what the host makes of a picture's patches for an encoder: `position_rows`, `cos`, `sin`,
+  `key_mask`) is an argument of the step program, handed to every segment whose blocks read it: unlike the hidden
   it does not pass from block to block. One that differs from block to block (`layer_embeddings`) is an argument of
   the program per block, `<role>_<L>` for block L.
 - A state that a block reads but another block owns is one state wherever it is read: one argument of the program and
@@ -45,7 +46,8 @@ from soliton import ir
 from .rewrite import Graph, block_of, owns, stamp, state_of
 
 PASS = "P10"
-ROW_INPUTS = frozenset({"embeddings"})       # float rows a block reads beside the hidden, the same for every block
+ROW_INPUTS = frozenset({"embeddings", "position_rows", "cos", "sin", "key_mask"})    # floats a block reads beside the
+                                             # hidden, the same for every block
 BLOCK_ROWS = frozenset({"layer_embeddings"})                     # and rows of the block's own
 NEW_ROWS = {"kv_k_new": "kv_k", "kv_v_new": "kv_v"}              # what another block adds to the state of a role
 INTEGERS = frozenset({"int8", "int16", "int32", "uint8", "uint32", "bool"})

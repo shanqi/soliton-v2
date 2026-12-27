@@ -15,6 +15,18 @@
     "path": "/components/0/step_programs/decode_t8192/1/table",
     "keyword": "pattern"
   },
+  "picture-step-with-four-outputs.json": {
+    "path": "/components/1/step_programs/encode_s72/0/out",
+    "keyword": "minItems"
+  },
+  "picture-step-without-its-table.json": {
+    "path": "/components/1/step_programs/encode_s72/0",
+    "keyword": "required"
+  },
+  "picture-step-without-patches.json": {
+    "path": "/components/1/step_programs/encode_s72/0/attrs",
+    "keyword": "required"
+  },
   "shared-display-name.json": {
     "path": "/components/0/functions/0/display_name",
     "keyword": "pattern"

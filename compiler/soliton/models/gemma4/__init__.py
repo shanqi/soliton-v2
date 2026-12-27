@@ -1,9 +1,10 @@
 """The gemma4 model package: mlx-lm's Gemma 4 text model with per-layer token embeddings and shared KV caches (the
 layout of E2B), the text component: sliding-window and full attention, the last blocks reading the KV caches of
-earlier ones."""
-from soliton.authoring import Family, register
+earlier ones; and the `vision` component, the model's picture encoder, authored from a checkpoint that holds its
+tensors, which may be the same one."""
+from soliton.authoring import ExtraComponent, Family, register
 
-from . import trace
+from . import trace, vision
 from .guards import GUARDS, config_levels
 from .host import EMBEDDING, host_files
 from .limits import prepare
@@ -23,9 +24,15 @@ SUPPORT = [
      "checkpoint with its projections' limits", "decode, prefill, verify, head", "lut4-g16-pc",
      "as the 4-bit checkpoint, each weight in the 2, 4 or 8 bits it was trained with; `soliton` has no converter to "
      "that MLX checkpoint yet"),
+    ("tiny random picture encoder (2 layers, 72 patches), the vision component", "encode", "exact, fp16, int8-pc, "
+     "lut4-g16-pc", "authoring, parity with mlx-vlm and pass tests; its function run by Core ML on the CPU"),
 ]
 
-FAMILY = register(Family("gemma4", ("gemma4",), "mlx_lm.models.gemma4", build_spec, GUARDS, config_levels, OVERRIDES,
-                         MARKERS, host_files, SUPPORT, trace, embedding=EMBEDDING, prepare=prepare))
+VISION = ExtraComponent(vision.NAME, vision.build, vision.guards, vision.config_levels, vision.quantization,
+                        tracing=vision, reference="mlx-vlm")
 
-__all__ = ["FAMILY", "SUPPORT", "build_spec", "host_files"]
+FAMILY = register(Family("gemma4", ("gemma4",), "mlx_lm.models.gemma4", build_spec, GUARDS, config_levels, OVERRIDES,
+                         MARKERS, host_files, SUPPORT, trace, embedding=EMBEDDING, components={vision.NAME: VISION},
+                         prepare=prepare))
+
+__all__ = ["FAMILY", "SUPPORT", "VISION", "build_spec", "host_files"]

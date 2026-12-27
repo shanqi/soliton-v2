@@ -11,6 +11,14 @@
     "path": "/components/0",
     "keyword": "required"
   },
+  "picture-rotary-dims-not-quarters.json": {
+    "path": "/components/1/image/rotary_dims",
+    "keyword": "multipleOf"
+  },
+  "picture-without-positions.json": {
+    "path": "/components/1/image",
+    "keyword": "required"
+  },
   "placeholder-without-token.json": {
     "path": "/host_tables/0/placeholders/0",
     "keyword": "required"

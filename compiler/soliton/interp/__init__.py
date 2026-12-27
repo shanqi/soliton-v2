@@ -1,7 +1,7 @@
 """The reference interpreter (05-ir-and-passes.md): executes a function of the IR on the host with NumPy reference
-implementations (reference.py for `mlx.*`, semantic.py for `soliton.*`, lowered.py for `ne.*` and `host.*`), so that
-every pass can be checked for equivalence. Composite ops run through their reference function or through their own
-reference implementation.
+implementations (reference.py for `mlx.*`, semantic.py for `soliton.*`, lowered.py for `ne.*` and `host.*`,
+pictures.py for `host.image_patches`), so that every pass can be checked for equivalence. Composite ops run through
+their reference function or through their own reference implementation.
 
 Dtype policy: floating-point values are computed in float32; a cast to fp16 or bf16 (or an op's fp16 or bf16 output
 dtype attr) rounds to that precision and the value stays float32, so the rounding is visible but the arithmetic does
@@ -15,7 +15,7 @@ import numpy as np
 
 from soliton.ir import views
 
-from . import lowered, semantic  # noqa: F401  (they register their ops)
+from . import lowered, pictures, semantic  # noqa: F401  (they register their ops)
 from .reference import NUMPY_DTYPES, OPS, cast, dequantize_affine
 
 COMPRESSED = frozenset({"int4", "uint2", "uint4", "int8", "uint8"})  # a compressed kernel decodes to fp16 on the device

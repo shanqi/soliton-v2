@@ -15,7 +15,8 @@
 - `lut4-g16-pc`: as `lut4-g16`, with an fp16 scale per output channel (target `lut4-g16-pc`), which P6 multiplies the
   conv's rows by. Each weight keeps the bits it is stored with: an MLX affine weight of 2 bits takes tables of 4 entries
   (target `lut2-g16-pc`, uint2 indices), and one of 8 bits is scaled per row (target `int8-pc`). A weight stored with a
-  scale per output channel, as quantization-aware training per channel leaves it, keeps its values.
+  scale per output channel, as quantization-aware training per channel leaves it, keeps its values. `most` caps the
+  bits: at 4 an MLX affine weight of 8 bits is palettized too.
 
 `int8` selectors make the weights they choose `int8-pc` in any mode, whatever their size; the module is then `mixed`,
 which the bundle reads from its weights' encodings. INT8_SELECTORS: `lm_head`, the weight of the projection that makes
@@ -43,12 +44,12 @@ HEAD = "lm_head"
 INT8_SELECTORS = (HEAD,)
 
 
-def _target(ref, mode):
+def _target(ref, mode, most=8):
     affine = ref.source_format["kind"] == "affine"
     if mode == "exact" and affine:
         return "exact"
     if views.lut_scaled(mode) and affine:
-        mode = BY_BITS[ref.source_format["bits"]]
+        mode = BY_BITS[min(ref.source_format["bits"], most)]
     lut = views.lut_encoding(mode)
     if lut and affine and ref.shape[0] >= MIN_ROWS and ref.shape[0] % lut[1] == 0:
         return mode
@@ -104,10 +105,11 @@ def _decoded(f, refs):
     return ir.Function(f.name, f.entry, f.args, f.results, f.states, values, ops, f.regions)
 
 
-def run(module, mode="exact", int8=()):
-    """P5 over the module for fidelity mode `mode`, the weights the `int8` selectors choose (selected()) int8-pc;
-    ValueError for a mode, a selector, or an MLX affine bit width (MLX also has 3, 5 and 6 bits) the pass does not
-    encode, or a chosen weight that is not an MLX affine one."""
+def run(module, mode="exact", int8=(), most=8):
+    """P5 over the module for fidelity mode `mode`, the weights the `int8` selectors choose (selected()) int8-pc,
+    those of `lut4-g16-pc` in at most `most` bits (2, 4 or 8); ValueError for a mode, a selector, or an MLX affine
+    bit width (MLX also has 3, 5 and 6 bits) the pass does not encode, or a chosen weight that is not an MLX
+    affine one."""
     if mode not in MODES:
         raise ValueError(f"fidelity mode {mode!r} has no weights pass (Soliton has {', '.join(MODES)})")
     odd = sorted({w.source_format["bits"] for w in module.weights if w.source_format["kind"] == "affine"} -
@@ -120,8 +122,8 @@ def run(module, mode="exact", int8=()):
         if w.id in chosen and w.source_format["kind"] != "affine":
             raise ValueError(f"{chosen[w.id]} chooses {w.path}, which is {w.source_format['kind']}: int8-pc "
                              "re-encodes MLX affine weights")
-    weights = [ir.WeightRef(w.id, w.path, w.shape, w.source_format, SCALED if w.id in chosen else _target(w, mode),
-                            w.content_hash) for w in module.weights]
+    weights = [ir.WeightRef(w.id, w.path, w.shape, w.source_format, SCALED if w.id in chosen else
+                            _target(w, mode, most), w.content_hash) for w in module.weights]
     refs = {w.id: w for w in weights}
     out = ir.Module(module.stage, module.metadata, module.functions, weights, module.states, module.templates)
     return consistent(out, [_decoded(f, refs) for f in module.functions])

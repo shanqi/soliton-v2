@@ -189,21 +189,23 @@ def test_plan_rows_without_a_cost_are_kept(tmp_path, monkeypatch):
 
 
 def test_plan_all_plans_every_function_a_back_end_wrote(tmp_path, monkeypatch, capsys):
-    """`soliton placement --plan-all`: each function of functions.json planned from its compiled package, the
-    residency file `soliton package` reads; --out is required."""
+    """`soliton placement --plan-all`: each function of functions.json planned from its compiled package, with the units
+    its package's compute policy asks for, the residency file `soliton package` reads; --out is required."""
     from soliton_harness import hardware, placement
 
     (tmp_path / "functions.json").write_text(json.dumps({"packages": {
         "sb00": {"compiled": "compiled/sb00.mlmodelc", "functions": {"decode_t8": {}, "prefill_t8": {}}},
-        "head_00": {"compiled": "compiled/head_00.mlmodelc", "functions": {"head": {}}}}}))
+        "head_00": {"compiled": "compiled/head_00.mlmodelc", "functions": {"head": {}}},
+        "eye_sb00": {"compiled": "compiled/eye_sb00.mlmodelc", "compute_policy": "gpu", "functions": {"encode": {}}}}}))
     seen = []
 
     def fake_command(*argv):
         model, function = pathlib.Path(argv[argv.index("--model") + 1]).name, argv[argv.index("--function") + 1]
-        seen.append((model, function))
+        units = argv[argv.index("--units") + 1]
+        seen.append((model, function, units))
+        chosen = "cpu" if function == "head" else {"cpuAndNeuralEngine": "ne", "cpuAndGPU": "gpu"}[units]
         pathlib.Path(argv[argv.index("--out") + 1]).write_text(json.dumps(
-            [{"op": "ios18.conv", "preferred": "cpu" if function == "head" else "ne", "supported": ["cpu", "ne"],
-              "cost": 1.0}]))
+            [{"op": "ios18.conv", "preferred": chosen, "supported": ["cpu", chosen], "cost": 1.0}]))
         return ""
 
     monkeypatch.setattr(hardware, "command", fake_command)
@@ -215,12 +217,16 @@ def test_plan_all_plans_every_function_a_back_end_wrote(tmp_path, monkeypatch, c
     digest = placement.tree_digest(tmp_path / "compiled" / "absent")            # no files: the empty listing's
     assert json.loads((tmp_path / "residency.json").read_text()) == {"format": "soliton-residency", "format_version": 1,
                                                                     "packages": {
+        "eye_sb00": {"compiled_digest": digest, "compute_policy": "gpu", "functions": {"encode": {"gpu": 1.0}}},
         "head_00": {"compiled_digest": digest, "functions": {"head": {"cpu": 1.0}}},
         "sb00": {"compiled_digest": digest, "functions": {"decode_t8": {"neural_engine": 1.0},
                                                           "prefill_t8": {"neural_engine": 1.0}}}}}
-    assert sorted(seen) == [("head_00.mlmodelc", "head"), ("sb00.mlmodelc", "decode_t8"),
-                            ("sb00.mlmodelc", "prefill_t8")]
-    assert "2 of 3 functions planned wholly on the Neural Engine" in capsys.readouterr().out
+    ne = "cpuAndNeuralEngine"
+    assert sorted(seen) == [("eye_sb00.mlmodelc", "encode", "cpuAndGPU"), ("head_00.mlmodelc", "head", ne),
+                            ("sb00.mlmodelc", "decode_t8", ne), ("sb00.mlmodelc", "prefill_t8", ne)]
+    said = capsys.readouterr().out
+    assert "2 of 3 functions planned wholly on the Neural Engine" in said
+    assert "1 of 1 functions planned wholly on the GPU, as their component asks" in said
     for out in ([], ["--out", str(tmp_path / "missing" / "residency.json")]):       # checked before planning
         args = parser.parse_args(["placement", "--plan-all", str(tmp_path), *out])
         assert args.handler(args) == 2

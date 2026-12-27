@@ -7,7 +7,10 @@ step program calls, as a MIL program whose one function is `main`.
   updated with its next value at the end; Core ML holds states in fp16 only, so with states="io" (the float32 check)
   it is an input and its next value an output. A KV cache the host writes (`readonly_io`) is an input.
 - An inline constant keeps its declared precision in the float32 check too, as the interpreter's does.
-- Each `ne.*` op is one MIL op, with three exceptions for Core ML's CPU runtime (coremltools 9.0, macOS 27.2,
+- `ne.attention` is MIL's `scaled_dot_product_attention`, which takes rows of values where the IR has columns and
+  divides the scores by √D itself: transposes about it, and the queries times √D · scale. Its mask is written out for
+  every query, as Core ML's operation wants it.
+- Each other `ne.*` op is one MIL op, with three exceptions for Core ML's CPU runtime (coremltools 9.0, macOS 27.2,
   EXP-0031): simple ops over constants are computed here, a matmul's operand that derives from constants alone is
   transposed before the matmul rather than by it (`matmul` of a constant y with transpose_y crashed or computed wrong),
   and a slice of a whole value is that value (one crashed). A function with no output but its states, with two
@@ -236,6 +239,20 @@ def _transposed(x, name):
     return mb.transpose(x=x, perm=perm, name=name)
 
 
+def _attention(args, scale, name):
+    """`ne.attention` over (1, H, D, S) values as MIL's scaled_dot_product_attention over (1, H, S, D) ones."""
+    q, k, v = (_transposed(x, f"{name}_{n}") for x, n in zip(args[:3], "qkv", strict=True))
+    _, _, rows, dims = q.shape
+    if scale * dims ** 0.5 != 1.0:
+        q = mb.mul(x=q, y=(np.float32 if q.dtype == types.fp32 else np.float16)(scale * dims ** 0.5), name=f"{name}_qs")
+    mask = {}
+    if len(args) > 3:
+        given = args[3].shape[2]
+        mask = {"attn_mask": args[3] if given == rows else mb.tile(x=args[3], reps=[1, 1, rows, 1],
+                                                                  name=f"{name}_mask")}
+    return _transposed(mb.scaled_dot_product_attention(query=q, key=k, value=v, **mask, name=f"{name}_rows"), name)
+
+
 def _op(op, args, where, name, fixed=None):
     """One IR op as MIL; `fixed` tells which operands derive from constants alone."""
     k, a = op.kind, op.attrs
@@ -265,6 +282,8 @@ def _op(op, args, where, name, fixed=None):
             bias = bias.reshape(-1)                 # MIL takes a conv's bias as (Cout,)
         return mb.conv(x=args[0], weight=args[1], groups=a.get("groups", 1), name=name,
                        **({"bias": bias} if bias is not None else {}))
+    if k == "ne.attention":
+        return _attention(args, a["scale"], name)
     if k == "ne.softmax":
         return mb.softmax(x=args[0], axis=a["axis"], name=name)
     if k == "ne.reshape":

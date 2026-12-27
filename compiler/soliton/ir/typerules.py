@@ -560,6 +560,17 @@ def attention(xs, attrs):
     return [(out, q.dtype)]
 
 
+@rule("soliton.mean_rows")
+def mean_rows(xs, attrs):
+    """The mean of each `rows` neighbouring rows of x (B, S, C)."""
+    (x,) = arity(xs, 1)
+    rank_of(x, 3)
+    b, s, c = x.shape
+    n = attrs["rows"]
+    need(isinstance(n, int) and n >= 1 and (not known(s) or s % n == 0), f"{s} rows are not groups of {n}")
+    return [((b, s // n if known(s) else None, c), x.dtype)]
+
+
 @rule("soliton.rotate")
 def rotate(xs, attrs):
     """x (…, S, D) rotated by host-built tables cos and sin (1, 1, dims, S) on its first `dims` features (the rotate-
@@ -703,6 +714,24 @@ def ne_matmul(xs, attrs):
     return [((*broadcast(a.shape[:2], b.shape[:2]), m, n), promote(a.dtype, b.dtype))]
 
 
+@rule("ne.attention")
+def ne_attention(xs, attrs):
+    """softmax(qᵀk · scale + mask) over k's columns, times v, for q (B, H, D, L), k (B, H, D, S) and v (B, H, Dv, S):
+    (B, H, Dv, L). The mask, when there is one, is added to the scores (B, H, L, S)."""
+    required(attrs, "scale")
+    q, k, v, *mask = arity(xs, 3, 4)
+    for x in (q, k, v):
+        rank_of(x, 4)
+    same(q.shape[0], k.shape[0], "batch of queries and keys")
+    same(q.shape[1], k.shape[1], "heads of queries and keys")
+    same(q.shape[2], k.shape[2], "head dim of queries and keys")
+    same(k.shape[:2], v.shape[:2], "heads of keys and values")
+    same(k.shape[3], v.shape[3], "length of keys and values")
+    if mask:
+        check_mask(mask[0], (*q.shape[:2], q.shape[3]), k.shape[3])
+    return [((*q.shape[:2], v.shape[2], q.shape[3]), promote(q.dtype, k.dtype, v.dtype))]
+
+
 @rule("ne.blend_state")
 def blend_state(xs, attrs):
     """The cache (B, C, 1, T), the new columns (B, C, 1, S) and a one-hot write matrix (1, 1, S, T)."""
@@ -728,6 +757,28 @@ def embedding_lookup(xs, attrs):
         need(0 <= begin < end and (not known(d) or end <= d), f"columns {list(columns)} of {d}")
         d = end - begin
     return [((1, d, 1, ids.shape[0]), attrs.get("dtype", dtype))]
+
+
+@rule("host.image_patches")
+def image_patches(xs, attrs):
+    """The table of learned positions (2, P, D) and a picture (H, W, 3) of 8-bit pixels, of any size, to the `patches`
+    N of an encoder's call: their pixels (1, 3 · patch², 1, N), their position rows (1, D, 1, N), the cosines and sines
+    of their rotary embedding (1, 1, dims, N) and the mask over them as keys (1, 1, 1, N)."""
+    table, picture = arity(xs, 2)
+    rank_of(table, 3)
+    rank_of(picture, 3)
+    same(table.shape[0], 2, "tables of positions, for a patch's column and its row")
+    same(picture.shape[2], 3, "the picture's channels")
+    need(picture.dtype == "uint8", f"a picture of 8-bit pixels, not {picture.dtype}")
+    side, cell, n, dims = (attrs[k] for k in ("patch", "cell", "patches", "dims"))
+    need(side >= 1 and cell >= 1 and n >= 1 and n % cell ** 2 == 0, f"{n} patches are not cells of {cell} by {cell}")
+    need(dims >= 4 and dims % 4 == 0, f"{dims} values of a head do not split into two halves to rotate")
+    need(math.isfinite(attrs["base"]) and attrs["base"] > 0, f"a rotary base of {attrs['base']}")
+    need(not known(table.shape[1]) or table.shape[1] >= n // cell, f"{table.shape[1]} learned positions for up to "
+         f"{n // cell} patches a side")
+    dtype = attrs.get("dtype", "fp16")
+    return [((1, 3 * side ** 2, 1, n), dtype), ((1, table.shape[2], 1, n), dtype), ((1, 1, dims, n), dtype),
+            ((1, 1, dims, n), dtype), ((1, 1, 1, n), dtype)]
 
 
 @rule("host.rope_tables")

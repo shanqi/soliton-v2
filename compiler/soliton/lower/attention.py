@@ -21,9 +21,11 @@ A block that attends over another block's cache takes that cache and the rows it
 (`kv_k_new`, `kv_v_new`) as arguments. Those become the owner's columns, (1, kvh·hd, 1, S), and the block stores
 nothing.
 
-The
-pass computes what the traced graph does on every real row and every cache column the host keeps, for masks the host
-builds from the position: padded rows' outputs and columns are not used (06-state.md)."""
+Attention without a cache (an encoder's, over the rows of the call itself) becomes one `ne.attention` over (1, H, D, S)
+heads, with the additive mask it was given: a back end has an operation of its own for it.
+
+The pass computes what the traced graph does on every real row and every cache column the host keeps, for masks the
+host builds from the position: padded rows' outputs and columns are not used (06-state.md)."""
 from soliton import ir
 
 from .rewrite import Graph, consistent, restated, stamp, substitute
@@ -141,6 +143,23 @@ class Attention:
         self.dropped.add(mask)
         return True
 
+    def stateless(self, att):
+        """Attention whose keys and values are the call's own, a head of them for each of the queries', as one op; False
+        when it is not of that kind."""
+        q_std, k_std, v_std, *mask = att.operands
+        kinds = {getattr(self.g.producer.get(v), "kind", None) for v in (k_std, v_std)}
+        if "soliton.kv_write" in kinds or any(self.is_state(v) or self.roles.get(v) in NEW_ROWS for v in att.operands) \
+                or att.attrs.get("mask", "none") not in ("none", "array") or att.attrs.get("output_gate") or \
+                any(self.values[m].dtype == "bool" for m in mask):
+            return False
+        heads = [self.bc_of(v) for v in (q_std, k_std, v_std)]
+        if None in heads or self.values[heads[0]].shape[1] != self.values[heads[1]].shape[1]:
+            return False
+        out = self.one("ne.attention", [*heads, *mask], {"scale": att.attrs["scale"]}, att, "bc1s_heads")
+        self.ops.append(stamp(ir.Op(f"{att.id}.std", "ne.transpose", [out], att.results, {"perm": [0, 1, 3, 2]},
+                                    {"params": [], "passes": []}), PASS))
+        return True
+
     def grouped(self, origin, q, caches, new, mask):
         """The heads' outputs (1, H, hd, S) with the queries of each KV head's heads side by side: (1, kvh, hd,
         rep·S), whose scores over the cache and over the new keys are made apart, so the cache needs no copy."""
@@ -194,8 +213,14 @@ class Attention:
         f = self.f
         position = next((p.value for p in f.args if p.role == "position"), None)
         attentions = [op for op in f.ops if op.kind == "soliton.attention"]
-        if position is None or not attentions:
+        if not attentions:
             return f, None
+        if position is None:
+            for op in f.ops:
+                if op.kind != "soliton.attention" or not self.stateless(op):
+                    self.ops.append(op)
+            return substitute(ir.Function(f.name, f.entry, f.args, f.results, f.states, list(self.values.values()),
+                                          self.ops, f.regions), self.ops, {}), None
         S = self.values[attentions[0].operands[0]].shape[2]
         lengths = next((p.value for p in f.args if p.role == "lengths"), None)
         added = None

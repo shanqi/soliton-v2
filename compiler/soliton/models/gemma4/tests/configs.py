@@ -12,6 +12,9 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map_with_path
 from mlx_lm.models import gemma4
 
+from soliton.models.gemma4 import vision
+from soliton.models.gemma4.limits import LIMITS
+
 CONFIGS = pathlib.Path(__file__).resolve().parent / "configs"
 
 TINY = {
@@ -34,8 +37,23 @@ TINY = {
 }
 
 
+VISION = {
+    "model_type": "gemma4_vision", "hidden_size": 128, "intermediate_size": 192, "num_hidden_layers": 2,
+    "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 64, "global_head_dim": 64,
+    "hidden_activation": "gelu_pytorch_tanh", "rms_norm_eps": 1e-6, "max_position_embeddings": 1024,
+    "attention_bias": False, "patch_size": 4, "pooling_kernel_size": 3, "default_output_length": 8,
+    "position_embedding_size": 40, "standardize": False, "use_clipped_linears": True,
+    "rope_parameters": {"rope_theta": 100.0, "rope_type": "default"}}
+IMAGE_TOKEN = 1000
+
+
 def tiny():
     return copy.deepcopy(TINY)
+
+
+def tiny_pictures(**vision):
+    """The tiny config with a picture encoder (`vision` changes its settings) and a token for its rows."""
+    return {**tiny(), "vision_config": {**copy.deepcopy(VISION), **vision}, "image_token_id": IMAGE_TOKEN}
 
 
 def real(name):
@@ -83,4 +101,46 @@ def write_tiny(directory, dtype=mx.float32, quantized=True, predicate=None, limi
     for name in ("tokenizer.json", "tokenizer_config.json"):
         (directory / name).write_text("{}")
     (directory / "chat_template.jinja").write_text("{{ messages }}")
+    return directory
+
+
+def vision_tensors(config, dtype=mx.float32, bits=8):
+    """Random tensors of the tiny config's picture encoder by mlx-vlm's names: its norms around 1, those of the queries
+    and keys around D^(−1/4) (as write_tiny has the text model's), its limits, where it has them, tight enough to clip
+    some of what passes, and its blocks' projections quantized to `bits` (None: stored unquantized)."""
+    s, width = vision.settings(config), config["text_config"]["hidden_size"]
+    mx.random.seed(1)
+    encoder, bound = vision.VisionEncoder(s, width), random.Random(1)
+
+    def values(path, a):
+        name = path.rpartition(".")[2]
+        if name in LIMITS:
+            return mx.array((1 if name.endswith("max") else -1) * bound.uniform(1.0, 2.0))
+        if a.ndim != 1:
+            return a
+        around = a.shape[0] ** -0.25 if path.endswith(("q_norm.weight", "k_norm.weight")) else 1.0
+        return around * (1.0 + 0.1 * mx.random.normal(a.shape))
+    encoder.update(tree_map_with_path(values, encoder.parameters()))
+    if bits:
+        nn.quantize(encoder, group_size=64, bits=bits, class_predicate=lambda path, m: ".layers." in path and
+                    hasattr(m, "to_quantized"))
+    encoder.set_dtype(dtype)
+    table = mx.random.normal((2, s["position_embedding_size"], s["hidden_size"])).astype(dtype) * 0.1
+    return {**dict(tree_flatten(encoder.parameters())), vision.POSITIONS: table}
+
+
+def write_pictures(directory, dtype=mx.float32, bits=8, text=None, **changes):
+    """The tiny model of write_tiny (with its settings `text`) and a picture encoder of `bits` bits, in one checkpoint
+    in `directory`."""
+    directory = write_tiny(directory, dtype, **(text or {}))
+    config = json.loads((directory / "config.json").read_text())
+    config |= {k: v for k, v in tiny_pictures(**changes).items() if k in ("vision_config", "image_token_id")}
+    found = vision_tensors(config, dtype, bits)
+    if bits and "quantization" in config:
+        config["quantization"] |= {k.removesuffix(".scales"): {"group_size": 64, "bits": bits} for k in found
+                                   if k.endswith(".scales")}
+    tensors = mx.load(str(directory / "model.safetensors"))
+    mx.save_safetensors(str(directory / "with-pictures.safetensors"), {**tensors, **found})
+    (directory / "with-pictures.safetensors").rename(directory / "model.safetensors")
+    (directory / "config.json").write_text(json.dumps(config))
     return directory

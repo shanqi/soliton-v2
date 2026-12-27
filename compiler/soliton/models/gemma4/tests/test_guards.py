@@ -1,6 +1,7 @@
 """The gemma4 guards: the real and tiny configs pass every guard, and for each guard configs that fail it, which the
 author stage refuses with the guard's name. Each failing config is one mlx-lm would build into another model, one it
-refuses only after authoring, or one that needs a part this package does not have."""
+refuses only after authoring, or one that needs a part this package does not have. The same for the vision component's
+checkpoints (vision.py), whose guards see the main checkpoint's config too."""
 import copy
 import re
 
@@ -11,11 +12,11 @@ from mlx.utils import tree_flatten
 
 from soliton import authoring
 from soliton.authoring import Checkpoint
-from soliton.models.gemma4 import FAMILY
+from soliton.models.gemma4 import FAMILY, VISION, vision
 from soliton.models.gemma4.guards import build
 from soliton.models.gemma4.limits import LIMITS
 
-from .configs import REAL, real, tiny
+from .configs import REAL, real, tiny, tiny_pictures, vision_tensors
 
 
 def text(c):
@@ -132,3 +133,81 @@ def test_tied_embeddings_are_checked_against_the_tensors(edit):
     tensors = model_tensors(tiny())
     edit(tensors)
     assert refused(tiny(), Checkpoint(frozenset({"config.json", "model.safetensors"}), tensors)) == ["tied-embeddings"]
+
+
+def with_pictures(**changes):
+    """The tiny config with a picture encoder in 8 bits."""
+    config = tiny_pictures(**changes)
+    config["quantization"].update(bits=8)
+    return config
+
+
+def picture_tensors(config):
+    """The tensors' headers of a checkpoint with the picture encoder of `config`."""
+    return {k: ("U32" if v.dtype == mx.uint32 else "BF16", tuple(v.shape)) for k, v in vision_tensors(config).items()}
+
+
+def seen(config, main=None, tensors=None):
+    checkpoint = Checkpoint(frozenset({"config.json", "model.safetensors"}),
+                            picture_tensors(config) if tensors is None else tensors)
+    return authoring.check_guards("gemma4 vision", VISION.all_guards(main or config), config, checkpoint)
+
+
+def blind(config, main=None, tensors=None):
+    with pytest.raises(authoring.GuardError) as err:
+        seen(config, main, tensors)
+    return [name for name, _ in err.value.problems]
+
+
+def v(c):
+    return c["vision_config"]
+
+
+TOWER = f"{vision.TOWER}encoder.layers.1."
+VISION_FAILING = [               # (guard, a change to the encoder's config, a change to its tensors)
+    ("vision-config", lambda c: c.pop("vision_config"), None),
+    ("vision-config", lambda c: v(c).update(model_type="siglip"), None),
+    ("vision-matches-model", lambda c: text(c).update(hidden_size=512), None),
+    ("vision-layout", lambda c: v(c).update(num_key_value_heads=1), None),
+    ("vision-layout", lambda c: v(c).update(head_dim=62), None),
+    ("vision-layout", lambda c: v(c).update(standardize=True), None),
+    ("vision-layout", lambda c: v(c).update(hidden_activation="gelu"), None),
+    ("vision-layout", lambda c: v(c).update(attention_bias=True), None),
+    ("vision-positions", lambda c: v(c)["rope_parameters"].update(rope_type="yarn"), None),
+    ("vision-positions", lambda c: v(c).update(position_embedding_size=23), None),
+    ("vision-quantization-understood", lambda c: c["quantization"].update(bits=3), None),
+    ("vision-quantization-understood", lambda c: c["quantization"].update(mode="mxfp4"), None),
+    ("vision-quantization-understood", lambda c: c.pop("quantization"), None),
+    ("vision-tensors", None, lambda t: t.pop(vision.POSITIONS)),
+    ("vision-tensors", None, lambda t: t.pop(f"{TOWER}mlp.up_proj.input_min")),
+    ("vision-tensors", None, lambda t: t.update({f"{TOWER}mlp.up_proj.linear.bias": ("BF16", (192,))})),
+    ("vision-tensors", None, lambda t: t.update({f"{TOWER}input_layernorm.weight": ("BF16", (64,))})),
+    ("config-keys-accounted", lambda c: v(c).update(register_tokens=4), None),
+]
+
+
+def test_the_tiny_encoder_passes_every_guard():
+    names = [g.name for g in VISION.all_guards(with_pictures())]
+    assert seen(with_pictures()) == names == list(dict.fromkeys(names))
+    assert seen(with_pictures(use_clipped_linears=False)) == names
+
+
+def test_every_vision_guard_has_a_failing_config():
+    assert {name for name, *_ in VISION_FAILING} == {g.name for g in VISION.all_guards(tiny_pictures())}
+
+
+@pytest.mark.parametrize("guard, change, edit", VISION_FAILING)
+def test_a_failing_encoder_is_refused_by_its_guard(guard, change, edit):
+    config = with_pictures()
+    tensors = picture_tensors(config)
+    if change:
+        change(config)
+    if edit:
+        edit(tensors)
+    assert guard in blind(config, tiny_pictures(), tensors)
+
+
+def test_a_main_checkpoint_without_an_image_token_is_refused():
+    main = tiny_pictures()
+    del main["image_token_id"]
+    assert blind(with_pictures(), main) == ["vision-matches-model"]

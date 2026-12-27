@@ -10,6 +10,12 @@ drafter (`mlx_vlm.speculative.drafters.qwen3_5_mtp`, class `Qwen3_5MTPDraftModel
 structure and parameter names (`MTPHead`), its forward pass, and the way the drafter sanitizes the release's
 tensors (`sanitize`). The package's parity tests compare the two.
 
+`compiler/soliton/models/gemma4/vision.py` re-creates the picture encoder of mlx-vlm's Gemma 4
+(`mlx_vlm.models.gemma4.vision`, class `VisionModel`, and `MultimodalEmbedder` of `mlx_vlm.models.gemma4.gemma4`,
+mlx-vlm 0.7.11): its structure, parameter names and forward pass; and `fitted` in `compiler/soliton/interp/pictures.py`
+gives the size its processor resizes a picture to (`get_aspect_ratio_preserving_size`). The package's parity tests
+compare them.
+
 Source: <https://github.com/Blaizzy/mlx-vlm>
 
 ```
@@ -34,6 +40,47 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## Pillow (MIT-CMU)
+
+`resized` in `compiler/soliton/interp/pictures.py` follows the arithmetic of Pillow's bicubic resize of 8-bit pictures
+(`src/libImaging/Resample.c`): the filter, its weights in fixed point and the rounding of its two passes. The gemma4
+package's tests compare the two.
+
+Source: <https://github.com/python-pillow/Pillow>
+
+```
+The Python Imaging Library (PIL) is
+
+    Copyright © 1997-2011 by Secret Labs AB
+    Copyright © 1995-2011 by Fredrik Lundh and contributors
+
+Pillow is the friendly PIL fork. It is
+
+    Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
+
+Like PIL, Pillow is licensed under the open source MIT-CMU License:
+
+By obtaining, using, and/or copying this software and/or its associated
+documentation, you agree that you have read, understood, and will comply
+with the following terms and conditions:
+
+Permission to use, copy, modify and distribute this software and its
+documentation for any purpose and without fee is hereby granted,
+provided that the above copyright notice appears in all copies, and that
+both that copyright notice and this permission notice appear in supporting
+documentation, and that the name of Secret Labs AB or the author not be
+used in advertising or publicity pertaining to distribution of the software
+without specific, written prior permission.
+
+SECRET LABS AB AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+IN NO EVENT SHALL SECRET LABS AB OR THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
+OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
 ```
 
 ## Qwen model configurations (Apache-2.0)
@@ -132,5 +179,5 @@ pins every version.
 |---|---|---|
 | [MLX](https://github.com/ml-explore/mlx) | MIT | the model definitions Soliton traces, and the references it is judged against |
 | [mlx-lm](https://github.com/ml-explore/mlx-lm) | MIT | the Qwen3.5 family's definition, and the `mlx/gpu` baseline |
-| [mlx-vlm](https://github.com/Blaizzy/mlx-vlm) | MIT | the MTP drafter's stock definition, in parity tests only |
+| [mlx-vlm](https://github.com/Blaizzy/mlx-vlm) | MIT | the stock definitions of the MTP drafter and the picture encoder, in parity tests only |
 | [coremltools](https://github.com/apple/coremltools) | BSD-3-Clause | the Core ML back end |

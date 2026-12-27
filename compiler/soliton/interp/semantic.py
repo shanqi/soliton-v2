@@ -103,6 +103,12 @@ def attention(args, attrs):
     return [out]
 
 
+@reference("soliton.mean_rows")
+def mean_rows(args, attrs):
+    b, s, c = args[0].shape
+    return [np.mean(np.reshape(args[0], (b, s // attrs["rows"], attrs["rows"], c)), axis=2)]
+
+
 @reference("soliton.causal_conv1d")
 def causal_conv1d(args, attrs):
     """mlx-lm's DeltaNet conv: a depthwise causal conv over [window ; x], then the activation; the next window is the

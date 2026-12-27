@@ -7,7 +7,9 @@ path that stays put across launches, as Core ML's specialization cache, keyed by
 each module's calls in its step program's order, and
 each package's functions with the IR function and instance that run them and the model's port names: its inputs,
 outputs and Core ML states apart, and every argument's and result's name in the function's order; the calibration
-statistics that palettized weights were weighted by; and the lowering's fidelity mode and int8 selectors."""
+statistics that palettized weights were weighted by; the lowering's fidelity mode and int8 selectors; and the compute
+policy of a package whose modules record another than the Neural Engine's (`gpu`, a picture encoder's), which the
+planner asks Core ML for."""
 import json
 import pathlib
 
@@ -40,6 +42,11 @@ def package_name(function, instance, component=MAIN):
 def component_of(module):
     """The spec component a lowered module belongs to (its metadata names any but the main one)."""
     return module.metadata.get("trace", {}).get("component", MAIN)
+
+
+def policy_of(module):
+    """The compute policy the lowering records for a module's component: the Neural Engine's (`ne`) without one."""
+    return module.metadata.get("lowering", {}).get("compute_policy", "ne")
 
 
 def needed(module, name, instance):
@@ -93,8 +100,13 @@ def build(modules, out, bind, precision="fp16", states="mlstate", log=print, cal
                                 "args": names(f.args), "results": output_names(f)}
         path = package(entries, fn, weights, out / f"{pkg}.mlpackage", instance, precision, states)
         compile_package(path, out / "compiled" / f"{pkg}.mlmodelc")
+        policies = {policy_of(modules[file]) for file, _, _ in functions.values()}
+        if len(policies) > 1:
+            raise EmitError(f"package {pkg}: its functions' modules record the compute policies "
+                            f"{' and '.join(sorted(policies))}; a package runs on one")
+        policy = policies.pop()
         index["packages"][pkg] = {"package": f"{pkg}.mlpackage", "compiled": f"compiled/{pkg}.mlmodelc",
-                                  "functions": described}
+                                  **({"compute_policy": policy} if policy != "ne" else {}), "functions": described}
         log(f"{pkg}: {', '.join(functions)}")
     (out / "functions.json").write_text(json.dumps(index, indent=2) + "\n")
     return index

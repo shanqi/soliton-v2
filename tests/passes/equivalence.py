@@ -9,7 +9,7 @@ ENTRIES = ["decode", "prefill", "head", "decode/hd256", "prefill/hd256", "decode
            "verify", "verify/bf16", "head_s8", "mtp.prefill", "mtp.extend", "mtp.draft", "mtp.head", "mtp.head_s8",
            "mtp.extend/bf16", "mtp.draft/bf16", "mtp.head/bf16", "decode/gemma4", "prefill/gemma4", "verify/gemma4",
            "head/gemma4", "decode/gemma4-bf16", "prefill/gemma4-bf16", "head/gemma4-bf16", "decode/gemma4-limits",
-           "prefill/gemma4-limits"]
+           "prefill/gemma4-limits", "encode/pictures", "encode/pictures-bf16"]
 
 
 class Builder:

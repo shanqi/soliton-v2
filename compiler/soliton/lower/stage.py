@@ -4,12 +4,16 @@ module takes PIPELINE in the fidelity mode, then P10 (a stack's segments and ste
 shards and its program) and the device's precision, and must then pass the verifier, whose Neural Engine rules apply
 to it; a component's entry points must declare every state they share alike. A drafter's modules (a component of kind
 `draft` in the authored spec: the mtp head, ADR-045) take the stage's mode, without its int8 selectors, and its bare
-head DRAFT_HEAD in every mode: a draft's encodings change how many drafts are accepted, never the text. The back
-end's half (P11's packages) is the caller's, as this package may not import a back end; it takes the modules by key,
-a main component's file name or `<component>/<file name>`. lowered/ is built aside and replaces the old one only when
-the whole stage succeeds. The traced modules must be the authored spec's: each records the sha256 of the
-`authored/spec.json` it was traced from (`trace.spec_sha256`), which must be the workspace's now, and the lowered
-modules keep it, with whether the trace replayed them (`trace.replay`), for the package stage."""
+head DRAFT_HEAD in every mode: a draft's encodings change how many drafts are accepted, never the text. An encoder's
+modules (a component of kind `encoder`: a picture encoder) take 8 bits a weight where the stage's mode compresses the
+weights, or 4 when asked (encoding_of), and record that their component runs on the GPU (POLICIES), where attention
+over thousands of rows at once is an order of magnitude faster than on the Neural Engine; the verifier holds them to
+the Neural Engine's rules all the same, so either can run them. The back end's half (P11's packages) is the caller's,
+as this package may not import a back end; it takes the modules by key, a main component's file name or
+`<component>/<file name>`. lowered/ is built aside and replaces the old one only when the whole stage succeeds. The
+traced modules must be the authored spec's: each records the sha256 of the `authored/spec.json` it was traced from
+(`trace.spec_sha256`), which must be the workspace's now, and the lowered modules keep it, with whether the trace
+replayed them (`trace.replay`), for the package stage."""
 import hashlib
 import json
 import pathlib
@@ -24,6 +28,9 @@ from . import weights as P5
 COMPONENT = "text"           # the main component; the others' modules name theirs in their metadata
 DRAFT = "draft"              # the spec's kind for a drafter component
 DRAFT_HEAD = "lut4-g32"      # a drafter's bare head, in every mode (ADR-045)
+ENCODER = "encoder"          # the spec's kind for a picture encoder
+POLICIES = {ENCODER: "gpu"}  # the compute policy of a component's kind; the Neural Engine for any other
+ENCODER_BITS = (8, 4)        # the bits an encoder's weights may take, the default first
 
 
 CASTS = frozenset({"soliton.cast", "mlx.AsType"})
@@ -43,13 +50,14 @@ def unlowered(module):
     return [(k, len(v), v[:2]) for k, v in sorted(left.items())]
 
 
-def lower_module(module, mode, head_shards=1, periods=1, int8=(), variant=None, decay="plain"):
-    """One traced module lowered: the passes (P5 in `mode`, the weights the `int8` selectors choose int8-pc; P8b's
-    DeltaNet states decaying as `decay` says, ADR-052), the partition and the device's precision. `variant` "states"
-    lowers a verify module so that it also returns each row's DeltaNet states (P8b's `positions`; ADR-042's S-3),
-    recorded in its metadata's `lowering`, beside a decay other than plain. ValueError for a module
-    traced on the CPU, a variant of another entry point, ops the passes leave that no device runs (named with the
-    parameters they read), or a module that fails the verifier."""
+def lower_module(module, mode, head_shards=1, periods=1, int8=(), variant=None, decay="plain", most=8, policy="ne"):
+    """One traced module lowered: the passes (P5 in `mode`, the weights the `int8` selectors choose int8-pc, in at
+    most `most` bits; P8b's DeltaNet states decaying as `decay` says, ADR-052), the partition and the device's
+    precision. Its metadata's `lowering` records a compute `policy` other than the Neural Engine's. `variant`
+    "states" lowers a verify module so that it also returns each row's DeltaNet states (P8b's `positions`;
+    ADR-042's S-3), recorded in its metadata's `lowering`, beside a decay other than plain. ValueError for a
+    module traced on the CPU, a variant of another entry point, ops the passes leave that no device runs (named
+    with the parameters they read), or a module that fails the verifier."""
     trace = module.metadata.get("trace", {})
     if trace.get("device") == "cpu":
         raise ValueError("traced on the CPU, where MLX decomposes its fused ops (RMSNorm, RoPE, attention) into "
@@ -59,12 +67,13 @@ def lower_module(module, mode, head_shards=1, periods=1, int8=(), variant=None, 
     if variant and trace.get("entry") != "verify":
         raise ValueError(f"the {variant} variant is a verify module's, not {trace.get('entry')}'s")
     for pid, run in PIPELINE:
-        module = P5.run(module, mode, int8) if pid == "P5" else layout.run(module, head_shards=head_shards) \
+        module = P5.run(module, mode, int8, most) if pid == "P5" else layout.run(module, head_shards=head_shards) \
             if run is layout.run else linear_attention.run(module, positions=variant == "states", decay=decay) \
             if run is linear_attention.run else run(module)
-    if variant:
+    recorded = {**({"variant": variant} if variant else {}), **({"compute_policy": policy} if policy != "ne" else {})}
+    if recorded:
         module = ir.Module(module.stage, {**module.metadata, "lowering": {**module.metadata.get("lowering", {}),
-                                                                          "variant": variant}},
+                                                                          **recorded}},
                            module.functions, module.weights, module.states, module.templates)
     left = unlowered(module)
     if left:
@@ -174,24 +183,32 @@ def check_spec(work, modules, log=print):
             "soliton trace")
 
 
-def encoding_of(kind, entry, mode, int8):
-    """(mode, int8 selectors) a module of a component of `kind` lowers in: the stage's, but for a drafter the stage's
-    mode without the selectors, and DRAFT_HEAD for its head."""
+def encoding_of(kind, entry, mode, int8, encoder_bits=None):
+    """(mode, int8 selectors, most bits a weight) a module of a component of `kind` lowers in: the stage's, but for a
+    drafter the stage's mode without the selectors, and DRAFT_HEAD for its head; and for an encoder, whose rows are
+    read whole and never checked against the full weights', int8-pc in the modes that compress the weights, or, with
+    `encoder_bits`, that many bits in any mode: int8-pc, or 4-bit tables with a scale per output channel."""
+    if kind == ENCODER:
+        if encoder_bits is None and mode in ("exact", "fp16"):
+            return mode, (), 8
+        return ("lut4-g16-pc" if encoder_bits == 4 else P5.SCALED), (), encoder_bits or 8
     if kind != DRAFT:
-        return mode, int8
-    return (DRAFT_HEAD if entry == "head" else mode), ()
+        return mode, int8, 8
+    return (DRAFT_HEAD if entry == "head" else mode), (), 8
 
 
 def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None, int8=(), verify_states=False,
-          decay="plain"):
+          decay="plain", encoder_bits=None):
     """Stage 3 for the workspace `work` in fidelity mode `mode`, the weights the `int8` selectors choose int8-pc (P5),
-    the DeltaNet states decaying as `decay` says (P8b; ADR-052):
+    the DeltaNet states decaying as `decay` says (P8b; ADR-052), an encoder's weights in `encoder_bits` bits
+    (encoding_of):
     each head in `head_shards` vocabulary shards, each stack in segments of `periods` schedule periods; with
     `verify_states`, each verify module a second time as its `states` variant (variant_file); then
     `backend(directory, modules)`, if given, writes the back end's output for the lowered modules (by key,
     module_key) into the new lowered/ before it replaces the old. Returns the IR files written. ValueError, before the
     back end runs, for traced modules of another authored spec than the workspace's (check_spec), a selector that
-    chooses no weight in any of the main component's modules, or `verify_states` without a traced verify module."""
+    chooses no weight in any of the main component's modules, `verify_states` without a traced verify module, or
+    `encoder_bits` without an encoder."""
     work = pathlib.Path(work)
     main = work / "traced" / COMPONENT
     found = components_of(work / "traced")
@@ -202,6 +219,10 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None,
     check_spec(work, modules, log)
     if verify_states and not any(m.metadata.get("trace", {}).get("entry") == "verify" for _, _, m in modules):
         raise ValueError(f"{main} holds no verify module for --verify-states: trace the verify entry point")
+    if encoder_bits is not None and (encoder_bits not in ENCODER_BITS or ENCODER not in kinds.values()):
+        raise ValueError(f"{encoder_bits} bits for an encoder's weights: " + (
+            f"Soliton has {' and '.join(map(str, ENCODER_BITS))}" if encoder_bits not in ENCODER_BITS else
+            f"{work / 'traced'} holds no component of kind {ENCODER}"))
     out, partial = work / "lowered", work / "lowered.partial"
     shutil.rmtree(partial, ignore_errors=True)
     written, lowered, chose = [], {}, set()
@@ -209,14 +230,14 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None,
         for component, path, traced_module in modules:
             (partial / component).mkdir(parents=True, exist_ok=True)
             entry = traced_module.metadata.get("trace", {}).get("entry")
-            own_mode, own_int8 = encoding_of(kinds[component], entry, mode, int8)
+            own_mode, own_int8, most = encoding_of(kinds[component], entry, mode, int8, encoder_bits)
             chose.update(P5.selected(traced_module, own_int8).values())
             for variant, name in [(None, path.name)] + ([("states", variant_file(path.name, "states"))]
                                                         if verify_states and entry == "verify" else []):
                 key = module_key(component, name)
                 try:
                     module = lower_module(traced_module, own_mode, head_shards if entry == "head" else 1, periods,
-                                          own_int8, variant, decay)
+                                          own_int8, variant, decay, most, POLICIES.get(kinds[component], "ne"))
                 except ValueError as e:
                     raise ValueError(f"{key}: {e}") from None
                 (partial / component / name).write_text(ir.dumps(module))

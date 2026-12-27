@@ -17,6 +17,7 @@ when nothing else reads them.
 | `silu(z) · rms_norm(y, w)`, with mlx-lm's casts | `soliton.gated_rms_norm` |
 | `ScaledDotProductAttention(q, k, v, mask)`, or MLX's decomposed fallback for it | `soliton.attention` |
 | `silu(conv([window; x]))` depthwise, with the next window sliced or gathered by `lengths` | `soliton.causal_conv1d` |
+| The mean over the groups of a value whose rows are grouped, `Reduce(Reshape(x), sum) · 1/n` | `soliton.mean_rows` |
 | `x + y` where y is a block's projection output | `soliton.residual_add` |
 
 The interpreter runs a raised op and its pattern with nearly the same arithmetic (l2_norm rescales ε, the fallback
@@ -360,6 +361,28 @@ def causal_conv1d(g, op):
     return (raised, nxt) if raised is not None else None
 
 
+ROUNDED = {"bf16": 2.0 ** -8, "fp16": 2.0 ** -10}       # how far a constant of the dtype is from its number, at most
+
+
+def mean_rows(g, op):
+    """The mean of each n neighbouring rows of (B, S, C) as mlx's mean traces it: the rows grouped, (B, S / n, n, C),
+    summed over the group and multiplied by 1/n, as the values' dtype rounds it."""
+    if op.kind != "mlx.Multiply" or (times := _times(g, op.results[0])) is None:
+        return None
+    total, share = times
+    squeezed = g.made_by(total, "mlx.Squeeze")
+    total = g.made_by(squeezed.operands[0] if squeezed is not None else total, "mlx.Reduce")
+    grouped = g.made_by(total.operands[0], "mlx.Reshape") if total is not None else None
+    if grouped is None or total.attrs.get("reduce_type") != "sum" or list(total.attrs["axes"]) != [2]:
+        return None
+    x = grouped.operands[0]
+    source, shape = tuple(g.values[x].shape), tuple(g.values[grouped.results[0]].shape)
+    if len(source) != 3 or len(shape) != 4 or (shape[0], shape[3]) != (source[0], source[2]) or \
+            not math.isclose(share * shape[2], 1.0, rel_tol=ROUNDED.get(g.values[x].dtype, 1e-6)):
+        return None
+    return _op(op, "soliton.mean_rows", [x], {"rows": shape[2]}, parts=[grouped, total])
+
+
 def residual_add(g, op):
     if op.kind != "mlx.Add":
         return None
@@ -375,7 +398,7 @@ def residual_add(g, op):
 SINGLE = [linear, rms_norm, rope, gelu_approx, kv_write]
 ROWS = [linear_of_rows]
 COMPOSED = [l2_norm, weightless_rms_norm, glu_mlp, gated_rms_norm, attention, decomposed_attention, causal_conv1d,
-            residual_add]
+            mean_rows, residual_add]
 
 
 def sweep(f, patterns):

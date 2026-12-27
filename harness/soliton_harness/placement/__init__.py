@@ -94,20 +94,28 @@ def tree_digest(root):
     return "sha256:" + hashlib.sha256("".join(lines).encode()).hexdigest()
 
 
-def plan_directory(directory, units="cpuAndNeuralEngine", log=print):
+POLICY_UNITS = {"ne": "cpuAndNeuralEngine", "gpu": "cpuAndGPU", "cpu": "cpuOnly"}      # a compute policy's units
+POLICY_ENGINES = {"ne": "neural_engine", "gpu": "gpu", "cpu": "cpu"}                    # and the device it means
+
+
+def plan_directory(directory, log=print):
     """Every function's planned residency in a back end's output (`lowered/coreml/`: its `functions.json` and the
     compiled packages it names) as the residency file `soliton package` records in the bundle: {"format":
-    "soliton-residency", "packages": {package: {"compiled_digest", "functions": {function: {device: share}}}}}.
-    Nothing runs."""
+    "soliton-residency", "packages": {package: {"compiled_digest", "functions": {function: {device: share}}}}}, each
+    package planned with the units its compute policy asks for (functions.json's `compute_policy`; the Neural Engine
+    without one), as the runtime loads it. Nothing runs."""
     from ..probes import coreml
 
     directory = pathlib.Path(directory)
     index = json.loads((directory / "functions.json").read_text(encoding="utf-8"))
     packages = {}
     for package, info in sorted(index["packages"].items()):
-        planned = packages[package] = {"compiled_digest": tree_digest(directory / info["compiled"]), "functions": {}}
+        policy = info.get("compute_policy", "ne")
+        planned = packages[package] = {"compiled_digest": tree_digest(directory / info["compiled"]), "functions": {},
+                                       **({"compute_policy": policy} if policy != "ne" else {})}
         for function in info["functions"]:
-            share = coreml.planned_residency(planned_rows(directory / info["compiled"], function, units))
+            share = coreml.planned_residency(planned_rows(directory / info["compiled"], function,
+                                                          POLICY_UNITS[policy]))
             planned["functions"][function] = share
             log(f"{package} {function}: {share}")
     return {"format": "soliton-residency", "format_version": 1, "packages": packages}
@@ -223,9 +231,15 @@ def run_command(args):
         except (OSError, ValueError, KeyError, hardware.HardwareError) as exc:
             print(f"error: {exc}")
             return 1
-        shares = [share for planned in residency["packages"].values() for share in planned["functions"].values()]
-        wholly = sum(share == {"neural_engine": 1.0} for share in shares)
-        print(f"{wholly} of {len(shares)} functions planned wholly on the Neural Engine; wrote {args.out}")
+        for policy, engine in POLICY_ENGINES.items():
+            shares = [share for planned in residency["packages"].values() for share in planned["functions"].values()
+                      if planned.get("compute_policy", "ne") == policy]
+            if shares or policy == "ne":
+                wholly = sum(share == {engine: 1.0} for share in shares)
+                name = {"ne": "Neural Engine", "gpu": "GPU, as their component asks",
+                        "cpu": "CPU, as their component asks"}[policy]
+                print(f"{wholly} of {len(shares)} functions planned wholly on the {name}")
+        print(f"wrote {args.out}")
         return 0
     levels = args.levels.split(",")
     if (args.model is None) == (not args.probe) or set(levels) - set(LEVELS) or args.iterations < 1:

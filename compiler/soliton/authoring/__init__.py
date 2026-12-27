@@ -28,13 +28,14 @@ from .spec import (
     Component,
     EntryPoint,
     HostTable,
+    ImageInputs,
     ModelSpec,
     Pipeline,
     StateSpec,
 )
 
 __all__ = ["FIDELITY_MODES", "FORMAT", "FORMAT_VERSION", "HOST_STAGES", "Checkpoint", "Component", "ConfigKeys",
-           "EntryPoint", "ExtraComponent", "Family", "Guard", "GuardError", "HostTable", "ModelSpec", "Override",
-           "Pipeline", "StateSpec", "UnknownFamily", "author", "check_guards", "extra_component", "families",
-           "file_digest", "installed", "keys_guard", "license_of", "namespace_with", "read_checkpoint", "record_keys",
-           "register", "resolve", "source_of", "toolchain", "write_authored"]
+           "EntryPoint", "ExtraComponent", "Family", "Guard", "GuardError", "HostTable", "ImageInputs", "ModelSpec",
+           "Override", "Pipeline", "StateSpec", "UnknownFamily", "author", "check_guards", "extra_component",
+           "families", "file_digest", "installed", "keys_guard", "license_of", "namespace_with", "read_checkpoint",
+           "record_keys", "register", "resolve", "source_of", "toolchain", "write_authored"]

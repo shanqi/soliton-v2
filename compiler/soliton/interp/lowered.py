@@ -6,7 +6,7 @@ import numpy as np
 
 from soliton.ir.typerules import MASKED
 
-from .reference import cast, reference, rope_angles, sigmoid, silu, softmax
+from .reference import attend, cast, reference, rope_angles, sigmoid, silu, softmax
 from .semantic import embedding
 
 
@@ -49,6 +49,12 @@ def einsum(args, attrs):
 @reference("ne.softmax")
 def ne_softmax(args, attrs):
     return [softmax(args[0], attrs["axis"])]
+
+
+@reference("ne.attention")
+def ne_attention(args, attrs):
+    q, k, v = (np.swapaxes(x, 2, 3) for x in args[:3])
+    return [np.swapaxes(attend(q, k, v, attrs["scale"], args[3] if len(args) > 3 else None), 2, 3)]
 
 
 for kind, fn in {"reduce_sum": np.sum, "reduce_mean": np.mean, "reduce_max": np.max}.items():

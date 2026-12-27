@@ -26,7 +26,14 @@ bundle directory.
   (`verify`, `decode`). Where the text has a verify program, a `speculative` pipeline (ABI 2's driver, ADR-048)
   names the text and its drafter, so that only ABI 2 runtimes read the bundle; and the bundle's fidelity mode leaves
   out every drafter component's encodings (kind `draft` in the spec): a draft's encodings never change the text.
-- A bundle is `degraded` when a function is not planned wholly on the Neural Engine (stage 3's residency oracle),
+- A picture encoder's program (kind `encoder` with the spec's `image`, `encode_s<N>` for N patches) begins with
+  `host.image_patches`, which makes its inputs from the picture (`picture`, the caller's) and the learned position
+  table, stored as the checkpoint has it in `host/<name>_positions/`; it ends with its rows (`h_out`), one a cell, for
+  the caller to give the text in place of its placeholder tokens' own. No pipeline names the component: a runtime runs
+  its program by itself, and one that does not know the op refuses the bundle.
+- A component's compute policy is what its lowered modules record (`lowering.compute_policy`): the Neural Engine
+  without one, and `gpu` for an encoder. Its functions are planned, and load, with the units that policy means.
+- A bundle is `degraded` when a function is not planned wholly on its component's device (stage 3's residency oracle),
   stage 2's replay checks did not run for a module it was lowered from, or a module does not record its trace, each
   reason named; the writer refuses to write one unless allowed. The planned residency must be the residency of these
   packages (each compiled package's digest).
@@ -56,6 +63,8 @@ MIN_OS = {"macOS": "27.0.1"}                                    # ADR-030
 UNHASHED = ("reports/verification.json",)
 CHUNK = 1 << 24
 EMBEDDING = "host/embedding"
+ENGINES = {"ne": "neural_engine", "gpu": "gpu", "cpu": "cpu"}      # the device a component's compute policy means
+PICTURE = {"hidden": "h", "position_rows": "position_rows", "cos": "cos", "sin": "sin", "key_mask": "key_mask"}
 MASK_KINDS = {"extend": "verify", "draft": "decode"}     # the drafter's masks: those of the text's entries of its rows
 STEP_FIELDS = {"host.rope_tables": lambda op, entry: {"partial_dims": op.attrs["dims"]},
                "host.make_mask": lambda op, entry: {"kind": MASK_KINDS.get(entry, entry)},
@@ -290,6 +299,26 @@ def _lookups(program, tables):
     return steps, bound
 
 
+def policy_of(modules):
+    """The compute policy a component's lowered modules record: `ne` without one. ValueError when they differ."""
+    found = {m.metadata.get("lowering", {}).get("compute_policy", "ne") for m in modules}
+    if len(found) != 1:
+        raise BundleError(f"a component's modules record the compute policies {' and '.join(sorted(found))}")
+    return found.pop()
+
+
+def _pictures(component, store, partial, source):
+    """The host's step that makes an encoder's inputs from a picture (the spec's `image`), with its table of learned
+    positions written to `host/<name>_positions/`, and the bytes of that table."""
+    image = component["image"]
+    path = f"host/{component['name']}_positions"
+    size, fmt = _embedding(store, image["positions"], partial / path, source)
+    attrs = {"table": path, "format": fmt, "patch": image["patch"], "cell": image["cell"],
+             "patches": image["patches"], "dims": image["rotary_dims"], "base": image["rotary_base"], "dtype": "fp16"}
+    return {"op": "host.image_patches", "table": path, "in": "picture", "out": list(PICTURE.values()),
+            "attrs": attrs}, size
+
+
 def _binder(program, prefix, rows, hidden_out="h_out"):
     """A program's value id → its binding: a state's name, the token and hidden rows as `rows` binds their roles, the
     session's inputs and each block's own rows by role, the rest its id prefixed with the program's name."""
@@ -394,11 +423,12 @@ def _mode(encodings, lowering=None):
     (`exact`, a palettized encoding or `int8-pc`), `fp16` when every weight is; `mixed` when they take more than one
     besides `fp16` (a lut4-g32 model with an int8-pc head, say), or tables with a scale per output channel
     (`lut4-g16-pc`, two encodings in one), or when the lowering (functions.json's `fidelity`
-    record) made weights int8-pc by its int8 selectors in another mode: an fp16 model with an int8-pc head has the
-    encodings of an int8-pc one, whose small projections stay fp16 too."""
+    record) made weights int8-pc by its int8 selectors, or an encoder's by its bits, in another mode: an fp16 model
+    with an int8-pc head has the encodings of an int8-pc one, whose small projections stay fp16 too."""
     kinds = {e["target_encoding"] for e in encodings} - {"fp16"}
     if any(ir.views.lut_scaled(k) for k in kinds) or \
-            lowering and lowering.get("int8") and lowering.get("mode") != "int8-pc" and "int8-pc" in kinds:
+            lowering and (lowering.get("int8") or lowering.get("encoder_bits")) and \
+            lowering.get("mode") != "int8-pc" and "int8-pc" in kinds:
         return "mixed"
     return "fp16" if not kinds else kinds.pop() if len(kinds) == 1 else "mixed"
 
@@ -541,14 +571,21 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
                     "path": w.path, "source_format": w.source_format, "target_encoding": w.target_encoding,
                     "content_hash": w.content_hash, **({"component": component} if component != COMPONENT else {})}
         (reports / "weights.json").write_text(json.dumps(encodings, indent=2, sort_keys=True) + "\n")
+        declared, pictures = {c["name"]: c for c in spec["components"]}, {}
+        for c in order:
+            if declared[c].get("image"):
+                own = source.get("components", {}).get(c, source)              # its checkpoint's files
+                pictures[c], size = _pictures(declared[c], store, partial, own)
+                host_bytes += size
         programs = {c: _programs({f: m for f, m in modules.items() if component_of(m) == c}, index,
-                                 tables if c == COMPONENT else plain) for c in order}
+                                 tables if c == COMPONENT else plain, pictures.get(c)) for c in order}
+        policies = {c: policy_of([m for m in modules.values() if component_of(m) == c]) for c in order}
         ropes = [s["attrs"] for steps in programs[COMPONENT].values() for s in steps if s["op"] == "host.rope_tables"]
         one = len({(r["dims"], r.get("base")) for r in ropes}) == 1 and "base" in ropes[0]
-        declared = {c["name"]: c for c in spec["components"]}
         every = [f for c in order for f in functions[c]]
         reasons = [f"{f['package'].rsplit('/', 1)[-1].removesuffix('.mlpackage')}.{f['name']} is planned "
-                   f"{f['planned_residency']}" for f in every if f["planned_residency"] != {"neural_engine": 1.0}]
+                   f"{f['planned_residency']}" for c in order for f in functions[c]
+                   if f["planned_residency"] != {ENGINES[policies[c]]: 1.0}]
         if unbound:
             reasons.append(f"{len(unbound)} lowered modules ({unbound[0]}, …) do not record the authored spec they "
                            "were traced from (re-run soliton trace and soliton lower)")
@@ -572,7 +609,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
                                        index.get("fidelity")),
                          "encodings": "reports/weights.json"},
             "footprint": _footprint(modules, host_bytes, weights_bytes),
-            "components": [{"name": c, "kind": declared[c]["kind"], "compute_policy": "ne",
+            "components": [{"name": c, "kind": declared[c]["kind"], "compute_policy": policies[c],
                             "dims": {k: v for k, v in declared[c]["dims"].items() if isinstance(v, int)},
                             "states": _states({f: m for f, m in modules.items() if component_of(m) == c}),
                             "functions": functions[c], "step_programs": programs[c]} for c in order],
@@ -614,9 +651,10 @@ def _pipelines(rope, text_programs, drafters):
     return out
 
 
-def _programs(modules, index, tables):
+def _programs(modules, index, tables, picture=None):
     """One component's step programs from its lowered modules (by back end key): each stack module's program, after
-    the lookups of its token rows in `tables`, and, for an entry point whose program gives logits, the head at its
+    the lookups of its token rows in `tables` (or, for a picture encoder, the step `picture` that makes its inputs),
+    and, for an entry point whose program gives logits, the head at its
     rows and sampling."""
     heads = {m.metadata["trace"]["seq_len"]: (f, m) for f, m in modules.items()
              if m.metadata["trace"]["entry"] == "head"}
@@ -628,7 +666,7 @@ def _programs(modules, index, tables):
         name = m.entry_name
         if name in programs:
             raise BundleError(f"two modules make step program {name}")
-        lookups, bound = _lookups(m.functions[0], tables)
+        lookups, bound = ([picture], PICTURE) if picture is not None else _lookups(m.functions[0], tables)
         steps = [*lookups, *_steps(m, entry, index["calls"][f], index, _binder(m.functions[0], name, bound))]
         rows = m.metadata["trace"]["seq_len"]
         if entry in LOGITS and heads:

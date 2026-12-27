@@ -49,11 +49,28 @@ class HostTable:
 
 
 @dataclass
+class ImageInputs:
+    """What the host makes from a picture for an encoder over its patches. The picture is resized, its shape kept, so
+    that its sides hold whole cells of `cell` × `cell` patches, `patch` pixels a side, and it has at most `patches` of
+    them. The patches go in cell by cell, the padding last: their pixels from −1 to 1 as the program's argument of role
+    `hidden`; the sum of two rows of the learned table `positions` (2, positions, width), one for a patch's column and
+    one for its row, as `position_rows`; the cosines and sines of a rotary embedding of `rotary_dims` values and base
+    `rotary_base`, whose first half turns by the column and second by the row, as `cos` and `sin`; and what is added to
+    the attention scores of each patch, which hides the padding, as `key_mask`."""
+    patch: int
+    cell: int
+    patches: int
+    positions: str
+    rotary_dims: int
+    rotary_base: float
+
+
+@dataclass
 class Component:
     """An independently compiled sub-model with its own weights, entry points and states. A component authored from a
     checkpoint of its own (a drafter's, say) records that checkpoint as the spec records the main one: its `source`,
     `quantization`, the `guards` it passed and its `config_keys`; they are None for a component of the main
-    checkpoint."""
+    checkpoint. `image` is what the host makes for a picture encoder; None for any other component."""
     name: str
     kind: str
     mlx_module: str
@@ -65,6 +82,7 @@ class Component:
     quantization: dict | None = None
     guards: list | None = None
     config_keys: dict | None = None
+    image: ImageInputs | None = None
 
 
 @dataclass
@@ -105,6 +123,8 @@ class ModelSpec:
             if c["source"] is None:
                 for key in OWN_CHECKPOINT:
                     del c[key]
+            if c["image"] is None:
+                del c["image"]
         if d["config_keys"] is None:
             del d["config_keys"]
         for t in d["host_tables"]:
