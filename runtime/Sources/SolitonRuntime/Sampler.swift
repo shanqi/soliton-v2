@@ -67,20 +67,33 @@ public final class Sampler {
         return Int32(order[keep - 1])
     }
 
-    /// The index of the first largest value; a NaN wins, as in NumPy.
+    /// The index of the first largest value; a NaN wins, as in NumPy. The largest of each block of values is found
+    /// eight at a time, and its place looked up in the first block that holds the largest of all.
     public static func argmax(_ values: UnsafeBufferPointer<Float>) -> Int32 {
-        guard var best = values.first else { return 0 }
-        if best.isNaN { return 0 }
-        var index = 0
-        for i in 1..<values.count {
-            let v = values[i]
-            if v.isNaN { return Int32(i) }
-            if v > best {
-                best = v
-                index = i
+        guard let base = values.baseAddress, !values.isEmpty else { return 0 }
+        let size = 4096
+        var best = -Float.infinity, at = 0
+        for start in stride(from: 0, to: values.count, by: size) {
+            let count = min(size, values.count - start), whole = count / 8 * 8
+            let block = UnsafeRawPointer(base + start)
+            var top = SIMD8<Float>(repeating: -.infinity), odd = SIMDMask<SIMD8<Int32>>(repeating: false)
+            for k in stride(from: 0, to: whole, by: 8) {
+                let v = block.loadUnaligned(fromByteOffset: k * 4, as: SIMD8<Float>.self)
+                odd = odd .| (v .!= v)
+                top.replace(with: v, where: v .> top)
+            }
+            var largest = top.max(), hasNaN = any(odd)
+            for k in whole..<count {
+                hasNaN = hasNaN || values[start + k].isNaN
+                largest = max(largest, values[start + k])
+            }
+            if hasNaN { return Int32((start..<start + count).first { values[$0].isNaN }!) }
+            if largest > best {
+                best = largest
+                at = start
             }
         }
-        return Int32(index)
+        return Int32((at..<values.count).first { values[$0] == best } ?? 0)
     }
 
     /// The indices of the `k` largest finite values, largest first (the lower index first among equals).

@@ -11,6 +11,26 @@ import Testing
     }
 }
 
+/// The blocks and vectors argmax() reads by give what reading the values one by one does, wherever the largest, its
+/// copies, a NaN or the end of the values fall.
+@Test func argmaxReadsAnyLengthAsOneByOneDoes() {
+    func plainly(_ values: [Float]) -> Int32 {
+        if let nan = values.firstIndex(where: \.isNaN) { return Int32(nan) }
+        return Int32(values.firstIndex(of: values.max()!)!)
+    }
+    var stream = Stream(3)
+    for n in [1, 2, 7, 8, 9, 31, 4095, 4096, 4097, 4104, 12_301] {
+        for trial in 0..<8 {
+            var values = (0..<n).map { _ in Float((stream.uniform() * 40).rounded()) - 60 }       // many equal values
+            if trial == 1 { values = values.map { _ in -.infinity } }
+            if trial == 2 { values[n - 1] = .infinity }
+            if trial == 3 { values[Int(stream.uniform() * Double(n - 1))] = .nan }
+            if trial == 4 { values[n - 1] = .nan }
+            values.withUnsafeBufferPointer { #expect(Sampler.argmax($0) == plainly(values), "\(n) values, trial \(trial)") }
+        }
+    }
+}
+
 @Test func aSamplerDrawsFromTheTokensItKeeps() {
     var stream = Stream(0)
     let logits = (0..<200).map { _ in Float(stream.uniform() * 6 - 3) }

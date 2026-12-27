@@ -274,6 +274,14 @@ enum HostOps {
             if s == 1 && shard.dtype == .float16 && out.dtype == .float32 {
                 let src = shard.halves(), dst = out.floats()
                 for k in 0..<width { dst[start + k] = Float(src[k]) }
+            } else if shard.dtype == .float16 && out.dtype == .float32 {
+                // A verify call's rows, millions of scores: a row at a time over blocks of columns the caches hold.
+                let src = shard.halves(), dst = out.floats()
+                for block in stride(from: 0, to: width, by: 1024) {
+                    for i in 0..<s {
+                        for k in block..<min(block + 1024, width) { dst[i * v + start + k] = Float(src[k * s + i]) }
+                    }
+                }
             } else {
                 for k in 0..<width {
                     for i in 0..<s { store(out, i * v + start + k, shard.float(at: k * s + i)) }

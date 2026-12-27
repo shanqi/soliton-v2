@@ -56,6 +56,28 @@ var greedy: HostOps.Environment { HostOps.Environment(table: nil) { Sampler.argm
     }
 }
 
+/// Shards wider than the blocks the merge reads by, of any number of rows: score k of row i of a shard (1, V_j, 1, S)
+/// at [i, start of the shard + k].
+@Test func logitsOfSeveralRowsMergeByRow() throws {
+    for s in [1, 2, 3, 8] {
+        let shards = try [1500, 1024, 37].enumerated().map { j, width in
+            let shard = try Tensor(.float16, [1, width, 1, s])
+            for k in 0..<width { for i in 0..<s { shard.halves()[k * s + i] = Float16(j * 4 + i) + Float16(k) / 1024 } }
+            return shard
+        }
+        let outputs = try HostOps.outputs("host.logits_merge", shards, [:], table: nil).map { try Tensor($0.0, $0.1) }
+        let out = try HostOps.run("host.logits_merge", shards, [:], into: outputs, greedy)[0]
+        #expect(out.shape == [s, 2561] && out.dtype == .float32)
+        for i in 0..<s {
+            let row = Array(out.floats()[i * 2561..<(i + 1) * 2561])
+            let want = [1500, 1024, 37].enumerated().flatMap { j, width in
+                (0..<width).map { Float(Float16(j * 4 + i) + Float16($0) / 1024) }
+            }
+            #expect(row == want, "row \(i) of \(s)")
+        }
+    }
+}
+
 /// The sha256 of fp16 bit patterns, little-endian, in order.
 func digest(_ tensors: [Tensor]) -> String {
     var hasher = SHA256()
