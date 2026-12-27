@@ -47,15 +47,23 @@ REAL = sorted(p.stem for p in CONFIGS.glob("*.json"))
 def write_tiny(directory, dtype=mx.float32, quantized=True, predicate=None, **text):
     """The tiny random model, quantized to 4 bits (or per `predicate`, nn.quantize's class predicate) or not, saved as
     mlx-lm saves a checkpoint (its parameter names, its config with `text` changed), with stand-in host files. Its
-    norms and layer scalars are random too, around 1, so that none can be left out unseen. Returns the directory."""
+    norms and layer scalars are random too, around 1, so that none can be left out unseen; those of a block's queries
+    and keys around D^(−1/4) for head dimension D, since attention here has no 1/√D of its own: around 1, the scores
+    of random rows would be tens apart, and the model a switch that no two arithmetics flip alike. Returns the
+    directory."""
     config = tiny()
     config["text_config"].update(text)
     if not quantized:
         del config["quantization"]
     mx.random.seed(0)
     model = gemma4.Model(gemma4.ModelArgs.from_dict(copy.deepcopy(config)))
-    model.update(tree_map_with_path(lambda path, a: 1.0 + 0.1 * mx.random.normal(a.shape) if a.ndim == 1 else a,
-                                    model.parameters()))
+
+    def values(path, a):
+        if a.ndim != 1:
+            return a
+        around = a.shape[0] ** -0.25 if path.endswith(("q_norm.weight", "k_norm.weight")) else 1.0
+        return around * (1.0 + 0.1 * mx.random.normal(a.shape))
+    model.update(tree_map_with_path(values, model.parameters()))
     if quantized:
         nn.quantize(model, group_size=64, bits=4, class_predicate=predicate)
     if dtype != mx.float32:

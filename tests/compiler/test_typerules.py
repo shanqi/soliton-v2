@@ -84,6 +84,7 @@ SAMPLES = {
     "soliton.linear": ([S((2, 128)), W(16, 128)], AFFINE),
     "soliton.lm_head": ([S((1, 32)), S((50, 32))], {}),
     "soliton.glu_mlp": ([S((2, 8)), S((12, 8)), S((12, 8)), S((8, 12))], {}),
+    "soliton.gelu_approx": ([S((2, 3, 8))], {"scale": 0.8, "cubic": 0.045}),
     "soliton.embedding": ([W(10, 64), S((2, 3), "int32", 10)], {**AFFINE, "dtype": "fp16"}),
     "soliton.l2_norm": ([S((2, 8))], {"eps": 1e-6, "scale": 0.5}),
     "soliton.gated_rms_norm": ([S((2, 8)), S((2, 8)), S((8,))], {"eps": 1e-6}),

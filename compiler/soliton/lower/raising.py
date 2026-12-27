@@ -9,7 +9,9 @@ when nothing else reads them.
 | `QuantizedMatmul(x, W)`, `Matmul(x, Transpose(W))` with W a weight | `soliton.linear` |
 | `RMSNorm(x, w)` with w a weight | `soliton.rms_norm` |
 | `RMSNorm(x, 1, ε) · c` (mlx-lm's normalize_qk) | `soliton.l2_norm` with ε·D and c·√D |
-| `RoPE(x, offset)` | `soliton.rope` |
+| `RMSNorm(x, 1, ε)` elsewhere | `soliton.rms_norm` without a weight |
+| `RoPE(x, offset)`, with inline wavelengths or without | `soliton.rope`, of the wavelengths' inverses or a base |
+| `x / 2 · (1 + tanh(a·(x + b·x³)))` (mlx's gelu_approx) | `soliton.gelu_approx` with a and b |
 | `DynamicSliceUpdate(cache, new, offset)` on a KV state | `soliton.kv_write` |
 | `linear_down(silu(linear_gate(x)) · linear_up(x))` | `soliton.glu_mlp` |
 | `silu(z) · rms_norm(y, w)`, with mlx-lm's casts | `soliton.gated_rms_norm` |
@@ -82,8 +84,52 @@ def rms_norm(g, op):
 
 
 def rope(g, op):
-    if op.kind == "mlx.RoPE" and op.attrs.get("forward", True):
-        return _op(op, "soliton.rope", op.operands, {k: op.attrs[k] for k in ("dims", "traditional", "base", "scale")})
+    """MLX turns pair i of a RoPE with wavelengths f by position / f_i: not at all where f_i is infinite."""
+    if op.kind != "mlx.RoPE" or not op.attrs.get("forward", True):
+        return None
+    attrs = {k: op.attrs[k] for k in ("dims", "traditional", "base", "scale")}
+    if len(op.operands) == 2:
+        return _op(op, "soliton.rope", op.operands, attrs)
+    const = g.values[op.operands[2]].const
+    if const is None or "inline" not in const or 0 in const["inline"]:
+        return None
+    del attrs["base"]
+    inverse = [float(interp.cast(1 / w, "fp32")) for w in const["inline"]]
+    return _op(op, "soliton.rope", op.operands[:2], {**attrs, "inverse_frequencies": inverse})
+
+
+def _times(g, v):
+    """(x, c) when v is x · c for a scalar constant c, else None."""
+    op = g.made_by(v, "mlx.Multiply")
+    for x, c in (op.operands, op.operands[::-1]) if op is not None else ():
+        if g.scalar(c) is not None:
+            return x, g.scalar(c)
+    return None
+
+
+def _plus(g, v):
+    """The operand pairs, in both orders, when v is a sum, else none."""
+    op = g.made_by(v, "mlx.Add")
+    return (op.operands, op.operands[::-1]) if op is not None else ()
+
+
+def gelu_approx(g, op):
+    """mlx's gelu_approx as it traces: (x · 0.5) · (1 + tanh((x + x³ · b) · a))."""
+    if op.kind != "mlx.Multiply":
+        return None
+    for half, one in (op.operands, op.operands[::-1]):
+        halved = _times(g, half)
+        tanh = next((g.made_by(t, "mlx.Tanh") for t, c in _plus(g, one) if g.scalar(c) == 1.0), None)
+        inner = _times(g, tanh.operands[0]) if tanh is not None else None
+        if halved is None or halved[1] != 0.5 or inner is None:
+            continue
+        x, (total, scale) = halved[0], inner
+        for y, cubed in _plus(g, total):
+            term = _times(g, cubed)
+            power = g.made_by(term[0], "mlx.Power") if term is not None else None
+            if y == x and power is not None and power.operands[0] == x and g.scalar(power.operands[1]) == 3.0 and \
+                    scale > 0 and term[1] > 0:
+                return _op(op, "soliton.gelu_approx", [x], {"scale": scale, "cubic": term[1]})
     return None
 
 
@@ -104,6 +150,13 @@ def l2_norm(g, op):
             d = g.values[norm.operands[0]].shape[-1]
             return _op(op, "soliton.l2_norm", [norm.operands[0]],
                        {"eps": norm.attrs["eps"] * d, "scale": scale * math.sqrt(d)}, parts=[norm])
+    return None
+
+
+def weightless_rms_norm(g, op):
+    """An RMSNorm by MLX's scalar 1; l2_norm takes over the ones a scalar multiplies."""
+    if op.kind == "mlx.RMSNorm" and len(op.operands) == 2 and g.scalar(op.operands[1]) == 1.0:
+        return _op(op, "soliton.rms_norm", op.operands[:1], {"eps": op.attrs["eps"]})
     return None
 
 
@@ -304,8 +357,9 @@ def residual_add(g, op):
     return None
 
 
-SINGLE = [linear, rms_norm, rope, kv_write]
-COMPOSED = [l2_norm, glu_mlp, gated_rms_norm, attention, decomposed_attention, causal_conv1d, residual_add]
+SINGLE = [linear, rms_norm, rope, gelu_approx, kv_write]
+COMPOSED = [l2_norm, weightless_rms_norm, glu_mlp, gated_rms_norm, attention, decomposed_attention, causal_conv1d,
+            residual_add]
 
 
 def sweep(f, patterns):

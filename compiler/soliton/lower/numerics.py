@@ -12,7 +12,7 @@ import dataclasses
 
 from soliton import ir
 
-from .rewrite import Graph, consistent, stamp, substitute
+from .rewrite import Graph, block_of, consistent, stamp, state_of, substitute
 
 PASS = "P4"
 V_SCALE = 2.0 ** 8
@@ -80,10 +80,9 @@ def run(module, v_scale=V_SCALE):
         g, scaled = run_function(f, v_scale)
         functions.append(g)
         template = next((t for t in module.templates if t.function == f.name), None)
-        blocks = [i.name.removeprefix("layer") for i in template.instances] if template else [None]
         for state in scaled:
-            base = state.split("[")[0]
-            scales.update({state if j is None else f"{base}[{j}]": v_scale for j in blocks})
+            scales.update({state if i is None else state_of(template, state, block_of(i)): v_scale
+                           for i in (template.instances if template else [None])})
     out = consistent(module, functions)
     out.states = [dataclasses.replace(s, scale=s.scale * scales.get(s.name, 1.0)) for s in out.states]
     return out

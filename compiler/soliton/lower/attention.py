@@ -8,7 +8,18 @@ host-owned (1, kvh·hd, 1, T) input read in place, as the Neural Engine wants it
 - the output regrouped into heads (1, H, hd, S) and, through the traced transpose and reshape, rows (1, H·hd, 1, S);
 - the new K and V (1, kvh·hd, 1, S) written by `host.kv_store`, which skips padded columns, as the next cache.
 
-A prefill block gains mlx-lm's `lengths` input, which the traced mask had encoded. The traced mask input goes. The
+A prefill block gains mlx-lm's `lengths` input, which the traced mask had encoded. The traced mask input goes.
+
+A cache with a sliding window W (its StateDecl's `window`) shorter than the capacity is read through
+`host.kv_window`: the W columns before the position, in place of all T. The mask over them has the window too, which
+narrows with each later row of a chunk. The cache itself keeps every column, so a session can still go back to any
+earlier position.
+
+A block that attends over another block's cache takes that cache and the rows its owner adds in the same call
+(`kv_k_new`, `kv_v_new`) as arguments. Those become the owner's columns, (1, kvh·hd, 1, S), and the block stores
+nothing.
+
+The
 pass computes what the traced graph does on every real row and every cache column the host keeps, for masks the host
 builds from the position: padded rows' outputs and columns are not used (06-state.md)."""
 from soliton import ir
@@ -16,13 +27,15 @@ from soliton import ir
 from .rewrite import Graph, consistent, restated, stamp, substitute
 
 PASS = "P7"
+NEW_ROWS = frozenset({"kv_k_new", "kv_v_new"})       # the rows another block adds to the cache this one reads
 
 
 class Attention:
-    def __init__(self, f):
-        self.f, self.g = f, Graph(f)
+    def __init__(self, f, windows):
+        self.f, self.g, self.windows = f, Graph(f), windows
         self.values, self.ops, self.n = dict(self.g.values), [], 0
         self.ports, self.result_ports, self.dropped = {}, {}, set()
+        self.roles = {p.value: p.role for p in f.args}
 
     def new(self, shape, dtype, layout, hint):
         self.n += 1
@@ -46,8 +59,15 @@ class Attention:
         return v.id
 
     def bc_of(self, std):
-        """The (1, heads, hd, S) value P6 bridged a per-head standard value back from, or None."""
+        """The (1, heads, hd, S) value P6 bridged a per-head standard value back from; or, for the rows another block
+        adds to a cache, an argument of their (1, heads·hd, 1, S) columns in that shape; None otherwise."""
         op = self.g.producer.get(std)
+        if self.roles.get(std) in NEW_ROWS:
+            _, heads, s, hd = self.values[std].shape
+            if std not in self.ports:
+                self.ports[std] = self.new((1, heads * hd, 1, s), self.values[std].dtype, "bc1s", std)
+            origin = ir.Op(f"{std}.in", "", [], [], {}, {"params": [], "passes": []})
+            return self.one("ne.reshape", [self.ports[std]], {"shape": [1, heads, hd, s]}, origin, "bc1s_heads")
         if op is not None and op.kind == "ne.transpose" and list(op.attrs["perm"]) == [0, 1, 3, 2]:
             return op.operands[0]
         return None
@@ -57,10 +77,12 @@ class Attention:
 
     def only_read_here(self, write, att):
         """Whether the written cache is read by this attention and by its own state's result, and nothing else: the
-        pass drops the write and hands that result the host's stored buffer."""
+        pass drops the write and hands that result the host's stored buffer. A block that writes the rows another
+        block adds has no such result: that block's state is not its own to write."""
         state = next(p.state for p in self.f.args if p.value == write.operands[0])
-        ports = [p for p in self.f.results if p.value == write.results[0]]
-        return self.g.readers.get(write.results[0], []) == [att] and [p.state for p in ports] == [state]
+        ports = [p.state for p in self.f.results if p.value == write.results[0]]
+        return self.g.readers.get(write.results[0], []) == [att] and \
+            ports == ([] if self.roles.get(write.operands[1]) in NEW_ROWS else [state])
 
     def cache(self, write):
         """The C1T cache argument replacing the standard cache that kv_write writes; returns (c1t, kvh, hd, T)."""
@@ -72,6 +94,12 @@ class Attention:
         _, kvh, t, hd = self.values[arg].shape
         return self.ports[arg], kvh, hd, t
 
+    def window(self, write):
+        """The sliding window of the cache a write writes, when it is shorter than the capacity; else None."""
+        state = next(p.state for p in self.f.args if p.value == write.operands[0])
+        w = self.windows.get(state)
+        return w if w is not None and w < self.values[write.operands[0]].shape[2] else None
+
     def lower(self, att, position, lengths):
         g, origin = self.g, att
         q_std, k_cache_std, v_cache_std, mask = att.operands
@@ -82,10 +110,20 @@ class Attention:
             return False
         if self.values[k_cache_std].shape != self.values[v_cache_std].shape:
             return False                          # the regrouping reads V with K's head dimension
+        window = self.window(writes[0])
+        if window != self.window(writes[1]):
+            return False
         q, k_new, v_new = self.bc_of(q_std), self.bc_of(writes[0].operands[1]), self.bc_of(writes[1].operands[1])
         if None in (q, k_new, v_new):
             return False
         (kc, kvh, hd, t), (vc, *_) = self.cache(writes[0]), self.cache(writes[1])
+        stores = [(w, c, new) for w, c, new in ((writes[0], kc, k_new), (writes[1], vc, v_new))
+                  if self.roles.get(w.operands[1]) not in NEW_ROWS]
+        self.dropped.update(w.id for w in writes)
+        if window is not None:
+            kc, vc = (self.one("host.kv_window", [c, position], {"window": window}, w)
+                      for w, c in zip(writes, (kc, vc), strict=True))
+            t = window
         _, heads, _, s = self.values[q].shape
         rep, dtype = heads // kvh, self.values[q].dtype
         grouped = self.one("ne.reshape", [q], {"shape": [kvh, rep, hd, s]}, origin, "bc1s_heads")
@@ -98,7 +136,7 @@ class Attention:
         scores = self.one("ne.concat", [self.one("ne.matmul", [k_cache, grouped], {"transpose_x": True}, origin),
                                         self.one("ne.matmul", [k_new, grouped], {"transpose_x": True}, origin)],
                           {"axis": 2}, origin)
-        masked = self.mask(position, lengths, t, s, rep, dtype, origin)
+        masked = self.mask(position, lengths, t, s, rep, dtype, origin, window)
         p = self.one("ne.softmax", [self.one("ne.add", [scores, masked], {}, origin)], {"axis": 2}, origin)
         width = rep * s
         old = self.one("ne.slice", [p], {"begin": [0, 0, 0, 0], "end": [1, kvh, t, width]}, origin)
@@ -110,16 +148,16 @@ class Attention:
         heads_out = self.one("ne.reshape", [out], {"shape": [1, heads, hd, s]}, origin, "bc1s_heads")
         self.ops.append(stamp(ir.Op(f"{att.id}.std", "ne.transpose", [heads_out], att.results, {"perm": [0, 1, 3, 2]},
                                     {"params": [], "passes": []}), PASS))
-        for write, cache, new_rows in ((writes[0], kc, k_new), (writes[1], vc, v_new)):
+        for write, cache, new_rows in stores:
             columns = self.one("ne.reshape", [new_rows], {"shape": [1, kvh * hd, 1, s]}, write)
             stored = self.one("host.kv_store", [cache, columns, position, *([lengths] if lengths else [])], {}, write)
             self.result_ports[write.results[0]] = stored
-            self.dropped.add(write.id)
         self.dropped.add(mask)
         return True
 
-    def mask(self, position, lengths, t, s, rep, dtype, origin):
-        attrs = {"capacity": t, "chunk": s, "pattern": "readonly_io", "dtype": dtype}
+    def mask(self, position, lengths, t, s, rep, dtype, origin, window):
+        attrs = {"capacity": t, "chunk": s, "pattern": "readonly_io", "dtype": dtype,
+                 **({} if window is None else {"window": window})}
         built = self.one("host.make_mask", [position, *([lengths] if lengths else [])], attrs, origin)
         keys = self.one("ne.reshape", [built], {"shape": [1, 1, t + s, s]}, origin)
         return keys if rep == 1 else self.one("ne.concat", [keys] * rep, {"axis": 3}, origin)
@@ -164,12 +202,12 @@ def run(module):
     """P7 and the KV part of P8 over every function of the module; every block's KV states become C1T host buffers,
     the shape its template's function now declares."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
-    functions, changed = [], {}
+    functions, changed, windows = [], {}, {s.name: s.window for s in module.states}
     for f in module.functions:
         if f.name in references:
             functions.append(f)
             continue
-        g, states = Attention(f).run()
+        g, states = Attention(f, windows).run()
         functions.append(g)
         if states:
             changed[f.name] = states

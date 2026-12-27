@@ -6,6 +6,9 @@ import dataclasses
 
 from soliton import ir
 
+POINTWISE = frozenset(f"mlx.{k}" for k in ("Add", "Subtract", "Multiply", "Divide", "Maximum", "Minimum", "Tanh",
+                                           "Sigmoid"))
+
 
 def stamp(op, pass_id):
     """The op, its provenance recording that pass `pass_id` made or changed it."""
@@ -99,6 +102,28 @@ class Graph:
         return float(value.const["inline"])
 
 
+def logits_of(g):
+    """[(the op whose rows make a function's logits, the ops from it to them)]: the logits' own producer, or, where
+    they are a chain of ops on every value alone (scalar constants aside, each value read once: a softcap), the op
+    the chain starts from. A traced scalar may be broadcast first."""
+    def constant(v):
+        b = g.made_by(v, "mlx.Broadcast")
+        return g.scalar(b.operands[0] if b is not None else v) is not None
+    out = []
+    for p in g.f.results:
+        v, tail = p.value, []
+        while p.role == "logits" and v in g.producer:
+            op = g.producer[v]
+            rows = [o for o in op.operands if not constant(o)]
+            if op.kind not in POINTWISE or op.composite is not None or len(rows) != 1 or \
+                    g.readers.get(rows[0]) != [op] or rows[0] not in g.producer:
+                out.append((op, tail))
+                break
+            tail.insert(0, op)
+            v = rows[0]
+    return out
+
+
 def subgraph(g, v, inputs):
     """The ops computing v from `inputs` and inline constants, as a function of them; None when v reads anything
     else (another argument, a weight or a composite)."""
@@ -120,18 +145,32 @@ def subgraph(g, v, inputs):
                        [g.values[u] for u in sorted(used)], ops)
 
 
+def block_of(instance):
+    """The block an instance `layer<i>` is, i."""
+    return int(instance.name.removeprefix("layer"))
+
+
+def owns(template, state):
+    """Whether a state a template function's port names is each block's own. The function is its first instance's: the
+    state of that block, `<kind>[i]` for block i, stands for every instance's own; another block's is that one state
+    for all of them (a KV cache that several blocks read)."""
+    return state.endswith(f"[{block_of(template.instances[0])}]")
+
+
+def state_of(template, state, block):
+    """The state that a template function's port names, for its instance `layer<block>`."""
+    return f"{state.split('[')[0]}[{block}]" if owns(template, state) else state
+
+
 def restated(module, changed):
     """The module's StateDecls with new shapes: `changed` maps a function name to {state name: shape} for the states
-    its ports name. A template function's ports name its first instance's states, `<kind>[i]` for block i, so every
-    instance `layer<j>` of that template takes the shape for `<kind>[j]`."""
+    its ports name, which each instance of a template reads as state_of says."""
     shapes = {}
     for name, states in changed.items():
         template = next((t for t in module.templates if t.function == name), None)
-        blocks = [i.name.removeprefix("layer") for i in template.instances] if template else [None]
         for state, shape in states.items():
-            base = state.split("[")[0]
-            for j in blocks:
-                shapes[state if j is None else f"{base}[{j}]"] = tuple(shape)
+            for i in template.instances if template else [None]:
+                shapes[state if i is None else state_of(template, state, block_of(i))] = tuple(shape)
     missing = sorted(set(shapes) - {s.name for s in module.states})
     if missing:
         raise ValueError(f"no state declarations for {', '.join(missing)}: a template's instances name blocks whose "

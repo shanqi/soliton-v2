@@ -511,6 +511,16 @@ def glu_mlp(xs, attrs):
     return [(projected(hidden, down, attrs, "down"), x.dtype)]
 
 
+@rule("soliton.gelu_approx")
+def gelu_approx(xs, attrs):
+    """x / 2 · (1 + tanh(scale · (x + cubic · x³))), the tanh form of GELU with the coefficients as traced: MLX rounds
+    √(2/π) and 0.044715 to x's dtype."""
+    x, = arity(xs, 1)
+    required(attrs, "scale", "cubic")
+    need(attrs["scale"] > 0 and attrs["cubic"] > 0, "GELU's coefficients are positive")
+    return [(x.shape, x.dtype)]
+
+
 @rule("soliton.embedding")
 def embedding(xs, attrs):
     table, ids = arity(xs, 2)

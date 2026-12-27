@@ -13,6 +13,8 @@ The tables are float32, as RoPE computes its angles (P4 chooses the device's pre
 share them. The row
 mask's pattern is checked by running its index arithmetic for lengths around the chunk's ends, as P2's conv window
 is. The composite's own mask stays: P8b lowers the recurrence with the row mask. The check is exact."""
+import json
+
 from soliton import interp, ir
 
 from .rewrite import Graph, consistent, stamp, subgraph, substitute
@@ -41,9 +43,9 @@ class Hoister:
         if op.attrs.get("traditional") or self.g.values[offset].shape not in ((), (1,)):
             return op
         S, dims = v.shape[-2], op.attrs["dims"]
-        attrs = {"dims": dims, "base": op.attrs["base"], "scale": op.attrs.get("scale", 1.0), "chunk": S,
-                 "dtype": "fp32"}
-        key = (offset, *attrs.values())
+        angles = {k: op.attrs[k] for k in ("base", "inverse_frequencies") if k in op.attrs}
+        attrs = {"dims": dims, **angles, "scale": op.attrs.get("scale", 1.0), "chunk": S, "dtype": "fp32"}
+        key = (offset, json.dumps(attrs))
         if key not in self.tables:
             base = f"{op.id}:rope"
             cos, sin = (self.value(f"{base}.{t}", (1, 1, dims, S), "fp32") for t in ("cos", "sin"))
@@ -51,7 +53,7 @@ class Hoister:
             self.tables[key] = (cos, sin)
         cos, sin = self.tables[key]
         return stamp(ir.Op(op.id, "soliton.rotate", [x, cos, sin], op.results,
-                           {"dims": dims, "traditional": False, "base": attrs["base"], "scale": attrs["scale"]},
+                           {"dims": dims, "traditional": False, **angles, "scale": attrs["scale"]},
                            op.provenance), PASS)
 
     def conv(self, op):

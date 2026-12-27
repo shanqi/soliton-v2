@@ -15,14 +15,15 @@ int8 codes among them (one compressed kernel each); an MLX affine weight that `e
 grouped-conv decomposition (EXP-0006),
 its signed codes and scales one compressed kernel and b + 2^(bits − 1)·s another; norms reduce over channels or a
 head's dimension in M0's fp16-safe form; RoPE rotates a head's dimension with the host's (1, 1, dims, S) tables as
-they come; sigmoid and SiLU take their composed forms (activations.py). Constants are stated at full precision and are
+they come; sigmoid, SiLU and GELU take their composed forms
+(activations.py). Constants are stated at full precision and are
 weak in the ne rules.
 
 Ops a later pass lowers (attention P7, KV writes P8, the recurrence and the causal conv P8b) and anything this pass
 does not know keep their standard values, behind explicit bridges (`ne.transpose`, `ne.reshape`) that those passes
 absorb; a lowered op bridges a standard operand in when its layout is unambiguous (rows, or the form another operand
-gives). The hidden argument and result become `bc1s` ports, as does a token-embedding argument (`embeddings`, the
-mtp drafter's second row input); every other port keeps its layout. The check is fp32
+gives). The hidden argument and result become `bc1s` ports, as do the other rows the host makes (`embeddings`, token
+rows beside the hidden ones; `layer_embeddings`, a block's own); every other port keeps its layout. The check is fp32
 tolerance (the norms scale before they square)."""
 import math
 
@@ -30,13 +31,13 @@ from soliton import ir
 from soliton.ir import views
 
 from . import activations
-from .rewrite import consistent, stamp, substitute
+from .rewrite import Graph, consistent, logits_of, stamp, substitute
 
 PASS = "P6"
 BC1S, HEADS = "bc1s", "bc1s_heads"
 MAX_PRESCALE = 64.0          # a norm's input may reach 65504 / 64 = 1023 before its prescale overflows fp16
 ROWS, HEADS_FIRST = "rows", "heads"
-ROW_PORTS = ("hidden", "embeddings")     # arguments of rows the host makes in BC1S: hidden rows, token embeddings
+ROW_PORTS = ("hidden", "embeddings", "layer_embeddings")      # arguments of rows that the host makes in BC1S
 BINARY = {"mlx.Add": "ne.add", "mlx.Subtract": "ne.sub", "mlx.Multiply": "ne.mul", "mlx.Divide": "ne.real_div",
           "mlx.Maximum": "ne.maximum", "mlx.Minimum": "ne.minimum", "soliton.residual_add": "ne.add"}
 UNARY = {"mlx.Sigmoid": "composed", "mlx.Exp": "ne.exp", "mlx.Log": "ne.log", "mlx.Sqrt": "ne.sqrt",
@@ -62,8 +63,9 @@ class Lowering:
         self.f, self.values = f, {v.id: v for v in f.values}
         self.ops, self.bc, self.pending, self.n = [], {}, set(), 0
         self.shards, self.logits = head_shards, {p.value for p in f.results if p.role == "logits"}
+        self.tails = {op.results[0]: tail for op, tail in logits_of(Graph(f))} if head_shards > 1 else {}
         self.tables = tables or {}          # weight id: output channels per table of a palettized weight
-        self.did_shard = False
+        self.did_shard, self.done = False, set()         # done: ops lowered with the projection they follow
 
     # -- values and ops
     def new(self, shape, dtype, layout, hint):
@@ -130,7 +132,8 @@ class Lowering:
         """The head's projection as `shards` projections over row ranges of its weight (within any rows it already
         takes), concatenated over channels; P10 makes each one a function (09-partitioning.md, the LM head's shards).
         A palettized weight's shards hold whole tables; any other's, a scaled one's among them (a scale per row), are
-        cut anywhere."""
+        cut anywhere. What the function does to every logit alone after it (a softcap) is done in each shard. Returns
+        the value they make and its lowered form."""
         v = self.values[w]
         rows, cols = v.shape
         if "perm" in v.const:
@@ -143,8 +146,13 @@ class Lowering:
         bounds = [rows // step * i // self.shards * step for i in range(self.shards)] + [rows]
         parts = [self.project(x, self.weight_as(w, (hi - lo, cols), rows=[base + lo, base + hi]), op)
                  for lo, hi in zip(bounds, bounds[1:], strict=False)]
-        self.did_shard = True
-        return self.one("ne.concat", parts, {"axis": 1}, op)
+        self.did_shard, out = True, op.results[0]
+        for step in self.tails[out]:
+            parts = [self.pointwise(step, [o if self.scalar(o) else part for o in step.operands], BC1S)
+                     for part in parts]
+            self.done.add(step.id)
+            out = step.results[0]
+        return out, self.one("ne.concat", parts, {"axis": 1}, op)
 
     def projects(self, op, weights):
         """Whether project() takes each weight: dense, or affine with the op's 4- or 8-bit format."""
@@ -206,8 +214,9 @@ class Lowering:
             x = self.get(ops[0], BC1S)
             if x is None:
                 return False
-            sharded = self.shards > 1 and op.results[0] in self.logits
-            self.define(op.results[0], (self.sharded if sharded else self.project)(x, ops[1], op), BC1S)
+            out, y = self.sharded(x, ops[1], op) if op.results[0] in self.tails else \
+                (op.results[0], self.project(x, ops[1], op))
+            self.define(out, y, BC1S)
             return True
         if k == "soliton.glu_mlp" and all(values[w].weight is not None for w in ops[1:]) and self.projects(op, ops[1:]):
             x = self.get(ops[0], BC1S)
@@ -217,6 +226,15 @@ class Lowering:
             act = activations.silu(*self.emitter(op, BC1S), self.project(x, gate, op))
             product = self.one("ne.mul", [act, self.project(x, up, op)], {}, op)
             self.define(op.results[0], self.project(product, down, op), BC1S)
+            return True
+        if k == "soliton.gelu_approx":
+            kind = BC1S if len(values[ops[0]].shape) == 3 else HEADS
+            form = self.bc[ops[0]][2] if ops[0] in self.bc else None
+            x = self.get(ops[0], kind, form)
+            if x is None:
+                return False
+            y = activations.gelu_approx(*self.emitter(op, kind), x, op.attrs["scale"], op.attrs["cubic"])
+            self.define(op.results[0], y, kind, form or ROWS)
             return True
         if k in ("soliton.rms_norm", "soliton.l2_norm"):
             rank = len(values[ops[0]].shape)
@@ -335,9 +353,18 @@ class Lowering:
                                   self.one("ne.mul", [turned, sin], {}, op, HEADS)], {}, op, HEADS)
         return out if dims == d else self.one("ne.concat", [out, part(dims, d)], {"axis": 2}, op, HEADS)
 
+    def scalar(self, vid):
+        v = self.values[vid]
+        return v.const is not None and not v.shape
+
+    def pointwise(self, op, operands, kind):
+        target = BINARY.get(op.kind) or UNARY[op.kind]
+        return activations.sigmoid(*self.emitter(op, kind), operands[0]) if target == "composed" else \
+            self.one(target, operands, {}, op, kind)
+
     def elementwise(self, op):
         """An elementwise op over values of one rank, kind and form (scalar constants aside), broadcasting as their
-        standard forms do; a standard operand joins in the others' layout."""
+        standard forms do; a standard operand joins in the others' layout, a weight of one axis on their features."""
         values, out_shape = self.values, tuple(self.values[op.results[0]].shape)
         known = [self.bc[o] for o in op.operands if o in self.bc]
         if not known or len({(k, f) for _, k, f in known}) != 1:
@@ -346,8 +373,12 @@ class Lowering:
         operands = []
         for o in op.operands:
             v = values[o]
-            if v.const is not None and not v.shape:
+            if self.scalar(o):
                 operands.append(o)
+                continue
+            if v.weight is not None and len(v.shape) == 1:
+                d = v.shape[0]
+                operands.append(self.weight_as(o, (1, d, 1, 1) if kind == BC1S else (1, 1, d, 1)))
                 continue
             if len(v.shape) != len(out_shape):
                 return False
@@ -355,10 +386,7 @@ class Lowering:
             if bc is None:
                 return False
             operands.append(bc)
-        target = BINARY.get(op.kind) or UNARY[op.kind]
-        out = activations.sigmoid(*self.emitter(op, kind), operands[0]) if target == "composed" else \
-            self.one(target, operands, {}, op, kind)
-        self.define(op.results[0], out, kind, form)
+        self.define(op.results[0], self.pointwise(op, operands, kind), kind, form)
         return True
 
     def reshape(self, op):
@@ -389,7 +417,7 @@ class Lowering:
             else:
                 args.append(p)
         for op in f.ops:
-            if not self.lower(op):
+            if op.id not in self.done and not self.lower(op):
                 self.standard(op.operands)
                 self.ops.append(op)
         results = []

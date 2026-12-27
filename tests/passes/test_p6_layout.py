@@ -59,7 +59,10 @@ def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry, mode):
     sums' different orders by the mode's weights, by how many roundings flip, which depends on the inputs: over three
     seeds and three real lengths each, the multi-row entries measured up to 1.4e-4 for prefill in lut4-g32 and 1.9e-4
     in int8-pc (whose weights, a code times an fp16 scale, hold up to 18 significant bits), and 1.7e-4 for verify in
-    exact and fp16 (2.2e-5 in lut4-g32, 9.2e-5 in int8-pc); in float32 every mode is within 1e-6."""
+    exact and fp16 (2.2e-5 in lut4-g32, 9.2e-5 in int8-pc); in float32 every mode is within 1e-6. A bfloat16 key is
+    what RoPE's rounding gives, with nothing after it to average a flip: it may be one bfloat16 step off. A gemma4
+    block, with six norms in a row of sublayers, magnifies a flip more: over four seeds up to 3.4e-4 in exact and fp16,
+    5.2e-4 in lut4-g32 and 8.4e-4 in int8-pc (its float32 blocks are within 2.1e-6), so its bound is 1e-3."""
     module, _ = traced[entry]
     before = lowered(module, mode)
     after = layout.run(before)
@@ -77,8 +80,9 @@ def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry, mode):
                                           for p, q in zip(f.args, g.args, strict=True)}, weights, instance=instance)
         for p, q in zip(f.results, g.results, strict=True):
             a, b = mine[p.value], from_port(theirs[q.value], gv[q.value])
-            tolerance = 5e-4 if entry.endswith("bf16") else 5e-6
-            np.testing.assert_allclose(b, a, rtol=0, atol=tolerance * float(np.abs(a).max()),
+            tolerance = 1e-3 if entry.endswith("gemma4-bf16") else 5e-4 if entry.endswith("bf16") else 5e-6
+            ulp = 2.0 ** -7 if entry.endswith("bf16") and p.role == "kv_k_out" else 0
+            np.testing.assert_allclose(b, a, rtol=ulp, atol=tolerance * float(np.abs(a).max()),
                                        err_msg=f"{name} {instance} {p.role}")
         assert all(fv[p.value].layout == "std" for p in f.args)
 

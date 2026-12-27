@@ -26,7 +26,7 @@ refused."""
 from soliton import ir, quant
 from soliton.ir import views
 
-from .rewrite import consistent, stamp
+from .rewrite import Graph, consistent, logits_of, stamp
 
 PASS = "P5"
 LUTS = ("lut4-g8", "lut4-g16", "lut4-g32")
@@ -50,8 +50,9 @@ def _target(ref, mode):
 
 
 def selected(module, selectors):
-    """{weight id: the selector that chose it} in the module, traced or raised: `lm_head` chooses each weight that the
-    op making a function's logits reads. A selector may choose nothing in a module (the head is a module of its own).
+    """{weight id: the selector that chose it} in the module, traced or raised: `lm_head` chooses each weight that
+    the op making a function's logits (before any softcap) reads. A selector may choose nothing in a module (the head
+    is a module of its own).
     ValueError for a selector that is not one of INT8_SELECTORS."""
     unknown = [s for s in selectors if s not in INT8_SELECTORS]
     if unknown:
@@ -59,12 +60,11 @@ def selected(module, selectors):
     chosen = {}
     if HEAD in selectors:
         for f in module.functions:
-            logits, values = {p.value for p in f.results if p.role == "logits"}, f.value_map()
-            for op in f.ops:
-                if logits & set(op.results):
-                    for o in op.operands:
-                        if o in values and values[o].weight is not None:
-                            chosen.setdefault(values[o].weight, HEAD)
+            g = Graph(f)
+            for op, _ in logits_of(g):
+                for o in op.operands:
+                    if g.weight(o):
+                        chosen.setdefault(g.values[o].weight, HEAD)
     return chosen
 
 

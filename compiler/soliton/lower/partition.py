@@ -2,10 +2,12 @@
 periods and the step program that runs them.
 
 - The schedule is each block's template in block order (instance `layer<i>` is block i); its period p is the shortest
-  that repeats it. A segment is k·p consecutive blocks (the last one may be shorter), and each distinct run of block
+  that repeats it. A schedule that nothing repeats is cut where one repeating schedule ends and another, of other
+  templates, begins (phases()): blocks that own their KV caches, say, then blocks that share them. A segment is k·p
+  consecutive blocks of one phase (its last one may be shorter), and each distinct run of block
   templates is one segment template: the blocks' functions inlined in order, each block's hidden result the next
   block's hidden argument, each block written with its own weights; its weight slots are the blocks' slots by
-  position (`b<j>:<slot>`), its instances `segment<s>`.
+  position (`b<j>:<slot>`), a weight that several blocks read under the first, its instances `segment<s>`.
 - Host work leaves the segments: the `host.*` ops, the step programs' fixed vocabulary (09-partitioning.md). A host op
   whose operands name the same values in every block (integer arguments by role, inline constants, such host results)
   is computed once per step and handed to every segment that reads it; one that reads a block's own state is computed
@@ -17,7 +19,12 @@ periods and the step program that runs them.
   an integer (a host value or a state), and a float argument that is neither the hidden, a row input nor a state.
 - A row input besides the hidden (`embeddings`, the token rows the mtp drafter reads beside the main model's hidden
   rows; ADR-045) is an argument of the step program, handed to every segment whose blocks read it: unlike the hidden
-  it does not pass from block to block.
+  it does not pass from block to block. One that differs from block to block (`layer_embeddings`) is an argument of
+  the program per block, `<role>_<L>` for block L.
+- A state that a block reads but another block owns is one state wherever it is read: one argument of the program and
+  of a segment, and host work over it is done once. The rows its owner adds in the same step (`kv_k_new`, `kv_v_new`)
+  go from the owner's device ops to the reader's inside a segment, and from the owner's call to the later calls
+  otherwise.
 - The step program is a function of the module's entry kind: the stack's arguments (hidden, the row inputs, the
   position and lengths the host reads, every block's states) and results (hidden and every next state), its ops the
   host work before the calls, one `host.predict` call per segment in order, then the host work after them, so the
@@ -35,18 +42,32 @@ from collections import Counter
 
 from soliton import ir
 
-from .rewrite import Graph, stamp
+from .rewrite import Graph, block_of, owns, stamp, state_of
 
 PASS = "P10"
 ROW_INPUTS = frozenset({"embeddings"})       # float rows a block reads beside the hidden, the same for every block
+BLOCK_ROWS = frozenset({"layer_embeddings"})                     # and rows of the block's own
+NEW_ROWS = {"kv_k_new": "kv_k", "kv_v_new": "kv_v"}              # what another block adds to the state of a role
 INTEGERS = frozenset({"int8", "int16", "int32", "uint8", "uint32", "bool"})
 HOST_ROLES = {"host.rope_tables": ("cos", "sin"), "host.make_mask": ("mask",), "host.row_mask": ("row_mask",),
-              "host.conv_select": ("conv_select",), "host.kv_onehot": ("kv_write",)}
+              "host.conv_select": ("conv_select",), "host.kv_onehot": ("kv_write",),
+              "host.kv_window": ("kv_window",)}
 
 
 def period(kinds):
     """The shortest p with kinds[i] = kinds[i mod p] for every i."""
     return next(p for p in range(1, len(kinds) + 1) if all(k == kinds[i % p] for i, k in enumerate(kinds)))
+
+
+def phases(kinds):
+    """The schedule as [start, stop) runs to segment apart. One run when a period repeats it, or when no cut parts it
+    into two schedules of different templates that both repeat; else those two, cut likewise."""
+    if 2 * period(kinds) > len(kinds):
+        for i in range(1, len(kinds)):
+            first, rest = kinds[:i], kinds[i:]
+            if not set(first) & set(rest) and all(2 * period(k) <= len(k) for k in (first, rest)):
+                return phases(first) + [(i + a, i + b) for a, b in phases(rest)]
+    return [(0, len(kinds))]
 
 
 def _origin(pass_id=PASS):
@@ -66,12 +87,20 @@ class Block:
         where = f"block {L} ({template.function})"
         ints = {p.value for p in self.f.args if self.values[p.value].dtype in INTEGERS and p.state is None}
         for p in self.f.args:
-            if p.value not in ints and p.role != "hidden" and p.role not in ROW_INPUTS and p.state is None:
+            if p.value not in ints and p.role != "hidden" and p.role not in ROW_INPUTS | BLOCK_ROWS | NEW_ROWS.keys() \
+                    and p.state is None:
                 raise ValueError(f"{where}: argument {p.role} is neither the hidden, a row input "
-                                 f"({', '.join(sorted(ROW_INPUTS))}), a state nor an integer the host reads; P10 does "
-                                 "not route it")
-        rows = {p.value: p.role for p in self.f.args if p.role == "hidden" or p.role in ROW_INPUTS}
+                                 f"({', '.join(sorted(ROW_INPUTS | BLOCK_ROWS))}), a state nor an integer the host "
+                                 "reads; P10 does not route it")
+        rows = {p.value: p.role for p in self.f.args if p.value not in ints and p.state is None}
         self.held, self.keys = set(ints), {p.value: json.dumps(["arg", p.role]) for p in self.f.args if p.value in ints}
+        self.states = {p.role: self.state(p.state) for p in self.f.args if p.state is not None}
+        self.shared = {p.role for p in self.f.args if p.state is not None and not owns(template, p.state)}
+        self.keys.update({p.value: json.dumps(["state", p.state]) for p in self.f.args if p.role in self.shared})
+        for p in self.f.args:
+            if p.role in NEW_ROWS and NEW_ROWS[p.role] not in self.shared:
+                raise ValueError(f"{where}: argument {p.role} holds the rows another block adds to a state, and the "
+                                 f"block reads no other block's {NEW_ROWS[p.role]}")
         self.host = []
         for op in self.f.ops:
             if op.kind.startswith("mlx.") and op.operands and \
@@ -115,6 +144,9 @@ class Block:
             {p.value for p in self.f.args if p.state in written}       # the arguments a segment takes
         self.needs = list(dict.fromkeys(o for op in self.device for o in op.operands if o in self.held))
         self.exports = list(dict.fromkeys(o for op in self.post for o in op.operands if o in made))
+        by_value = {p.value: p.role for p in self.f.args if p.state is not None}
+        self.columns = {self.states[by_value[op.operands[0]]]: op.operands[1] for op in self.post
+                        if op.kind == "host.kv_store" and op.operands[0] in by_value and op.operands[1] in made}
 
     def inline(self, vid):
         v = self.values[vid]
@@ -130,8 +162,8 @@ class Block:
             self.inline(vid) else None
 
     def state(self, name):
-        """A port's state name for this block (the template's function names its first instance's)."""
-        return None if name is None else f"{name.split('[')[0]}[{self.L}]"
+        """A port's state name for this block (the template's function names its first instance's own)."""
+        return None if name is None else state_of(self.template, name, self.L)
 
     def copy(self, vid, prefix):
         v = self.values[vid]
@@ -154,12 +186,24 @@ def _role(blocks, key):
     return HOST_ROLES.get(op.kind, (op.kind.removeprefix("host."),) * len(op.results))[i]
 
 
+def wiring(group):
+    """Where each block's shared states are owned: (state role, the owner's place in the group, or None for a block
+    before it) per block. Groups of the same templates make one segment template only when wired alike."""
+    owner = {state: j for j, b in enumerate(group) for role, state in b.states.items() if role not in b.shared}
+    return tuple(tuple((role, owner.get(b.states[role])) for role in sorted(b.shared)) for b in group)
+
+
 def segment(group, name):
     """The segment function of `group` (its Blocks, in order), written with the group's weights; with each argument's
-    and result's source: ("hidden",), ("row", role), ("state", j, port role), ("host", key) for an argument;
-    ("hidden",), ("state", j, port role) or ("export", j, block value id) for a result."""
+    and result's source: ("hidden",), ("row", role), ("block_row", j, role), ("state", j, port role), ("new", j, port
+    role), ("host", key) for an argument; ("hidden",), ("state", j, port role) or ("export", j, block value id) for a
+    result."""
     values, ops, args, arg_src, results, result_src, inputs, exports = {}, [], [], [], [], [], {}, []
-    hidden, rows = None, {}
+    hidden, rows, given, added, numbered = None, {}, {}, {}, Counter()
+
+    def number(role):
+        numbered[role] += 1
+        return role if numbered[role] == 1 else f"{role}_{numbered[role] - 1}"
     for j, b in enumerate(group):
         prefix, m = f"b{j}.", {}
 
@@ -183,9 +227,25 @@ def segment(group, name):
                     arg_src.append(("row", p.role))
                 if p.role in rows:
                     m[p.value] = rows[p.role]
+            elif p.role in BLOCK_ROWS:
+                if p.value in b.on_device:
+                    args.append(ir.Port(value(p.value), number(p.role)))
+                    arg_src.append(("block_row", j, p.role))
+            elif p.role in NEW_ROWS:
+                state = b.states[NEW_ROWS[p.role]]
+                if p.value in b.on_device and state not in added:
+                    added[state] = value(p.value)
+                    args.append(ir.Port(added[state], number(p.role)))
+                    arg_src.append(("new", j, p.role))
+                if state in added:
+                    m[p.value] = added[state]
             elif p.value not in b.held and p.value in b.on_device:
-                args.append(ir.Port(value(p.value), p.role, b.state(p.state)))
-                arg_src.append(("state", j, p.role))
+                state = b.state(p.state)
+                if state not in given:
+                    given[state] = value(p.value)
+                    args.append(ir.Port(given[state], p.role, state))
+                    arg_src.append(("state", j, p.role))
+                m[p.value] = given[state]
         for o in b.needs:
             key = b.input_key(j, o)
             if key not in inputs:
@@ -203,6 +263,7 @@ def segment(group, name):
             elif p.value not in b.held and p.value in m:    # not a state passed through unread
                 results.append(ir.Port(m[p.value], p.role, b.state(p.state)))
                 result_src.append(("state", j, p.role))
+        added.update({state: m[o] for state, o in b.columns.items()})
         for o in b.exports:                             # what the host's work after the calls reads
             reader = next(op for op in b.post if o in op.operands)
             cache = next((p for p in b.f.args if p.value in reader.operands and p.state is not None), None)
@@ -230,6 +291,7 @@ class Program:
 
     def __init__(self, module):
         self.module, self.values, self.ops, self.computed, self.local, self.n = module, {}, [], {}, {}, 0
+        self.made = {}                   # (kind, attrs, operands) of a host op: its results
 
     def new(self, like, hint, state=None):
         self.n += 1
@@ -245,18 +307,29 @@ class Program:
 
     def host_op(self, b, op, operand):
         """op of block b in the program, its operands from operand(block value id); results with a key are recorded
-        by it, for every block that computes the same, and the others for block b."""
-        results = [self.new(b.values[r], r) for r in op.results]
+        by it, for every block that computes the same, and the others for block b. An op over the same values as an
+        earlier one (a cache's window, for its owner and for a block that shares it) takes that one's results."""
+        operands = [operand(o) for o in op.operands]
+        same = (op.kind, json.dumps(op.attrs, sort_keys=True), *operands)
+        again = same in self.made
+        if not again:
+            self.made[same] = [self.new(b.values[r], r) for r in op.results]
+        results = self.made[same]
         for r, v in zip(op.results, results, strict=True):
             if r in b.keys:
                 self.computed[b.keys[r]] = v
             self.local[b.L, r] = v
-        self.ops.append(stamp(ir.Op(f"b{b.L}.{op.id}", op.kind, [operand(o) for o in op.operands], results, op.attrs,
-                                    op.provenance), PASS))
+        if not again:
+            self.ops.append(stamp(ir.Op(f"b{b.L}.{op.id}", op.kind, operands, results, op.attrs, op.provenance), PASS))
         return results
 
 
 MOVES = frozenset({"ne.reshape", "ne.transpose", "mlx.Reshape", "mlx.Transpose"})
+
+
+def _numbered(role, L):
+    """A role that differs from block to block, for block L."""
+    return f"{role}_{L}"
 
 
 def heads(module):
@@ -310,17 +383,18 @@ def run(module, periods=1):
     shards and the head program)."""
     if not module.templates and any(f.entry == "head" for f in module.functions):
         return heads(module)
-    order = sorted(((int(i.name.removeprefix("layer")), t) for t in module.templates for i in t.instances),
-                   key=lambda x: x[0])
+    order = sorted(((block_of(i), t) for t in module.templates for i in t.instances), key=lambda x: x[0])
     if not order or [L for L, _ in order] != list(range(len(order))):
         raise ValueError("partition needs a stack module whose instances layer0 … layerN−1 are its blocks")
     kinds = [t.name for _, t in order]
-    size = period(kinds) * periods
-    groups = [[Block(module, t, L) for L, t in order[i:i + size]] for i in range(0, len(order), size)]
+    groups = []
+    for start, stop in phases(kinds):
+        size = period(kinds[start:stop]) * periods
+        groups += [[Block(module, t, L) for L, t in order[i:min(i + size, stop)]] for i in range(start, stop, size)]
     entry = module.metadata.get("trace", {}).get("entry", "decode")
     templates, functions, built = [], [], {}
     for s, group in enumerate(groups):
-        shape = tuple(b.template.name for b in group)
+        shape = _shape(group)
         if shape not in built:                          # "segment", then "segment_b", …: no instance's name
             name = "segment" if not built else f"segment_{chr(ord('a') + len(built))}"
             f, arg_src, result_src = segment(group, name)
@@ -336,12 +410,34 @@ def run(module, periods=1):
                 inst = next(i for i in b.template.instances if i.name == f"layer{b.L}")
                 bindings.update({f"b{j}:{slot}": inst.bindings[slot] for slot in b.template.weight_slots})
             instances.append(ir.Instance(f"segment{s}", bindings))
+        slots = _distinct(slots, instances)
+        instances = [ir.Instance(i.name, {slot: i.bindings[slot] for slot in slots}) for i in instances]
         blocks_hash = "+".join(b.template.structural_hash for b in members[0][1])           # the blocks, in order
+        if any(wired := wiring(members[0][1])):
+            blocks_hash += json.dumps(wired)
         templates.append(ir.Template(f.name, "sha256:" + hashlib.sha256(blocks_hash.encode()).hexdigest(), f.name,
                                      slots, instances))
     program = _program(module, groups, built, entry)
     states = module.states
     return ir.Module(module.stage, module.metadata, [program, *functions], module.weights, states, templates)
+
+
+def _distinct(slots, instances):
+    """The slots without those that name an earlier one's weight in every instance: a parameter that several blocks
+    read (a norm of the whole stack) is one constant of the segment."""
+    kept, seen = [], {}
+    for slot in slots:
+        weights = tuple(i.bindings[slot] for i in instances)
+        if seen.setdefault(weights[0], weights) != weights:
+            raise ValueError(f"slot {slot}: {instances[0].name} binds it to the weight of another slot, and another "
+                             "instance does not; one segment function cannot stand for both")
+        if weights[0] not in {instances[0].bindings[k] for k in kept}:
+            kept.append(slot)
+    return kept
+
+
+def _shape(group):
+    return tuple(b.template.name for b in group), wiring(group)
 
 
 def _program(module, groups, built, entry):
@@ -357,22 +453,25 @@ def _program(module, groups, built, entry):
             if q.role in ROW_INPUTS and q.role not in rows:
                 rows[q.role] = p.new(b.values[q.value], q.role)
                 args.append(ir.Port(rows[q.role], q.role))
+            if q.role in BLOCK_ROWS:
+                rows[b.L, q.role] = p.new(b.values[q.value], q.role)
+                args.append(ir.Port(rows[b.L, q.role], _numbered(q.role, b.L)))
     for b in (b for g in groups for b in g):                       # the host's arguments, once by role
         for q in b.f.args:
             if q.value in b.held and q.role not in by_role:
                 by_role[q.role] = p.new(b.values[q.value], q.role)
                 args.append(ir.Port(by_role[q.role], q.role))
-    state_args, state_results, exported = {}, {}, {}
+    state_args, state_results, exported, added = {}, {}, {}, {}
     for b in (b for g in groups for b in g):
         for q in b.f.args:
-            if q.state is not None:
-                state_args[b.L, q.role] = p.new(b.values[q.value], b.state(q.state))
-                args.append(ir.Port(state_args[b.L, q.role], q.role, b.state(q.state)))
+            if q.state is not None and b.state(q.state) not in state_args:
+                state_args[b.state(q.state)] = p.new(b.values[q.value], b.state(q.state))
+                args.append(ir.Port(state_args[b.state(q.state)], q.role, b.state(q.state)))
 
     def operand(o, b):
         port = next((q for q in b.f.args if q.value == o), None)
         if port is not None:
-            return by_role[port.role] if port.role in by_role and o in b.held else state_args[b.L, port.role]
+            return by_role[port.role] if port.role in by_role and o in b.held else state_args[b.states[port.role]]
         if b.inline(o):
             return p.constant(b, o)
         if o in b.keys and b.keys[o] in p.computed:
@@ -380,20 +479,29 @@ def _program(module, groups, built, entry):
         if (b.L, o) in p.local:
             return p.local[b.L, o]
         return exported[b.L, o]
+    for b in (b for g in groups for b in g):            # before every call: the calls are consecutive
+        for op in b.pre:
+            if not all(r in b.keys and b.keys[r] in p.computed for r in op.results):
+                p.host_op(b, op, lambda o, b=b: operand(o, b))
     for s, group in enumerate(groups):
-        f, arg_src, result_src, _ = built[tuple(b.template.name for b in group)]
-        for b in group:
-            for op in b.pre:
-                if not all(r in b.keys and b.keys[r] in p.computed for r in op.results):
-                    p.host_op(b, op, lambda o, b=b: operand(o, b))
+        f, arg_src, result_src, _ = built[_shape(group)]
         operands = []
         for src in arg_src:
             if src[0] == "hidden":
                 operands.append(h)
             elif src[0] == "row":
                 operands.append(rows[src[1]])
+            elif src[0] == "block_row":
+                operands.append(rows[group[src[1]].L, src[2]])
             elif src[0] == "state":
-                operands.append(state_args[group[src[1]].L, src[2]])
+                operands.append(state_args[group[src[1]].states[src[2]]])
+            elif src[0] == "new":
+                b = group[src[1]]
+                state = b.states[NEW_ROWS[src[2]]]
+                if state not in added:
+                    raise ValueError(f"block {b.L} ({b.template.function}) reads the rows that a block adds to "
+                                     f"{state}, and no block before it does")
+                operands.append(added[state])
             else:
                 parsed = json.loads(src[1])
                 operands.append(p.local[group[parsed[1]].L, parsed[2]] if parsed[0] == "block" else
@@ -409,7 +517,9 @@ def _program(module, groups, built, entry):
             elif src[0] == "state":
                 state_results[group[src[1]].L, src[2]] = out
             else:
-                exported[group[src[1]].L, src[2]] = out
+                b = group[src[1]]
+                exported[b.L, src[2]] = out
+                added.update({state: out for state, o in b.columns.items() if o == src[2]})
     for b in (b for g in groups for b in g):            # after every call: the calls are consecutive
         for op in b.post:
             outs = p.host_op(b, op, lambda o, b=b: operand(o, b))
@@ -422,11 +532,11 @@ def _program(module, groups, built, entry):
             if q.state is not None:                     # from a call, from host work after or before them, or as is
                 arg = next((a for a in b.f.args if a.value == q.value), None)
                 out = state_results.get((b.L, q.role)) or p.local.get((b.L, q.value)) or \
-                    p.computed.get(b.keys.get(q.value)) or (state_args[b.L, arg.role] if arg else None)
+                    p.computed.get(b.keys.get(q.value)) or (state_args[b.states[arg.role]] if arg else None)
                 results.append(ir.Port(out, q.role, b.state(q.state)))
     for b in (b for g in groups for b in g):            # a block's other results (each row's states, P8b): by block
         for q in b.f.results:
             if q.state is None and q.role != "hidden_out":
-                results.append(ir.Port(state_results[b.L, q.role], f"{q.role}_{b.L}"))
+                results.append(ir.Port(state_results[b.L, q.role], _numbered(q.role, b.L)))
     states = list(dict.fromkeys(q.state for q in (*args, *results) if q.state is not None))
     return ir.Function(entry, entry, args, results, states, list(p.values.values()), p.ops)

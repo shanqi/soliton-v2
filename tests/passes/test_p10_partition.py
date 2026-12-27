@@ -179,7 +179,7 @@ def test_arguments_the_partition_cannot_route_are_refused():
         f = ir.Function("block_t", "block", [ir.Port("h", "hidden"), ir.Port("a", role)],
                         [ir.Port("out", "hidden_out")], [], values, ops)
         return _stack(f)
-    with pytest.raises(ValueError, match=r"neither the hidden, a row input \(embeddings\), a state nor an integer"):
+    with pytest.raises(ValueError, match=r"neither the hidden, a row input \(embeddings, layer_embeddings\), a state "):
         partition.run(block("fp32", "decay_c", "add"))
     with pytest.raises(ValueError, match="reads an integer"):
         partition.run(block("int32", "position", "mul"))
@@ -337,30 +337,33 @@ def test_the_head_program_merges_its_shards(traced, entry, shards, mode):
     assert ranges == ([] if shards == 1 else [(vocab * j // shards, vocab * (j + 1) // shards) for j in range(shards)])
 
 
-def _with_softcap(module):
-    """The raised head with a softcap, tanh(logits / 30) · 30, after its projection."""
+def _followed_by(module, kind, **attrs):
+    """The raised head with an op of `kind` after its projection."""
     f = module.function("head")
     logits = next(p for p in f.results if p.role == "logits")
     v = f.value_map()[logits.value]
     raw = ir.Value(f"{v.id}.raw", v.shape, v.dtype)
     ops = [ir.Op(op.id, op.kind, op.operands, [raw.id if r == v.id else r for r in op.results], op.attrs,
                  op.provenance, op.composite) for op in f.ops]
-    ops.append(ir.Op("softcap", "mlx.Tanh", [raw.id], [v.id]))
+    ops.append(ir.Op("last", kind, [raw.id], [v.id], attrs))
     g = ir.Function(f.name, f.entry, f.args, f.results, f.states, [*f.values, raw], ops, f.regions)
     return ir.Module(module.stage, module.metadata, [g], module.weights, module.states, module.templates)
 
 
 def test_a_head_that_cannot_be_sharded_is_refused(traced):
-    """An unquantized LM head (traced as rank-2 rows, which P6 does not lower yet), a head whose projection a softcap
-    follows, and more shards than logits are refused with the reason, never left as one shard."""
+    """An unquantized LM head (traced as rank-2 rows, which P6 does not lower yet), a head whose projection an op over
+    all the logits follows (not one over each alone, as a softcap is), and more shards than logits are refused with
+    the reason, never left as one shard."""
     raised = P5.run(hoist.run(raising.run(canonicalize.run(traced["head/densehead"][0]))), "fp16")
     with pytest.raises(ValueError, match="no projection P6 lowers makes the logits"):
         layout.run(raised, head_shards=4)
     with pytest.raises(ValueError, match="not made by a projection lowered to the Neural Engine"):
         partition.run(layout.run(raised))
-    capped = _with_softcap(P5.run(hoist.run(raising.run(canonicalize.run(traced["head"][0]))), "fp16"))
+    head4 = P5.run(hoist.run(raising.run(canonicalize.run(traced["head"][0]))), "fp16")
     with pytest.raises(ValueError, match="no projection P6 lowers makes the logits"):
-        layout.run(capped, head_shards=4)
+        layout.run(_followed_by(head4, "mlx.Softmax", axes=[-1]), head_shards=4)
+    capped = partition.run(layout.run(_followed_by(head4, "mlx.Tanh"), head_shards=4))
+    assert [Counter(op.kind for op in f.ops)["ne.tanh"] for f in capped.functions[1:]] == [1] * 4
     with pytest.raises(ValueError, match="head shards for 1024 rows"):
         head(traced["head"][0], "fp16", 2048)
 

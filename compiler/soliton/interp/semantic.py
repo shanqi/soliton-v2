@@ -41,6 +41,12 @@ def glu_mlp(args, attrs):
     return [_project(silu(_project(x, gate, attrs)) * _project(x, up, attrs), down, attrs)]
 
 
+@reference("soliton.gelu_approx")
+def gelu_approx(args, attrs):
+    x = np.asarray(args[0], np.float32)
+    return [0.5 * x * (1 + np.tanh(np.float32(attrs["scale"]) * (x + np.float32(attrs["cubic"]) * x ** 3)))]
+
+
 @reference("soliton.embedding")
 def embedding(args, attrs):
     """Rows of the table for integer ids of any shape; an affine table dequantizes only the rows it returns."""

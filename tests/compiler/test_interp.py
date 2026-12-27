@@ -112,6 +112,16 @@ def test_rope_matches_mlx(dims, traditional, offset):
         close(OPS[kind]([x, np.array(offset, np.int32)], attrs)[0], expected)
 
 
+@pytest.mark.parametrize("dtype, scale, cubic", [(mx.float32, (2 / np.pi) ** 0.5, 0.044715),
+                                                 (mx.bfloat16, 0.796875, 0.044677734375)])
+def test_gelu_approx_matches_mlx(dtype, scale, cubic):
+    """With the coefficients MLX has in each dtype; its bfloat16 arithmetic rounds every step, float32's here none."""
+    x = np.linspace(-9, 9, 401, dtype=np.float32)
+    got = OPS["soliton.gelu_approx"]([x], {"scale": scale, "cubic": cubic})[0]
+    expected = mlx_cpu(lambda a: nn.gelu_approx(a.astype(dtype)).astype(mx.float32), x)
+    np.testing.assert_allclose(got, expected, rtol=0, atol=1e-6 if dtype == mx.float32 else 5e-2)
+
+
 def test_rope_with_frequencies_matches_mlx():
     """mlx.RoPE with an operand of its wavelengths, inf where a pair does not turn; soliton.rope and
     host.rope_tables take their inverses as an attr, 0 there."""
