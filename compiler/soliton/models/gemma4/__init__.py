@@ -11,7 +11,9 @@ from .spec import build_spec
 
 # The support matrix: checkpoint, entry points, fidelity modes, status.
 SUPPORT = [
-    ("tiny random config (12 layers, 256 hidden)", "decode, prefill, head", "exact, fp16", "authoring tests"),
+    ("tiny random config (12 layers, 256 hidden)", "decode, prefill, head", "exact, fp16",
+     "authoring tests; its bundle compared with MLX on the prototype runtime, and the Swift runtime with "
+     "the prototype"),
 ]
 
 FAMILY = register(Family("gemma4", ("gemma4",), "mlx_lm.models.gemma4", build_spec, GUARDS, config_levels, OVERRIDES,
