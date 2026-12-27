@@ -204,6 +204,22 @@ soliton_status soliton_prefill(soliton_session* s, const int32_t* tokens, size_t
 soliton_status soliton_prefill_rows(soliton_session* s, const int32_t* tokens, size_t n, const float* rows,
                                     size_t n_rows, size_t width);
 
+/* ABI 4. The rows a picture of `width` x `height` pixels takes in a prompt, as many as the placeholder tokens that
+ * stand for it, and the floats of each: what the bundle's picture encoder (its component of kind `encoder`) makes of
+ * a picture of that size, which it resizes to the most patches it takes with the picture's proportions. `n_rows` and
+ * `row_width` may be NULL. Nothing loads. Refused with SOLITON_E_INVALID when the bundle has no picture encoder, or
+ * for a size that has no pixels or a side past 65,536. */
+soliton_status soliton_picture_rows(soliton_bundle* b, size_t width, size_t height, size_t* n_rows, size_t* row_width);
+
+/* ABI 4. The rows of a picture, for soliton_prefill_rows: `pixels` holds 8 bits each of red, green and blue, row by
+ * row from the top, `row_bytes` from the start of one row to the next (0: 3 * `width`, no gaps). `rows` has room for
+ * `capacity` rows and takes `*n_rows` of them, soliton_picture_rows's number, one after another. The encoder runs on
+ * the units its component asks for, the CPU and the GPU for one the bundle writer made for the GPU, or on the CPU
+ * alone in a bundle opened with SOLITON_UNITS_CPU_ONLY. It loads at the first picture, which so takes longer, and stays
+ * loaded until the bundle closes. Calls on one bundle take turns with each other, and may overlap its sessions'. */
+soliton_status soliton_encode_picture(soliton_bundle* b, const uint8_t* pixels, size_t width, size_t height,
+                                      size_t row_bytes, float* rows, size_t capacity, size_t* n_rows);
+
 /* One decode step of `token` at the session's position: its logits, and the token the program samples. Refused on a
  * speculative session. A step that fails may leave the session part-way (soliton_prefill). */
 soliton_status soliton_decode(soliton_session* s, int32_t token);

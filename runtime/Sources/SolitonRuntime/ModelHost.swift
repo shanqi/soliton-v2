@@ -67,10 +67,19 @@ public enum KVBuffers: Sendable {
 public enum ComputeUnits: Sendable {
     case cpuAndNeuralEngine, cpuOnly
 
-    var coreML: MLComputeUnits { self == .cpuOnly ? .cpuOnly : .cpuAndNeuralEngine }
+    /// Core ML's units for a function whose component has the compute policy `policy`: the policy's own (`gpu`, a
+    /// picture encoder's, the CPU and the GPU), or the CPU alone where that is all a caller allows.
+    func coreML(policy: String) -> MLComputeUnits {
+        guard self != .cpuOnly else { return .cpuOnly }
+        return switch policy {
+        case "gpu": .cpuAndGPU
+        case "cpu": .cpuOnly
+        default: .cpuAndNeuralEngine
+        }
+    }
 }
 
-/// Loads each function with `MLModelConfiguration`: its units, its `functionName` and its manifest display name for
+/// Loads each function with `MLModelConfiguration`: its units (its component's compute policy's), its `functionName` and its manifest display name for
 /// placement attribution, from the package's compiled model at its stable path.
 public struct CoreMLLoader: FunctionLoader {
     public let units: ComputeUnits
@@ -79,7 +88,7 @@ public struct CoreMLLoader: FunctionLoader {
 
     public func load(_ spec: FunctionSpec, bundle: URL) throws -> LoadedFunction {
         let configuration = MLModelConfiguration()
-        configuration.computeUnits = units.coreML
+        configuration.computeUnits = units.coreML(policy: spec.computePolicy)
         configuration.functionName = spec.name
         configuration.modelDisplayName = spec.displayName
         let url = spec.compiledURL(in: bundle)

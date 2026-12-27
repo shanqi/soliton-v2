@@ -18,7 +18,7 @@ public enum BundleSchema {
                    "host.sample"] {
             fields[op] = ["op", "in", "out", "attrs"]
         }
-        fields["host.embedding_lookup"] = ["op", "table", "in", "out", "attrs"]
+        for op in ["host.embedding_lookup", ImagePatches.op] { fields[op] = ["op", "table", "in", "out", "attrs"] }
         fields["predict"] = ["op", "function", "in", "out", "repeat", "states"]
         fields["host.rope_tables"] = ["op", "partial_dims", "in", "out", "attrs"]
         fields["host.make_mask"] = ["op", "kind", "in", "out", "attrs"]
@@ -278,6 +278,8 @@ public struct FunctionSpec: Sendable {
     public let outputs: [TensorPort]
     public let states: [TensorPort]
     public let plannedResidency: [String: Double]
+    /// Its component's compute policy: `ne`, `gpu` or `cpu`.
+    public var computePolicy = "ne"
 
     /// The compiled model's path in the bundle, beside the package (`components/text/compiled/sb00.mlmodelc`).
     public var compiled: String {
@@ -368,14 +370,15 @@ public struct BundleManifest: Sendable {
     public let url: URL
     public let manifest: JSON
     public let component: String
-    /// The component's kind (`decoder`, or `draft` for a drafter, ADR-045).
+    /// The component's kind (`decoder`, `draft` for a drafter, ADR-045, or `encoder` for a picture encoder).
     public let kind: String
     /// The drafter component a `speculative` pipeline names after this one (ADR-042), if any.
     public let drafter: String?
     public let states: [StateSpec]
     public let functions: [String: FunctionSpec]
     public let programs: [String: [Step]]
-    /// The embedding table's directory, from the pipeline that runs the component.
+    /// The embedding table's directory, from the pipeline that runs the component; the bundle's own for an encoder,
+    /// which no pipeline runs and which reads no token.
     public let embedding: URL
     /// The directories of the tables the component's lookups name, by the path they name.
     public let tables: [String: URL]
@@ -425,8 +428,13 @@ public struct BundleManifest: Sendable {
         }?["components"]?.array?.dropFirst().first?.string
         states = try (c["states"]?.array ?? []).map(parse.state)
         var functions: [String: FunctionSpec] = [:]
+        let policy = c["compute_policy"]?.string ?? "ne"
+        guard ["ne", "gpu", "cpu"].contains(policy) else {
+            throw SolitonError.format("\(url.path): component \(component) has the compute policy \(policy)")
+        }
         for f in c["functions"]?.array ?? [] {
-            let spec = try parse.function(f)
+            var spec = try parse.function(f)
+            spec.computePolicy = policy
             _ = try BundleSchema.inside(url, spec.compiled, what: "component \(component): function \(spec.name)")
             functions[spec.key] = spec
         }
@@ -441,13 +449,21 @@ public struct BundleManifest: Sendable {
             tables[table] = try BundleSchema.inside(url, table, what: "component \(component): a lookup")
         }
         self.tables = tables
+        eosTokenIDs = (manifest["eos_token_ids"]?.array ?? []).compactMap(\.int)
+        if kind == "encoder" {
+            embedding = url
+            let problems = unsupported()
+            guard problems.isEmpty else {
+                throw SolitonError.format("the runtime cannot run \(url.path): " + problems.joined(separator: "; "))
+            }
+            return
+        }
         guard let pipeline = (manifest["pipelines"]?.array ?? []).first(where: { p in
             (p["components"]?.array ?? []).contains { $0.string == component }
         }), let embedding = pipeline["host"]?["embedding"]?.string else {
             throw SolitonError.format("\(url.path): no pipeline with a host embedding runs component \(component)")
         }
         self.embedding = try BundleSchema.inside(url, embedding, what: "pipeline \(BundleSchema.python(pipeline["name"]))")
-        eosTokenIDs = (manifest["eos_token_ids"]?.array ?? []).compactMap(\.int)
         let problemsHere = unsupported()
         if !problemsHere.isEmpty {
             throw SolitonError.format("the runtime cannot run \(url.path): " + problemsHere.joined(separator: "; "))
@@ -497,7 +513,9 @@ public struct BundleManifest: Sendable {
                     }
                     continue
                 }
-                if !HostOps.names.contains(step.op) { out.insert("host op \(step.op)") }
+                if !(kind == "encoder" ? [ImagePatches.op] : HostOps.names).contains(step.op) {
+                    out.insert("host op \(step.op)")
+                }
                 let source = raw[name]?.array?[step.index]
                 if source?["in"]?.object != nil || source?["out"]?.object != nil {
                     out.insert("named host-step bindings")

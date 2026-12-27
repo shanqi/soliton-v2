@@ -25,6 +25,7 @@ public final class Runtime {
     /// The drafter component's manifest given directly (the step executor's tests), and its runtime once opened.
     var drafterManifest: BundleManifest?
     private var drafterRuntime: Runtime?
+    private var encoder: PictureEncoder?
 
     /// Opens the bundle at `url` for `component`, its functions loaded as `loading` says; `loader` replaces Core ML
     /// (the step executor's tests).
@@ -32,6 +33,10 @@ public final class Runtime {
                 checkHash: Bool = false, kvBuffers: KVBuffers = .surface, loading: LoadPolicy = .ahead,
                 residency: SpeculativeResidency = .verify, loader: FunctionLoader? = nil) throws {
         bundle = try BundleManifest(url: url, component: component, checkHash: checkHash)
+        guard bundle.kind != "encoder" else {
+            throw SolitonError.invalid("component \(component) of \(url.path) is an encoder, which has no sessions: open "
+                                       + "the component that takes its rows")
+        }
         let embedding = try EmbeddingTable(directory: bundle.embedding), directory = bundle.embedding.standardizedFileURL
         table = embedding
         tables = try bundle.tables.mapValues {
@@ -103,6 +108,20 @@ public final class Runtime {
                                       : EmbeddingTable(directory: manifest.embedding))
         drafterRuntime = runtime
         return runtime
+    }
+
+    /// The bundle's picture encoder, opened on first use: its first component of kind `encoder` whose programs begin
+    /// with a picture. It loads its functions with this runtime's loader and keeps them apart from the sessions'.
+    public func pictures() throws -> PictureEncoder {
+        lock.lock()
+        defer { lock.unlock() }
+        if let encoder { return encoder }
+        guard let name = bundle.manifest["components"]?.array?.first(where: PictureEncoder.encodes)?["name"]?.string else {
+            throw SolitonError.invalid("\(bundle.url.path) has no picture encoder")
+        }
+        let opened = try PictureEncoder(bundle: BundleManifest(url: bundle.url, component: name), loader: host.loader)
+        encoder = opened
+        return opened
     }
 
     /// How the runtime loads functions.

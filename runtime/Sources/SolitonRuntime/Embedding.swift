@@ -20,7 +20,9 @@ final class EmbeddingTable {
     let rows: Int
     let width: Int
 
-    init(directory: URL) throws {
+    /// The table in `directory`; one of `rank` 3 (a table for each of several axes) has the rows of its first two
+    /// dimensions, one axis's after another's.
+    init(directory: URL, rank: Int = 2) throws {
         let describedURL = directory.appendingPathComponent("embedding.json")
         let described: JSON
         do {
@@ -74,11 +76,11 @@ final class EmbeddingTable {
         kind = described["format"]?["kind"]?.string ?? ""
         bits = described["format"]?["bits"]?.int ?? 0
         groupSize = described["format"]?["group_size"]?.int ?? 0
-        guard let first = names.first, let table = tensors[first], table.shape.count == 2, table.shape[0] > 0,
-              table.shape[1] > 0 else {
-            throw SolitonError.format("\(directory.path): no two-dimensional table with rows")
+        guard let first = names.first, let table = tensors[first], table.shape.count == rank,
+              table.shape.allSatisfy({ $0 > 0 }), rank == 2 || kind != "affine" else {
+            throw SolitonError.format("\(directory.path): no \(rank)-dimensional table with rows")
         }
-        rows = table.shape[0]
+        rows = table.shape.dropLast().reduce(1, *)          // its bytes fit the file, so this does not overflow
         if kind == "affine" {
             guard names.count == 3, names.allSatisfy({ tensors[$0] != nil }), [2, 4, 8].contains(bits), groupSize > 0,
                   groupSize % (32 / bits) == 0, table.dtype == "U32",
@@ -96,7 +98,7 @@ final class EmbeddingTable {
             guard ["F16", "F32", "BF16"].contains(table.dtype) else {
                 throw SolitonError.format("\(directory.path): a \(table.dtype) table is not one the runtime reads")
             }
-            width = table.shape[1]
+            width = table.shape[rank - 1]
         }
     }
 

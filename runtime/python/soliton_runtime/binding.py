@@ -103,6 +103,11 @@ def library(path=None):
         "soliton_prefill": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t]),
         "soliton_prefill_rows": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
                                           ctypes.c_size_t, ctypes.c_size_t]),
+        "soliton_picture_rows": (status, [handle, ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+                                          ctypes.POINTER(ctypes.c_size_t)]),
+        "soliton_encode_picture": (status, [handle, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_size_t,
+                                            ctypes.c_size_t, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t,
+                                            ctypes.POINTER(ctypes.c_size_t)]),
         "soliton_decode": (status, [handle, i32]),
         "soliton_speculate": (status, [handle, i32, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(i32),
                                        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]),
@@ -153,6 +158,25 @@ class Bundle:
         handle = ctypes.c_void_p()
         _check(self.lib, self.lib.soliton_session_create(self.handle, ctypes.byref(opts), ctypes.byref(handle)))
         return Session(self.lib, handle, driver)
+
+    def picture_rows(self, height, width):
+        """The (rows, values a row) that a picture of `height` by `width` pixels takes in a prompt (ABI 4)."""
+        n, d = ctypes.c_size_t(), ctypes.c_size_t()
+        _check(self.lib, self.lib.soliton_picture_rows(self.handle, width, height, ctypes.byref(n), ctypes.byref(d)))
+        return n.value, d.value
+
+    def encode_picture(self, picture):
+        """The rows (n, D), float32, of a picture (H, W, 3) of 8-bit red, green and blue, by the bundle's picture
+        encoder, for `Session.prefill` (ABI 4). The first call loads the encoder."""
+        picture = np.ascontiguousarray(picture)
+        if picture.ndim != 3 or picture.shape[2] != 3 or picture.dtype != np.uint8:
+            raise ValueError(f"a picture (H, W, 3) of uint8, not {picture.shape} of {picture.dtype}")
+        height, width = picture.shape[:2]
+        rows, n = np.empty(self.picture_rows(height, width), np.float32), ctypes.c_size_t()
+        _check(self.lib, self.lib.soliton_encode_picture(
+            self.handle, picture.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), width, height, 0,
+            rows.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), len(rows), ctypes.byref(n)))
+        return rows[:n.value]
 
     def close(self):
         if self.handle:

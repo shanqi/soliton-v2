@@ -1,7 +1,8 @@
 """The fixtures of the Swift runtime's contract tests (runtime/Tests/SolitonRuntimeTests/Fixtures/): each host op's
 cases with the compiler's interpreter's reference outputs (`soliton.interp.lowered`, ADR-034), floats as their bit
 patterns and files as their bytes (numbers only, so that no random text enters the repository); digests of the RoPE
-tables and masks at every position a T = 8192 bundle reaches; and a tree whose content hash the bundle writer
+tables and masks at every position a T = 8192 bundle reaches; pictures and what the host makes of them for an encoder,
+whole for small ones and as digests for a screenshot's size; and a tree whose content hash the bundle writer
 computed. `python tests/runtime/swift_fixtures.py` rewrites them; test_swift_fixtures.py checks that they are
 current."""
 import hashlib
@@ -13,7 +14,7 @@ import sys
 import numpy as np
 
 from soliton import bundle as writer
-from soliton.interp import lowered
+from soliton.interp import lowered, pictures
 
 FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "runtime" / "Tests" / "SolitonRuntimeTests" / "Fixtures"
 
@@ -177,6 +178,36 @@ def digests():
     return out
 
 
+PICTURES = ((30, 40), (12, 24), (9, 200), (131, 17), (64, 64))        # sizes: one kept, one narrower than a cell, …
+SMALL = {"patch": 4, "cell": 3, "patches": 27, "dims": 8, "base": 100.0, "dtype": "fp16"}
+LARGE = {"patch": 16, "cell": 3, "patches": 2520, "dims": 64, "base": 100.0, "dtype": "fp16"}
+
+
+def drawn(height, width):
+    """A picture (H, W, 3) both sides draw by the same rule: stripes, slopes and edges in each channel."""
+    y, x, c = np.mgrid[:height, :width, :3]
+    return (((x * x * 3 + y * 5 + x * y * c) >> 2) & 255).astype(np.uint8)
+
+
+def positions(attrs, width):
+    """Learned positions (2, P, D) both sides make by the same rule, for the longest side `attrs` allows."""
+    longest = attrs["patches"] // attrs["cell"]
+    return ((np.arange(2 * longest * width) * 37 % 1021 - 510) / 256).reshape(2, longest, width).astype(np.float16)
+
+
+def picture_cases():
+    """`host.image_patches` of small pictures, whole, and of a screenshot's sizes as digests."""
+    table, out = positions(SMALL, 8), {"small": [], "large": []}
+    for size in PICTURES:
+        made = pictures.image_patches([table, drawn(*size)], SMALL)
+        out["small"].append({"size": list(size), "attrs": SMALL, "outputs": [tensor(o, "fp16") for o in made]})
+    table = positions(LARGE, 96)
+    for size in ((800, 1280), (1080, 1920), (700, 520), (672, 960)):
+        out["large"].append({"size": list(size), "attrs": LARGE, "width": 96, "digests": [
+            digest([o]) for o in pictures.image_patches([table, drawn(*size)], LARGE)]})
+    return out
+
+
 def content_hash(tmp):
     """A small tree, with names that sort differently by path component than by string and a manifest that holds
     floats, nested objects and non-ASCII text, and the content hash the bundle writer gives it."""
@@ -211,7 +242,7 @@ def floats():
 
 def fixtures(tmp):
     return {"host_ops.json": {"cases": host_ops(), "embedding": embedding_cases(), "digests": digests()},
-            "content_hash.json": content_hash(tmp), "floats.json": floats()}
+            "pictures.json": picture_cases(), "content_hash.json": content_hash(tmp), "floats.json": floats()}
 
 
 def text(value):

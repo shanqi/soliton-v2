@@ -10,10 +10,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from swift_fixtures import LOOKUPS, PLACEHOLDERS, WINDOWS
+from swift_fixtures import LARGE, LOOKUPS, PICTURES, PLACEHOLDERS, SMALL, WINDOWS, drawn, positions
 
 from soliton.interp import lowered
-from soliton_runtime import bundle, prototype
+from soliton.interp import pictures as reference_pictures
+from soliton_runtime import bundle, pictures, prototype
 
 
 class FakeSession:
@@ -149,6 +150,20 @@ def test_a_lookup_takes_a_placeholders_row_from_the_caller_or_from_another_token
         want[[1, 3]] = given
     np.testing.assert_array_equal(got[0][0, :, 0, :].T, want)
     same(got, lowered.embedding_lookup([table, ids, *([] if rows is None else [given])], attrs))
+
+
+@pytest.mark.parametrize("attrs, size", [*((SMALL, s) for s in PICTURES), (LARGE, (800, 1280)), (LARGE, (700, 520))],
+                         ids=str)
+def test_image_patches(attrs, size):
+    """What the host makes of a picture for an encoder, and the rows it gives, as the interpreter's reference; a size
+    of no pixels is refused."""
+    table = positions(attrs, 8)
+    got = pictures.image_patches(table, drawn(*size), attrs)
+    same(got, reference_pictures.image_patches([table, drawn(*size)], attrs))
+    real = int((got[4] == 0).sum())
+    assert real == np.prod(pictures.grid(*size, attrs)) and real % attrs["cell"] ** 2 == 0
+    with pytest.raises(ValueError, match="a picture of 5 x 0 pixels"):
+        pictures.grid(0, 5, attrs)
 
 
 def manifest(**change):

@@ -76,6 +76,7 @@ MODULES = {
         "soliton_runtime.binding": ({"*"}, {"numpy"}),
         "soliton_runtime.bundle": ({"*"}, {"numpy"}),
         "soliton_runtime.prototype": ({"*"}, {"numpy", "coremltools"}),
+        "soliton_runtime.pictures": ({"*"}, {"numpy", "coremltools"}),
     },
 }
 

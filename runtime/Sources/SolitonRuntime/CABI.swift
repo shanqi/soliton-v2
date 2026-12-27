@@ -225,6 +225,39 @@ public func soliton_prefill_rows(_ s: OpaquePointer?, _ tokens: UnsafePointer<In
 }
 
 @c @implementation
+public func soliton_picture_rows(_ b: OpaquePointer?, _ width: Int, _ height: Int, _ n_rows: UnsafeMutablePointer<Int>?,
+                                 _ row_width: UnsafeMutablePointer<Int>?) -> soliton_status {
+    call {
+        guard let b else { throw SolitonError.invalid("soliton_picture_rows: b must not be NULL") }
+        let encoder = try Unmanaged<BundleHandle>.fromOpaque(UnsafeRawPointer(b)).takeUnretainedValue().runtime.pictures()
+        let rows = try encoder.rows(width: width, height: height)
+        n_rows?.pointee = rows
+        row_width?.pointee = encoder.width
+    }
+}
+
+@c @implementation
+public func soliton_encode_picture(_ b: OpaquePointer?, _ pixels: UnsafePointer<UInt8>?, _ width: Int, _ height: Int,
+                                   _ row_bytes: Int, _ rows: UnsafeMutablePointer<Float>?, _ capacity: Int,
+                                   _ n_rows: UnsafeMutablePointer<Int>?) -> soliton_status {
+    call {
+        guard let b, let pixels, let rows, let n_rows else {
+            throw SolitonError.invalid("soliton_encode_picture: b, pixels, rows and n_rows must not be NULL")
+        }
+        n_rows.pointee = 0
+        let encoder = try Unmanaged<BundleHandle>.fromOpaque(UnsafeRawPointer(b)).takeUnretainedValue().runtime.pictures()
+        guard capacity >= 0, row_bytes >= 0 else {
+            throw SolitonError.invalid("soliton_encode_picture: room for \(capacity) rows, \(row_bytes) bytes a row")
+        }
+        try Picture.check(width: width, height: height)
+        let picture = try Picture(pixels: pixels, width: width, height: height,
+                                  rowBytes: row_bytes == 0 ? 3 * width : row_bytes)
+        let room = UnsafeMutableBufferPointer(start: rows, count: min(capacity, encoder.limit) * encoder.width)
+        n_rows.pointee = try encoder.encode(picture, into: room)
+    }
+}
+
+@c @implementation
 public func soliton_decode(_ s: OpaquePointer?, _ token: Int32) -> soliton_status {
     call {
         let h = try handle(s)

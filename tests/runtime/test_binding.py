@@ -9,10 +9,14 @@ import re
 
 import numpy as np
 import pytest
+from swift_fixtures import drawn
 from test_prototype import (  # noqa: F401 - fixtures
+    PICTURE_SIZES,
     PROMPT,
     drafted,
     gemma4,
+    picture_prompt,
+    pictured,
     speculating,
     speculating_two_part,
     tiny,
@@ -21,6 +25,7 @@ from test_prototype import (  # noqa: F401 - fixtures
 )
 
 from soliton_runtime import binding, prototype
+from soliton_runtime.pictures import PictureEncoder
 
 
 @pytest.fixture(scope="module")
@@ -174,6 +179,34 @@ def test_shared_and_windowed_kv_give_the_prototypes_logits(lib, gemma4, prefill)
             loads = session.stats()["loads"]
             session.reset()
     assert loads == 2 + 8 if prefill else loads == 0
+
+
+@pytest.mark.parametrize("size", PICTURE_SIZES, ids=str)
+def test_a_pictures_rows_and_answer_are_the_prototypes(lib, pictured, size):  # noqa: F811
+    """The C ABI's encoder gives the prototype's rows for a picture, its rows with gaps or without, and a prompt that
+    holds them the prototype's logits; it says beforehand how many rows there will be, and refuses less room."""
+    path, picture = pictured[0], drawn(*size)
+    want = PictureEncoder(path, units="cpu_only").encode(picture)
+    prompt = picture_prompt(len(want))
+    session = prototype.Session(prototype.Runtime(path, units="cpu_only"))
+    session.prefill(prompt[:-1], rows=want)
+    logits = np.asarray(session.decode(prompt[-1])[0], np.float32).reshape(-1)
+    with binding.open(path, units="cpu_only") as bundle, bundle.session() as swift:
+        assert bundle.picture_rows(*size) == want.shape
+        np.testing.assert_array_equal(bundle.encode_picture(picture), want)
+        swift.prefill(prompt[:-1], rows=bundle.encode_picture(picture))
+        np.testing.assert_array_equal(swift.decode(prompt[-1])[0], logits)
+        out, n = np.empty(want.shape, np.float32), ctypes.c_size_t()
+        gaps = np.pad(picture, ((0, 0), (0, 9), (0, 0)), constant_values=99)
+        for room, status in ((len(want), 0), (len(want) - 1, 1)):
+            assert status == lib.soliton_encode_picture(
+                bundle.handle, gaps.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), size[1], size[0], gaps.strides[0],
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), room, ctypes.byref(n))
+            assert n.value == (0 if status else len(want))
+        np.testing.assert_array_equal(out, want)
+        assert b"room for" in lib.soliton_last_error()
+        with pytest.raises(binding.SolitonError, match="SOLITON_E_INVALID"):
+            bundle.picture_rows(0, 5)
 
 
 @pytest.mark.parametrize("family", ["two_segments", "gemma4"])

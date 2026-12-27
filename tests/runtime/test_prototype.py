@@ -13,9 +13,11 @@ import numpy as np
 import pytest
 from mlx_lm.tokenizer_utils import load as load_tokenizer
 from mlx_lm.utils import load_model
+from swift_fixtures import drawn
 
 from soliton import bundle, cli, interp, ir
 from soliton.lower import weights as P5
+from soliton.models.gemma4 import vision
 from soliton.models.gemma4.tests import configs as gemma4_configs
 from soliton.models.qwen3_5.tests.configs import write_tiny, write_tiny_drafter
 from soliton_runtime import prototype
@@ -46,12 +48,12 @@ def tokenizer_files():
     return {"tokenizer.json": tokenizer.to_str(), "tokenizer_config.json": json.dumps(config)}
 
 
-def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", write=None, **text):
+def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", write=None, pictures=False, **text):
     """The tiny checkpoint (`write`'s, or write_tiny's, its text config changed by `text`) packaged as a bundle at KV
     capacity `capacity`, with verify (S = 8), its `states` variant and the head at eight rows when `verify`, with its
-    MTP drafter as the `mtp` component (its prefill, extend, draft and bare head) when `drafter`, its DeltaNet states
-    decaying as `decay` says (ADR-052), its functions planned on the CPU (so degraded): the bundle, its workspace and
-    the checkpoint."""
+    MTP drafter as the `mtp` component (its prefill, extend, draft and bare head) when `drafter`, its own picture
+    encoder as the `vision` component (for 72 patches) when `pictures`, its DeltaNet states decaying as `decay` says
+    (ADR-052), its functions planned on the CPU (so degraded): the bundle, its workspace and the checkpoint."""
     (root / "tiny").mkdir()
     checkpoint = (write or write_tiny)(root / "tiny", mx.bfloat16, **text)
     for name, contents in tokenizer_files().items():
@@ -60,9 +62,10 @@ def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", wri
     if drafter:
         (root / "drafter").mkdir()
         write_tiny_drafter(root / "drafter", dtype=mx.bfloat16)
-    assert run("author", checkpoint, "-w", work, *(("--component", f"mtp={root / 'drafter'}") if drafter else ())) == 0
+    assert run("author", checkpoint, "-w", work, *(("--component", f"mtp={root / 'drafter'}") if drafter else ()),
+               *(("--component", f"vision={checkpoint}") if pictures else ())) == 0
     shapes = [f"decode=1,{capacity}", f"prefill=64,{capacity}", "head=1",
-              *((f"verify=8,{capacity}", "head=8") if verify else ()),
+              *((f"verify=8,{capacity}", "head=8") if verify else ()), *(("vision.encode=72",) if pictures else ()),
               *((f"mtp.prefill=64,{capacity}", f"mtp.extend=8,{capacity}", f"mtp.draft=1,{capacity}", "mtp.head=1",
                  "mtp.head=8") if drafter else ())]
     assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s))) == 0
@@ -105,6 +108,13 @@ def gemma4(tmp_path_factory):
     model, _ = load_model(checkpoint)
     model.set_dtype(mx.float32)
     return path, work, model
+
+
+@pytest.fixture(scope="module")
+def pictured(tmp_path_factory):
+    """The tiny gemma4 checkpoint packaged with its picture encoder as a second component: the bundle, its workspace
+    and the checkpoint."""
+    return packaged(tmp_path_factory.mktemp("pictured"), write=gemma4_configs.write_pictures, pictures=True)
 
 
 @pytest.fixture(scope="module")
@@ -414,6 +424,72 @@ def test_a_prompts_placeholders_take_the_callers_rows_across_its_chunks():
     session.prefill([3, 4])
     np.testing.assert_array_equal(session.persistent["kv[0]"][0, 0, 0, 11:13], [3, 4])
     assert session.position == 13
+
+
+PICTURE_SIZES = ((24, 48), (50, 33), (12, 130))          # kept as it is, resized, and one cell high
+
+
+def picture_prompt(rows):
+    """A prompt of text around a picture's `rows` placeholder tokens."""
+    return [5, 6, 7, *[gemma4_configs.IMAGE_TOKEN] * rows, 8, 9, 10]
+
+
+def mlx_rows(checkpoint, attrs, picture):
+    """The rows MLX's picture encoder gives in float32, over what the interpreter's reference makes of the picture."""
+    table = mx.load(str(checkpoint / "model.safetensors"))[vision.POSITIONS].astype(mx.float32)
+    patches, rows, cos, sin, mask = interp.OPS["host.image_patches"]([np.array(table), picture],
+                                                                     {**attrs, "dtype": "fp32"})
+    encoder = vision.load(checkpoint)
+    encoder.set_dtype(mx.float32)
+    with mx.stream(mx.cpu):
+        out = encoder(*(mx.array(a) for a in (patches[0].transpose(1, 2, 0), rows[0].transpose(1, 2, 0),
+                                              cos.transpose(0, 3, 1, 2), sin.transpose(0, 3, 1, 2), mask)))
+        return np.array(out)[0, :int((mask == 0).sum()) // attrs["cell"] ** 2]
+
+
+def mlx_logits(checkpoint, prompt, rows):
+    """The last logits MLX's text model gives in float32 for `prompt`, `rows` in place of its placeholder tokens' own
+    embeddings and token 0's rows for each block."""
+    model, _ = load_model(checkpoint, strict=False)
+    model.set_dtype(mx.float32)
+    text, at = model.language_model, np.array(prompt) == gemma4_configs.IMAGE_TOKEN
+    ids = mx.array(np.where(at, 0, prompt))[None]
+    with mx.stream(mx.cpu):
+        embedded = np.array(text.model.embed_tokens(ids)[0])
+        embedded[at] = rows / text.model.embed_scale
+        return np.array(text(ids, input_embeddings=mx.array(embedded)[None]))[0, -1]
+
+
+@pytest.mark.parametrize("size", PICTURE_SIZES, ids=str)
+def test_a_pictures_rows_are_mlx_vlms_and_its_answer_mlxs(pictured, size):
+    """The bundle's encoder on Core ML's CPU gives mlx-vlm's rows for a picture within fp16's error, one for each cell
+    of nine patches; and a prompt that holds them prefills and decodes to the logits MLX's text model gives over the
+    same rows."""
+    from soliton_runtime.pictures import PictureEncoder
+
+    path, _, checkpoint = pictured
+    encoder, picture = PictureEncoder(path, units="cpu_only"), drawn(*size)
+    rows = encoder.encode(picture)
+    want = mlx_rows(checkpoint, encoder.host["attrs"], picture)
+    assert rows.shape == want.shape == (encoder.rows(*size), 256)
+    assert np.abs(rows - want).max() < 0.02 * np.abs(want).max()
+    prompt = picture_prompt(len(rows))
+    session = prototype.Session(prototype.Runtime(path, units="cpu_only"))
+    session.prefill(prompt[:-1], rows=rows)
+    logits = np.asarray(session.decode(prompt[-1])[0], np.float32).reshape(-1)
+    exact = mlx_logits(checkpoint, prompt, rows)
+    assert np.abs(logits - exact).max() < 0.05 * np.abs(exact).max()
+
+
+def test_an_encoder_has_no_sessions_and_a_bundle_without_one_no_pictures(pictured, gemma4):
+    from soliton_runtime.pictures import PictureEncoder
+
+    with pytest.raises(BundleError, match="is an encoder, which has no sessions"):
+        prototype.Runtime(pictured[0], component="vision")
+    with pytest.raises(BundleError, match="no picture encoder"):
+        PictureEncoder(gemma4[0])
+    with pytest.raises(ValueError, match=r"not \(4, 4\) of uint8"):
+        PictureEncoder(pictured[0], units="cpu_only").encode(np.zeros((4, 4), np.uint8))
 
 
 @pytest.mark.parametrize("shape, message", [((3, 2), "for 2 placeholder tokens of width 2"),

@@ -224,6 +224,9 @@ class Runtime:
     def __init__(self, path, units="cpu_and_ne", component="text"):
         self.bundle = Bundle(path)
         self.component = self.bundle.component(component)
+        if self.component.get("kind") == "encoder":
+            raise BundleError(f"component {component} of {path} is an encoder, which has no sessions (a picture's: "
+                              "soliton_runtime.pictures)")
         if problems := unsupported(self.component):
             raise BundleError(f"the prototype runtime cannot run {path}: {'; '.join(problems)}")
         self.functions = {f"{pathlib.PurePosixPath(f['package']).stem}.{f['name']}": f

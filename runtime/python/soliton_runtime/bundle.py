@@ -17,7 +17,8 @@ FORMAT, VERSION = "soliton-bundle", 1
 # The fields schema v1 defines for each step op, state kind and pipeline; any other makes the reader refuse the bundle.
 STEP_FIELDS = {op: frozenset({"op", "in", "out", "attrs"}) for op in (
     "host.kv_window", "host.row_mask", "host.conv_select", "host.decay_scale", "host.logits_merge", "host.sample")}
-STEP_FIELDS |= {"host.embedding_lookup": frozenset({"op", "table", "in", "out", "attrs"}),
+STEP_FIELDS |= {**dict.fromkeys(("host.embedding_lookup", "host.image_patches"),
+                                frozenset({"op", "table", "in", "out", "attrs"})),
                 "predict": frozenset({"op", "function", "in", "out", "repeat", "states"}),
                 "host.rope_tables": frozenset({"op", "partial_dims", "in", "out", "attrs"}),
                 "host.make_mask": frozenset({"op", "kind", "in", "out", "attrs"}),
@@ -125,7 +126,8 @@ def named_paths(manifest):
 
 
 def tables(component):
-    """The tables a component's `host.embedding_lookup` steps name, each once, in order. A step without one reads the
+    """The tables a component's `host.embedding_lookup` steps name, and the positions a `host.image_patches` step
+    reads, each once, in order. A lookup without one reads the
     pipeline's embedding; one that scales its rows or takes some of their columns names its table, so that a reader
     that knows neither refuses the step."""
     steps = (s for program in component.get("step_programs", {}).values() for s in program)
