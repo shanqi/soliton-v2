@@ -59,12 +59,13 @@ def bc_shape(shape, kind, form=ROWS):
 
 
 class Lowering:
-    def __init__(self, f, head_shards=1, tables=None):
+    def __init__(self, f, head_shards=1, tables=None, scaled=()):
         self.f, self.values = f, {v.id: v for v in f.values}
         self.ops, self.bc, self.pending, self.n = [], {}, set(), 0
         self.shards, self.logits = head_shards, {p.value for p in f.results if p.role == "logits"}
         self.tails = {op.results[0]: tail for op, tail in logits_of(Graph(f))} if head_shards > 1 else {}
         self.tables = tables or {}          # weight id: output channels per table of a palettized weight
+        self.scaled = scaled                # the palettized weights with a scale per output channel
         self.did_shard, self.done = False, set()         # done: ops lowered with the projection they follow
 
     # -- values and ops
@@ -107,14 +108,20 @@ class Lowering:
         return out.id
 
     def project(self, x, w, op):
-        """W·x for x (1, I, 1, S): a 1×1 conv over a dense weight, or the `exact` decomposition of an MLX affine one
-        (EXP-0006). With signed codes q' = q − 2^(bits − 1) and the I/G input groups g,
+        """W·x for x (1, I, 1, S): a 1×1 conv over a dense weight, or over the table entries of a palettized one with a
+        scale per output channel, whose rows are then multiplied by the scales (the Neural Engine runs a kernel of
+        scaled entries several times slower); or the `exact` decomposition of an MLX affine weight (EXP-0006). With
+        signed codes q' = q − 2^(bits − 1) and the I/G input groups g,
         W·x = Σ_g s_g·(q'_g·x_g) + Σ_g (b_g + 2^(bits − 1)·s_g)·Σ x_g: a grouped 1×1 conv whose per-output-channel
         scales are s, a sum over the groups, and a 1×1 conv of the group sums."""
         v = self.values[w]
         if v.dtype != "uint32":
             o, i = v.shape
-            return self.one("ne.conv1x1", [x, self.weight_as(w, (o, i, 1, 1))], {}, op)
+            if v.weight not in self.scaled:
+                return self.one("ne.conv1x1", [x, self.weight_as(w, (o, i, 1, 1))], {}, op)
+            y = self.one("ne.conv1x1", [x, self.weight_as(w, (o, i, 1, 1), palette=views.ENTRIES)], {}, op)
+            return self.one("ne.mul", [y, self.weight_as(w, (1, o, 1, 1), self.values[y].dtype,
+                                                         palette=views.SCALES)], {}, op)
         bits, g = op.attrs["bits"], op.attrs["group_size"]
         o, words = v.shape
         n, s = words * 32 // bits // g, self.values[x].shape[3]
@@ -442,7 +449,8 @@ def run(module, head_shards=1):
     logits in `head_shards` row shards."""
     references = {op.composite["reference"] for f in module.functions for op in f.ops if op.composite}
     tables = {w.id: lut[1] for w in module.weights if (lut := views.lut_encoding(w.target_encoding))}
-    out = consistent(module, [f if f.name in references else Lowering(f, head_shards, tables).run()
+    scaled = {w.id for w in module.weights if views.lut_scaled(w.target_encoding)}
+    out = consistent(module, [f if f.name in references else Lowering(f, head_shards, tables, scaled).run()
                               for f in module.functions])
     out.stage = "lowered"
     return out

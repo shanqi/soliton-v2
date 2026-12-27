@@ -495,6 +495,8 @@ def test_the_bundles_mode_reads_the_lowerings_int8_selectors():
     assert bundle._mode([{"target_encoding": "fp16"}], {"mode": "fp16", "int8": ["lm_head"]}) == "fp16"  # none chosen
     assert bundle._mode([{"target_encoding": e} for e in ("fp16", "lut4-g32")], {"mode": "lut4-g32", "int8": []}) \
         == "lut4-g32"
+    for kinds in (("lut4-g16-pc",), ("fp16", "lut4-g16-pc"), ("fp16", "lut4-g16-pc", "int8-pc")):   # tables and scales
+        assert bundle._mode([{"target_encoding": e} for e in kinds], {"mode": "lut4-g16-pc", "int8": []}) == "mixed"
 
 
 @pytest.fixture(scope="module")

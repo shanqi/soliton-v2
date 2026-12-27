@@ -2,10 +2,11 @@
 qwen3_5 blocks' patterns raised into the semantic ops they stand for."""
 from collections import Counter
 
+import numpy as np
 import pytest
 from equivalence import ENTRIES, Builder, assert_equivalent
 
-from soliton import ir
+from soliton import interp, ir
 from soliton.lower import canonicalize, raising
 
 
@@ -94,6 +95,34 @@ def test_an_mlp_s_projections_must_be_one_module_s():
     assert [op.kind for op in same.ops] == ["soliton.glu_mlp"]
     mixed = raising.run(mlp(["layers.0.mlp", "layers.0.mlp", "layers.1.mlp"])).function("f")
     assert "soliton.glu_mlp" not in [op.kind for op in mixed.ops]
+
+
+def rows_projected(shape=(1, 5, 8), lead=None):
+    """A dense projection as MLX multiplies it: x's rows flattened into one matrix, then given their axes back."""
+    b = Builder()
+    x, w = b.value(shape), b.weight("layers.0.proj.weight", (6, 8))
+    flat = b.op("mlx.Flatten", x, start_axis=0, end_axis=len(shape) - 2)
+    y = b.op("mlx.Matmul", flat, b.op("mlx.Transpose", w, axes=[1, 0], params=["layers.0.proj.weight"]))
+    return b.module([x], [b.op("mlx.Unflatten", y, axis=0, shape=list(lead or shape[:-1]))])
+
+
+@pytest.mark.parametrize("module, raised", [
+    (rows_projected(), True), (rows_projected((2, 3, 8)), True), (rows_projected((1, 2, 3, 8)), True),
+    (rows_projected((2, 3, 8), lead=(3, 2)), False),                  # the rows in other axes than they came in
+], ids=["a batch of one", "two", "four axes", "regrouped"])
+def test_a_projection_of_flattened_rows_is_one_of_the_rows(module, raised):
+    before, after = module.function("f"), raising.run(module).function("f")
+    linear = [op for op in after.ops if op.kind == "soliton.linear"]
+    assert len(linear) == 1 and ([op.kind for op in after.ops] == ["soliton.linear"]) == raised
+    if raised:
+        assert linear[0].operands[0] == after.args[0].value
+        assert linear[0].provenance["params"] == ["layers.0.proj.weight"]
+    rng = np.random.default_rng(0)
+    given = {before.args[0].value: rng.standard_normal(before.value_map()[before.args[0].value].shape, np.float32)}
+    weights = {w.id: rng.standard_normal(w.shape, np.float32) for w in module.weights}
+    a, b = (interp.run(m, "f", given, weights) for m in (module, raising.run(module)))
+    want = a[before.results[0].value]                                 # the sums' order, so their last bit, may differ
+    np.testing.assert_allclose(b[after.results[0].value], want, rtol=0, atol=1e-6 * float(np.abs(want).max()))
 
 
 def fallback(expand=True, mask_dtype="fp32"):

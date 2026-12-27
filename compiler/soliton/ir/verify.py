@@ -7,7 +7,7 @@ import numpy as np
 
 from .module import DEVICES, DTYPES, ENTRIES, NAMESPACES, STAGES, STATE_KINDS
 from .typerules import TypeRuleError, infer, matches
-from .views import SCALED, lut_encoding
+from .views import SCALED, SCALES, lut_encoding, lut_scaled
 
 NE_VALUES = frozenset({"fp16"})
 NE_MAX_RANK = 5
@@ -224,6 +224,15 @@ def _view_problem(v, ref):
         stored[0] = hi - lo
     affine = fmt.get("kind") == "affine"
     coded = lut or ref.target_encoding == SCALED            # read whole as compressed data in the stored layout
+    part = v.const.get("palette")
+    if part and not lut_scaled(ref.target_encoding):
+        return f"reads the {part} of {ref.id}, which is encoded {ref.target_encoding}"
+    if part == SCALES:
+        if v.dtype not in ("fp16", "bf16", "fp32"):
+            return f"is declared {v.dtype}; {ref.id}'s scales are float"
+        if [d for d in v.shape if d != 1] != [d for d in stored[:1] if d != 1]:
+            return f"is declared {list(v.shape)}, which no unit axes make of {ref.id}'s {stored[0]} scales"
+        return None
     if coded and "exact" in v.const:
         return f"is an exact {v.const['exact']} view of {ref.id}, which is encoded {ref.target_encoding}"
     if coded:

@@ -48,7 +48,7 @@ def traced_work(tmp_path_factory):
     return work
 
 
-@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32", "int8-pc"])
+@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32", "lut4-g16-pc", "int8-pc"])
 def test_lower_writes_a_verified_program_per_traced_module(traced_work, mode, capsys):
     assert run("lower", traced_work, "--mode", mode, "--head-shards", "4") == 0
     out = capsys.readouterr().out
@@ -68,7 +68,9 @@ def test_lower_writes_a_verified_program_per_traced_module(traced_work, mode, ca
     decode = ir.loads((lowered / "decode@S1,T128.ir.json").read_text())
     kinds = Counter(op.kind for f in decode.functions[1:] for op in f.ops)
     assert ("ne.grouped_conv1x1" in kinds) == (mode == "exact")
-    assert any(v.dtype == "uint4" for f in decode.functions[1:] for v in f.values) == (mode == "lut4-g32")
+    assert any(v.dtype == "uint4" for f in decode.functions[1:] for v in f.values) == mode.startswith("lut4")
+    assert any((v.const or {}).get("palette") == "scales" for f in decode.functions[1:] for v in f.values) == \
+        (mode == "lut4-g16-pc")
     assert any(v.dtype == "int8" and "exact" not in v.const for f in decode.functions[1:] for v in f.values
                if v.weight is not None) == (mode == "int8-pc")
     assert sorted(p.name for p in traced_work.iterdir()) == ["authored", "lowered", "traced"]

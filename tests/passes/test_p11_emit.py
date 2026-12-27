@@ -39,7 +39,7 @@ def calls(module, weights, rng):
                                                                       op.operands, strict=True)}) for op in predicts]
 
 
-@pytest.mark.parametrize("mode", ["fp16", "exact", "lut4-g32", "int8-pc"])
+@pytest.mark.parametrize("mode", ["fp16", "exact", "lut4-g32", "lut4-g16-pc", "int8-pc"])
 @pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/deep", "prefill/mixed", "head/mixed",
                                    "decode/gdn", "prefill/hd256", "prefill/bf16", "decode/hd256", "head/bf16",
                                    "prefill/deep", "decode/mixed", "mtp.extend", "mtp.draft", "mtp.head"])
@@ -140,6 +140,25 @@ def test_a_palettized_kernel_computes_on_the_cpu_in_fp16_as_its_tables_say(rows)
     got = coreml.convert(program, "fp16").predict({"hidden": x})["hidden_out"]
     want = data.dense() @ x[0, :, 0, :].astype(np.float32)
     np.testing.assert_allclose(got[0, :, 0, :], want, rtol=0, atol=5e-3 * np.abs(want).max())
+
+
+def test_a_lookup_of_entries_times_scales_is_refused():
+    """A palettized weight with a scale per row has no single lookup: the emitter takes its `entries` view alone, so
+    that no program can leave the scales out."""
+    data = views.Palettized(np.zeros((64, 8), np.uint8), np.ones((4, 16), np.float32), np.ones(64, np.float32))
+    for const, refused in (({"weight": "w"}, True), ({"weight": "w", "palette": "entries"}, False)):
+        values = [ir.Value("x", (1, 8, 1, 1), "fp16", "bc1s"),
+                  ir.Value("w", (64, 8, 1, 1), "uint4", "bc1s", const=const),
+                  ir.Value("y", (1, 64, 1, 1), "fp16", "bc1s")]
+        f = ir.Function("f", "block", [ir.Port("x", "hidden")], [ir.Port("y", "hidden_out")], [], values,
+                        [ir.Op("op0", "ne.conv1x1", ["x", "w"], ["y"])])
+        module = ir.Module("lowered", {}, [f], [ir.WeightRef("w", "w", (64, 8), {"kind": "fp32"}, "lut4-g16-pc",
+                                                             "sha256:" + "0" * 64)])
+        if refused:
+            with pytest.raises(views.ViewError, match="times their rows' scales, which no lookup makes"):
+                coreml.emit(module, "f", {"w": data})
+        else:
+            coreml.emit(module, "f", {"w": data})
 
 
 @pytest.mark.parametrize("S", [1, 4, 64])

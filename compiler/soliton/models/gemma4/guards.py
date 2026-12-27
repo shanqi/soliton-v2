@@ -12,6 +12,8 @@ from mlx_lm.models import gemma4, gemma4_text
 from soliton.authoring import ConfigKeys, Guard
 from soliton.models import loading
 
+from .limits import LIMITS, split
+
 FAMILY_MODULE = "gemma4"
 KINDS = {"sliding_attention": "sliding", "full_attention": "full"}
 ROPE_TYPES = {"sliding_attention": ("default", "linear"), "full_attention": ("default", "linear", "proportional")}
@@ -192,6 +194,20 @@ def tied(config, checkpoint):
     return f"the checkpoint holds an LM head of its own ({heads[0]}) beside tied embeddings" if heads else None
 
 
+def limits(config, checkpoint):
+    """A projection is clipped on both sides of its input and of its output, each limit one value, or not at all."""
+    found = {}
+    for name, (_, shape) in checkpoint.tensors.items():
+        if parts := split(name):
+            found.setdefault(parts[0], {})[parts[1]] = tuple(shape)
+    for path, shapes in sorted(found.items()):
+        if missing := [limit for limit in LIMITS if limit not in shapes]:
+            return f"{path} has {', '.join(sorted(shapes))} and no {', '.join(missing)}"
+        if wrong := [limit for limit in LIMITS if shapes[limit] != (1,)]:
+            return f"{path}.{wrong[0]} has shape {list(shapes[wrong[0]])}, not [1]"
+    return None
+
+
 def components(config, checkpoint):
     unknown = sorted(k for k in config if k.endswith("_config") and k not in COMPONENT_KEYS + SETTINGS_KEYS)
     if unknown:
@@ -215,5 +231,5 @@ GUARDS = [Guard("resolves-to-gemma4", resolves), Guard("layer-types-known", laye
           Guard("hidden-activation-gelu", hidden_activation), Guard("causal-attention", causal),
           Guard("no-attention-bias", attention_bias), Guard("dense-mlp", dense), Guard("one-kv-head-count", kv_heads),
           Guard("rope-supported", rope), Guard("quantization-understood", quantization),
-          Guard("tied-embeddings", tied), Guard("components-match-config", components),
-          Guard("outer-copies-agree", outer_copies)]
+          Guard("projection-limits-whole", limits), Guard("tied-embeddings", tied),
+          Guard("components-match-config", components), Guard("outer-copies-agree", outer_copies)]

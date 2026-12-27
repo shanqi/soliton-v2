@@ -358,6 +358,15 @@ def model_weights(model, module):
     return out
 
 
+def loaded(directory, family):
+    """mlx-lm's model of the checkpoint in `directory`, its weights not read yet, as the family prepares it."""
+    model = load_model(directory, lazy=True)[0]
+    if family.prepare is None:
+        return model
+    files = sorted(pathlib.Path(directory).glob("model*.safetensors"))
+    return family.prepare(model, {name: a for f in files for name, a in mx.load(str(f)).items()})
+
+
 def weight_store(directory, spec, components):
     """The store of the main checkpoint in `directory`, holding each component checkpoint's tensors under the
     component's prefix (`mtp.`), each in the quantization its spec records."""
@@ -393,7 +402,7 @@ def trace(directory, work, shapes=None, device="gpu", check=True, log=print, com
         raise ValueError("give the shapes or the buckets to trace at, not both")
     shapes = list(shapes) if shapes else shapes_of(spec, buckets)
     check_shapes(spec, shapes)
-    main = load_model(directory, lazy=True)[0]
+    main = loaded(directory, family)
     models = {COMPONENT: main, **{name: plan_of(family, name).load_model(d, main) for name, d in components.items()}}
     weights = Weights(weight_store(directory, spec, components))
     out, partial = work / "traced", work / "traced.partial"

@@ -17,7 +17,7 @@ BUDGET = 2e-2      # of each output's largest value, the end-to-end test's fp16 
                    # prefill; decode 6.5e-3, the head shards 4.3e-3)
 
 
-@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32", "int8-pc"])
+@pytest.mark.parametrize("mode", ["exact", "fp16", "lut4-g32", "lut4-g16-pc", "int8-pc"])
 @pytest.mark.parametrize("entry", ["decode", "prefill", "head", "decode/gdn", "prefill/gdn", "decode/hd256",
                                    "prefill/hd256", "prefill/bf16", "decode/deep", "prefill/mixed", "head/mixed",
                                    "mtp.extend", "mtp.draft", "decode/ratio2", "prefill/ratio2"])
@@ -47,8 +47,8 @@ def runs_in_fp16_as_declared(traced, entry, mode, int8=(), variant=None):
         assert mil_ops(model).count("constexpr_lut_to_dense") == palettized, name
         if mode == "exact" and not int8:
             assert codes > 0, name
-        if mode == "lut4-g32" and not int8:
-            assert palettized > 0, name
+        if mode.startswith("lut4") and not int8:            # lut4-g16-pc scales an 8-bit weight per row
+            assert palettized + (scaled if mode.endswith("-pc") else 0) > 0, name
         if mode == "int8-pc" or int8:
             assert scaled > 0, name
         held = {s.name for s in model.get_spec().description.state}

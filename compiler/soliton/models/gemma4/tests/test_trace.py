@@ -20,9 +20,18 @@ from mlx_lm.utils import load_model
 from soliton import authoring, interp, ir
 from soliton.models.gemma4 import FAMILY
 from soliton.models.gemma4 import trace as plan
+from soliton.models.gemma4.limits import LIMITS
 from soliton.trace import ScheduleError, replay
 from soliton.trace.capture import run
-from soliton.trace.stage import Weights, model_weights, replay_inputs, trace_head, trace_stack, trace_whole
+from soliton.trace.stage import (
+    Weights,
+    loaded,
+    model_weights,
+    replay_inputs,
+    trace_head,
+    trace_stack,
+    trace_whole,
+)
 
 from .configs import tiny as tiny_config
 from .configs import write_tiny
@@ -48,12 +57,13 @@ _TINY, _TRACED = {}, {}
 
 @pytest.fixture(scope="module")
 def tiny(tmp_path_factory):
-    def get(dtype="fp32", quantized=True, **text):
-        key = (dtype, quantized, tuple(text.items()))
+    def get(dtype="fp32", quantized=True, limits=False, **text):
+        key = (dtype, quantized, limits, tuple(text.items()))
         if key not in _TINY:
             d = write_tiny(tmp_path_factory.mktemp(f"tiny-{dtype}"),
-                           {"fp32": mx.float32, "bf16": mx.bfloat16}[dtype], quantized, **text)
-            model = load_model(d, lazy=True)[0]
+                           {"fp32": mx.float32, "bf16": mx.bfloat16}[dtype], quantized, limits=limits,
+                           **text)
+            model = loaded(d, FAMILY)
             _TINY[key] = Tiny(authoring.author(d), model, ir.WeightStore(d), plan.types(model))
         return _TINY[key]
     return get
@@ -86,7 +96,8 @@ def same(got, expected):
     ("fp32", True, 1, {}, "fused"), ("fp32", True, PREFILL, {}, "fused"), ("bf16", True, 1, {}, "fused"),
     ("bf16", True, PREFILL, {}, "fused"), ("bf16", True, WINDOW - 4, {}, "fused"),
     ("bf16", True, PREFILL, WIDE, "decomposed"), ("bf16", True, 1, WIDE, "both"),
-    ("bf16", False, 1, {}, "fused"),
+    ("bf16", True, 1, {"limits": True}, "fused"), ("bf16", True, PREFILL, {"limits": True, **WIDE}, "decomposed"),
+    ("bf16", False, 1, {"limits": True}, "fused"), ("bf16", False, 1, {}, "fused"),
     ("bf16", False, PREFILL, WIDE, "decomposed")])
 def test_every_block_replays_against_mlx_bit_for_bit(tiny, dtype, quantized, S, text, attention):
     """Each block's own trace and its template's function run as that block's instance, against the block's MLX run on
@@ -123,10 +134,10 @@ def test_the_head_replays_against_mlx_bit_for_bit(tiny):
     assert mx.abs(expected).max().item() < 30                      # the soft cap
 
 
-@pytest.mark.parametrize("S", [1, PREFILL])
-def test_the_interpreter_runs_every_block_as_mlx_does(tiny, S):
+@pytest.mark.parametrize("S, limits", [(1, False), (PREFILL, False), (1, True)])
+def test_the_interpreter_runs_every_block_as_mlx_does(tiny, S, limits):
     """fp32 on the CPU (no TF32)."""
-    t = tiny("fp32")
+    t = tiny("fp32", limits=limits)
     module = traced(t, S)
     weights = t.store.bind(module)
     for block in plan.blocks(t.model):
@@ -153,6 +164,30 @@ def test_blocks_share_a_template_exactly_when_they_read_the_same_state(tiny):
                       "sliding_shared": ["kv_k[4]", "kv_v[4]"], "full_shared": ["kv_k[5]", "kv_v[5]"]}
     assert {(s.name, s.shape[3], s.window) for s in module.states if s.kind == "kv" and s.name.startswith("kv_k")} == {
         *((f"kv_k[{i}]", 64, WINDOW) for i in (0, 1, 3, 4)), *((f"kv_k[{i}]", 128, None) for i in (2, 5))}
+
+
+@pytest.mark.parametrize("quantized", [True, False])
+def test_limits_clip_each_projection_of_mlx_lm_s_model(tmp_path, quantized):
+    """The prepared model is mlx-lm's with every projection's input and output between the checkpoint's limits, each
+    projection its own, bit for bit; mlx-lm's loader leaves them out. A checkpoint without limits is left as it is."""
+    d = write_tiny(tmp_path, mx.bfloat16, quantized, limits=True)
+    stock, model = load_model(d, lazy=True)[0], loaded(d, FAMILY)
+    held = mx.load(str(d / "model.safetensors"))
+    ours, count = dict(model.named_modules()), 0
+    for path, layer in stock.named_modules():
+        if f"{path}.input_min" not in held:
+            assert type(ours[path]) is type(layer), path
+            continue
+        low, high, least, most = (held[f"{path}.{limit}"] for limit in LIMITS)
+        columns = ours[path].weight.shape[1] * (8 if quantized else 1)
+        x = mx.random.normal((1, 3, columns), mx.bfloat16, key=mx.random.key(count))
+        want = mx.clip(layer(mx.clip(x, low, high)), least, most)
+        assert same(ours[path](x), want) and not mx.array_equal(want, layer(x)).item(), path
+        count += 1
+    assert count == sum(name.endswith(".input_min") for name in held) == 12 * 7 + 6 * 2
+    (tmp_path / "plain").mkdir()
+    plain = write_tiny(tmp_path / "plain", mx.bfloat16, quantized)
+    assert not [m for _, m in loaded(plain, FAMILY).named_modules() if type(m).__name__.startswith("Clipped")]
 
 
 # The template schedule, with the interpreter or with MLX.

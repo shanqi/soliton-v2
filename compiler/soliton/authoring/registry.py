@@ -53,7 +53,9 @@ class Family:
     `host_files(directory)` names the tokenizer and chat-template files (FileNotFoundError when one is missing);
     `tracing` is the package's trace plan (soliton.trace.TracePlan); `embedding` is the checkpoint parameter the
     runtime's embedding lookup reads, which a bundle carries as host data; `components` maps a name to each
-    ExtraComponent the family authors from a checkpoint of its own. The guards, overrides and composite markers are
+    ExtraComponent the family authors from a checkpoint of its own; `prepare(model, tensors)`, when the family has one,
+    returns mlx-lm's loaded model with what it leaves out of the checkpoint's tensors ({name: array}, not read yet) put
+    back. The guards, overrides and composite markers are
     the package's declarations."""
     name: str
     model_types: tuple
@@ -68,6 +70,7 @@ class Family:
     tracing: object | None = None
     embedding: str | None = None
     components: dict = field(default_factory=dict)
+    prepare: Callable | None = None
 
     def all_guards(self):
         return [*self.guards, keys_guard(self.config_levels)]

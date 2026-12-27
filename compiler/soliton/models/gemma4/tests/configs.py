@@ -5,6 +5,7 @@ one; and the real checkpoints' config.json files in configs/: unmodified copies 
 import copy
 import json
 import pathlib
+import random
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -44,13 +45,13 @@ def real(name):
 REAL = sorted(p.stem for p in CONFIGS.glob("*.json"))
 
 
-def write_tiny(directory, dtype=mx.float32, quantized=True, predicate=None, **text):
+def write_tiny(directory, dtype=mx.float32, quantized=True, predicate=None, limits=False, **text):
     """The tiny random model, quantized to 4 bits (or per `predicate`, nn.quantize's class predicate) or not, saved as
     mlx-lm saves a checkpoint (its parameter names, its config with `text` changed), with stand-in host files. Its
     norms and layer scalars are random too, around 1, so that none can be left out unseen; those of a block's queries
     and keys around D^(−1/4) for head dimension D, since attention here has no 1/√D of its own: around 1, the scores
-    of random rows would be tens apart, and the model a switch that no two arithmetics flip alike. Returns the
-    directory."""
+    of random rows would be tens apart, and the model a switch that no two arithmetics flip alike. With `limits`, every
+    projection of every block has its own, tight enough to clip some of what passes. Returns the directory."""
     config = tiny()
     config["text_config"].update(text)
     config["vocab_size"] = config["text_config"]["vocab_size"]
@@ -70,7 +71,14 @@ def write_tiny(directory, dtype=mx.float32, quantized=True, predicate=None, **te
     if dtype != mx.float32:
         model.set_dtype(dtype)
     directory = pathlib.Path(directory)
-    mx.save_safetensors(str(directory / "model.safetensors"), dict(tree_flatten(model.parameters())))
+    tensors = dict(tree_flatten(model.parameters()))
+    if limits:
+        bound = random.Random(0)
+        for path, _ in model.named_modules():
+            if path.endswith(("_proj", "_gate", "per_layer_projection")) and ".layers." in path:
+                tensors |= {f"{path}.{side}_{end}": mx.array([sign * bound.uniform(0.5, 1.5)], dtype)
+                            for side in ("input", "output") for end, sign in (("min", -1), ("max", 1))}
+    mx.save_safetensors(str(directory / "model.safetensors"), tensors)
     (directory / "config.json").write_text(json.dumps(config))
     for name in ("tokenizer.json", "tokenizer_config.json"):
         (directory / name).write_text("{}")

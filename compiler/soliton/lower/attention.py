@@ -5,6 +5,8 @@ host-owned (1, kvh·hd, 1, T) input read in place, as the Neural Engine wants it
 
 - scores over [cache (T) ; new keys (S)], grouped by KV head as (1, kvh, keys, rep·S) so the cache needs no copy;
 - the mask (1, T + S, 1, S) at −40000 built by `host.make_mask(offset[, length])`, softmax over the keys;
+  (with one KV head and a prompt chunk of WIDE rows or more, over the cache and the new keys joined, which every query
+  head reads as they are: (1, H, keys, S), faster there and slower for a few rows);
 - the output regrouped into heads (1, H, hd, S) and, through the traced transpose and reshape, rows (1, H·hd, 1, S);
 - the new K and V (1, kvh·hd, 1, S) written by `host.kv_store`, which skips padded columns, as the next cache.
 
@@ -27,6 +29,7 @@ from soliton import ir
 from .rewrite import Graph, consistent, restated, stamp, substitute
 
 PASS = "P7"
+WIDE = 16                                            # the rows from which one KV head is broadcast over the queries
 NEW_ROWS = frozenset({"kv_k_new", "kv_v_new"})       # the rows another block adds to the cache this one reads
 
 
@@ -126,26 +129,9 @@ class Attention:
             t = window
         _, heads, _, s = self.values[q].shape
         rep, dtype = heads // kvh, self.values[q].dtype
-        grouped = self.one("ne.reshape", [q], {"shape": [kvh, rep, hd, s]}, origin, "bc1s_heads")
-        grouped = self.one("ne.transpose", [grouped], {"perm": [0, 2, 1, 3]}, origin, "bc1s_heads")
-        grouped = self.one("ne.reshape", [grouped], {"shape": [1, kvh, hd, rep * s]}, origin, "bc1s_heads")
-        grouped = self.one("ne.mul", [grouped, self.const(att.attrs["scale"], origin)], {}, origin,
-                           "bc1s_heads")
-        k_cache = self.one("ne.reshape", [kc], {"shape": [1, kvh, hd, t]}, origin, "bc1s_heads")
-        v_cache = self.one("ne.reshape", [vc], {"shape": [1, kvh, hd, t]}, origin, "bc1s_heads")
-        scores = self.one("ne.concat", [self.one("ne.matmul", [k_cache, grouped], {"transpose_x": True}, origin),
-                                        self.one("ne.matmul", [k_new, grouped], {"transpose_x": True}, origin)],
-                          {"axis": 2}, origin)
-        masked = self.mask(position, lengths, t, s, rep, dtype, origin, window)
-        p = self.one("ne.softmax", [self.one("ne.add", [scores, masked], {}, origin)], {"axis": 2}, origin)
-        width = rep * s
-        old = self.one("ne.slice", [p], {"begin": [0, 0, 0, 0], "end": [1, kvh, t, width]}, origin)
-        new = self.one("ne.slice", [p], {"begin": [0, 0, t, 0], "end": [1, kvh, t + s, width]}, origin)
-        out = self.one("ne.add", [self.one("ne.matmul", [v_cache, old], {}, origin),
-                                  self.one("ne.matmul", [v_new, new], {}, origin)], {}, origin)
-        out = self.one("ne.reshape", [out], {"shape": [kvh, hd, rep, s]}, origin, "bc1s_heads")
-        out = self.one("ne.transpose", [out], {"perm": [0, 2, 1, 3]}, origin, "bc1s_heads")
-        heads_out = self.one("ne.reshape", [out], {"shape": [1, heads, hd, s]}, origin, "bc1s_heads")
+        attend = self.broadcast if kvh == 1 and rep > 1 and s >= WIDE else self.grouped
+        built = self.mask_of(position, lengths, t, s, dtype, origin, window)
+        heads_out = attend(att, q, (kc, vc), (k_new, v_new), built)
         self.ops.append(stamp(ir.Op(f"{att.id}.std", "ne.transpose", [heads_out], att.results, {"perm": [0, 1, 3, 2]},
                                     {"params": [], "passes": []}), PASS))
         for write, cache, new_rows in stores:
@@ -155,12 +141,54 @@ class Attention:
         self.dropped.add(mask)
         return True
 
-    def mask(self, position, lengths, t, s, rep, dtype, origin, window):
+    def grouped(self, origin, q, caches, new, mask):
+        """The heads' outputs (1, H, hd, S) with the queries of each KV head's heads side by side: (1, kvh, hd,
+        rep·S), whose scores over the cache and over the new keys are made apart, so the cache needs no copy."""
+        (_, heads, hd, s), (_, columns, _, t) = self.values[q].shape, self.values[caches[0]].shape
+        kvh = columns // hd
+        rep = heads // kvh
+        grouped = self.one("ne.reshape", [q], {"shape": [kvh, rep, hd, s]}, origin, "bc1s_heads")
+        grouped = self.one("ne.transpose", [grouped], {"perm": [0, 2, 1, 3]}, origin, "bc1s_heads")
+        grouped = self.one("ne.reshape", [grouped], {"shape": [1, kvh, hd, rep * s]}, origin, "bc1s_heads")
+        grouped = self.one("ne.mul", [grouped, self.const(origin.attrs["scale"], origin)], {}, origin,
+                           "bc1s_heads")
+        k_cache, v_cache = (self.one("ne.reshape", [c], {"shape": [1, kvh, hd, t]}, origin, "bc1s_heads")
+                            for c in caches)
+        k_new, v_new = new
+        scores = self.one("ne.concat", [self.one("ne.matmul", [k_cache, grouped], {"transpose_x": True}, origin),
+                                        self.one("ne.matmul", [k_new, grouped], {"transpose_x": True}, origin)],
+                          {"axis": 2}, origin)
+        if rep > 1:
+            mask = self.one("ne.concat", [mask] * rep, {"axis": 3}, origin)
+        p = self.one("ne.softmax", [self.one("ne.add", [scores, mask], {}, origin)], {"axis": 2}, origin)
+        width = rep * s
+        old = self.one("ne.slice", [p], {"begin": [0, 0, 0, 0], "end": [1, kvh, t, width]}, origin)
+        new = self.one("ne.slice", [p], {"begin": [0, 0, t, 0], "end": [1, kvh, t + s, width]}, origin)
+        out = self.one("ne.add", [self.one("ne.matmul", [v_cache, old], {}, origin),
+                                  self.one("ne.matmul", [v_new, new], {}, origin)], {}, origin)
+        out = self.one("ne.reshape", [out], {"shape": [kvh, hd, rep, s]}, origin, "bc1s_heads")
+        out = self.one("ne.transpose", [out], {"perm": [0, 2, 1, 3]}, origin, "bc1s_heads")
+        return self.one("ne.reshape", [out], {"shape": [1, heads, hd, s]}, origin, "bc1s_heads")
+
+    def broadcast(self, origin, q, caches, new, mask):
+        """The heads' outputs (1, H, hd, S) with one KV head, whose keys and values, the new ones after the cache's,
+        every query head reads by broadcasting: (1, 1, hd, T + S). They are joined as (1, hd, 1, ·) columns: the
+        Neural Engine's compiler refuses the graph that joins them as heads."""
+        (_, _, hd, s), (_, _, _, t) = self.values[q].shape, self.values[caches[0]].shape
+        joined = [self.one("ne.concat", [c, self.one("ne.reshape", [n], {"shape": [1, hd, 1, s]}, origin)],
+                           {"axis": 3}, origin) for c, n in zip(caches, new, strict=True)]
+        keys, held = (self.one("ne.reshape", [c], {"shape": [1, 1, hd, t + s]}, origin, "bc1s_heads") for c in joined)
+        scaled = self.one("ne.mul", [q, self.const(origin.attrs["scale"], origin)], {}, origin, "bc1s_heads")
+        scores = self.one("ne.matmul", [keys, scaled], {"transpose_x": True}, origin)
+        p = self.one("ne.softmax", [self.one("ne.add", [scores, mask], {}, origin)], {"axis": 2}, origin)
+        return self.one("ne.matmul", [held, p], {}, origin, "bc1s_heads")
+
+    def mask_of(self, position, lengths, t, s, dtype, origin, window):
+        """The mask the host makes, over the cache's columns and the new ones: (1, 1, T + S, S)."""
         attrs = {"capacity": t, "chunk": s, "pattern": "readonly_io", "dtype": dtype,
                  **({} if window is None else {"window": window})}
         built = self.one("host.make_mask", [position, *([lengths] if lengths else [])], attrs, origin)
-        keys = self.one("ne.reshape", [built], {"shape": [1, 1, t + s, s]}, origin)
-        return keys if rep == 1 else self.one("ne.concat", [keys] * rep, {"axis": 3}, origin)
+        return self.one("ne.reshape", [built], {"shape": [1, 1, t + s, s]}, origin)
 
     def run(self):
         f = self.f

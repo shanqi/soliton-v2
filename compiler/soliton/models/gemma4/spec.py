@@ -14,6 +14,7 @@ from .host import EMBEDDING, LAYER_EMBEDDING
 
 BUCKETS = [8192]           # KV capacity T
 PREFILL = 64               # tokens per prefill chunk (ADR-020)
+VERIFY = 8                 # rows per verify call: the last accepted token and up to 7 drafts (ADR-029, ADR-042)
 
 
 def in_dtype_of(value, path, checkpoint):
@@ -45,7 +46,8 @@ def build_spec(config, checkpoint):
                      components=[Component("text", "decoder", "mlx_lm.models.gemma4_text", dims,
                                            {"pattern": kinds, "repeat": 1},
                                            [EntryPoint("decode", 1, list(BUCKETS)),
-                                            EntryPoint("prefill", PREFILL, list(BUCKETS)), EntryPoint("head", 1)],
+                                            EntryPoint("prefill", PREFILL, list(BUCKETS)),
+                                            EntryPoint("verify", VERIFY, list(BUCKETS)), EntryPoint("head", 1)],
                                            states)],
                      host_stages=list(HOST_STAGES), pipelines=[Pipeline("chat", "autoregressive", ["text"])],
                      host_tables=tables)

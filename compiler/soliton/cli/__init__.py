@@ -173,7 +173,8 @@ def add_lower(subparsers):
 
 def lower_options(p):
     """The options of the lowering that `soliton lower` and `soliton convert` share."""
-    p.add_argument("--mode", choices=["exact", "fp16", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc"], default="exact",
+    p.add_argument("--mode", choices=["exact", "fp16", "lut4-g8", "lut4-g16", "lut4-g32", "lut4-g16-pc", "int8-pc"],
+                   default="exact",
                    help="the fidelity mode of the weights (08-weights.md)")
     p.add_argument("--int8", action="append", choices=["lm_head"], metavar="WEIGHTS",
                    help="encode these weights int8-pc (symmetric int8, a scale per row) whatever the mode, which makes "

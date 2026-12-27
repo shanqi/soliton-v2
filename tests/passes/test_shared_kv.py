@@ -77,6 +77,18 @@ def test_every_kind_of_block_attends_as_traced(traced, variant, entry, position,
                                            err_msg=f"{t.name} {inst.name} {p.role}")
 
 
+@pytest.mark.parametrize("entry, broadcast", [("decode", False), ("verify", False), ("prefill", True)])
+def test_a_prompt_chunk_s_query_heads_read_the_one_kv_head_by_broadcasting(traced, entry, broadcast):
+    """From WIDE rows on the scores are (1, heads, keys, S), over the cache and the new keys joined; for fewer rows the
+    heads' queries stand side by side, (1, 1, keys, heads·S), and the cache is read as it is."""
+    after = attention.run(lowered(traced[f"{entry}/gemma4"][0], until=attention.run))
+    for f in after.functions:
+        values = f.value_map()
+        heads = {values[op.results[0]].shape[1] for op in f.ops if op.kind == "ne.softmax"}
+        S = next(values[p.value].shape[3] for p in f.args if p.role == "hidden")
+        assert (S >= attention.WIDE) == broadcast and heads == ({4} if broadcast else {1}), f.name
+
+
 def test_a_window_is_read_only_where_it_is_shorter_than_the_capacity(traced):
     """The device reads the window's 12 columns of a sliding cache and all 32 of a full one; the declared states keep
     every column. A window as long as the capacity takes the plain form."""

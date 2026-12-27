@@ -391,11 +391,13 @@ def _footprint(modules, embedding_bytes, weights_bytes):
 def _mode(encodings, lowering=None):
     """The bundle's fidelity mode from its weights' target encodings: the one encoding besides `fp16` its weights take
     (`exact`, a palettized encoding or `int8-pc`), `fp16` when every weight is; `mixed` when they take more than one
-    besides `fp16` (a lut4-g32 model with an int8-pc head, say), or when the lowering (functions.json's `fidelity`
+    besides `fp16` (a lut4-g32 model with an int8-pc head, say), or tables with a scale per output channel
+    (`lut4-g16-pc`, two encodings in one), or when the lowering (functions.json's `fidelity`
     record) made weights int8-pc by its int8 selectors in another mode: an fp16 model with an int8-pc head has the
     encodings of an int8-pc one, whose small projections stay fp16 too."""
     kinds = {e["target_encoding"] for e in encodings} - {"fp16"}
-    if lowering and lowering.get("int8") and lowering.get("mode") != "int8-pc" and "int8-pc" in kinds:
+    if any(ir.views.lut_scaled(k) for k in kinds) or \
+            lowering and lowering.get("int8") and lowering.get("mode") != "int8-pc" and "int8-pc" in kinds:
         return "mixed"
     return "fp16" if not kinds else kinds.pop() if len(kinds) == 1 else "mixed"
 

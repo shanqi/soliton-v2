@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from soliton import interp
-from soliton.lower import PIPELINE, linear_attention, partition, stage
+from soliton.lower import PIPELINE, linear_attention, partition, raising, stage
 from soliton.lower import weights as P5
 
 
@@ -114,9 +114,12 @@ def through_the_programs(traced, variant, n, mode, rounding, budget, decay="plai
         assert err <= budget, f"step {i}: {err:.2e}"
 
 
-def test_ops_the_passes_leave_are_refused_with_the_parameters_they_read(traced):
-    """An unquantized LM head traces as Flatten, a rank-2 linear and Unflatten, which P6 does not lower yet: refused
-    before partitioning, naming the parameter, rather than with a partition or verifier message."""
+def test_ops_the_passes_leave_are_refused_with_the_parameters_they_read(traced, monkeypatch):
+    """An unquantized LM head traces as Flatten, a rank-2 linear and Unflatten. Without the rule that raises them to
+    one projection, P6 leaves them: refused before partitioning, naming the parameter, rather than with a partition or
+    verifier message. With it the head lowers."""
+    assert stage.lower_module(traced["head/densehead"][0], "fp16").stage == "lowered"
+    monkeypatch.setattr(raising, "ROWS", [])
     with pytest.raises(ValueError, match=r"passes left ops no device runs: .*soliton.linear .*lm_head.weight"):
         stage.lower_module(traced["head/densehead"][0], "fp16")
 

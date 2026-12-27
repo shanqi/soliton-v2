@@ -9,13 +9,17 @@ row r's group-g codes, scaled per output channel by s[r, g], and `bias` the (O, 
 b[r, g] + 2^(bits − 1)·s[r, g] for the group sums. A weight encoded `lut<b>-g<N>` is bound as Palettized data, which a
 `uint<b>` constant reads whole, in its declared shape: each index stands for its row's table entry. A weight encoded
 `int8-pc` is bound as Scaled data, which an `int8` constant reads whole, in its declared shape: each code stands for
-itself times its row's scale."""
+itself times its row's scale. A weight encoded `lut<b>-g<N>-pc` is Palettized data with a scale per row: its `uint<b>`
+constant stands for the entries times their rows' scales, and the two `palette` views for its parts: `entries` (the
+table entries alone, `uint<b>`) and `scales` (the rows' scales, which multiply what a projection makes of the
+entries)."""
 import dataclasses
 import re
 
 import numpy as np
 
-LUT = re.compile(r"lut(\d)-g(\d+)")
+LUT = re.compile(r"lut(\d)-g(\d+)(-pc)?")
+ENTRIES, SCALES = "entries", "scales"       # the `palette` views
 SCALED = "int8-pc"          # the target encoding whose constants are int8 codes with one scale per row
 
 
@@ -26,18 +30,25 @@ class ViewError(ValueError):
 @dataclasses.dataclass(frozen=True, eq=False)
 class Palettized:
     """A palettized weight's data (08-weights.md, `lut4-gN`): `indices` (O, I) uint8 into one table per `rows` output
-    channels, `tables` (O / rows, 2^bits) float32 holding fp16 values."""
+    channels, `tables` (O / rows, 2^bits) float32 holding fp16 values; and, of a `lut4-gN-pc` one, `scales` (O,)
+    float32 holding fp16 values, which row r's entries are multiplied by."""
     indices: np.ndarray
     tables: np.ndarray
+    scales: np.ndarray | None = None
 
     @property
     def rows(self):
         return self.indices.shape[0] // self.tables.shape[0]
 
-    def dense(self):
-        """The float32 (O, I) matrix it stands for."""
+    def entries(self):
+        """The float32 (O, I) matrix of its rows' table entries, before their scales."""
         table = np.repeat(np.asarray(self.tables, np.float32), self.rows, 0)
         return np.take_along_axis(table, np.asarray(self.indices, np.int64), 1)
+
+    def dense(self):
+        """The float32 (O, I) matrix it stands for."""
+        entries = self.entries()
+        return entries if self.scales is None else entries * np.asarray(self.scales, np.float32)[:, None]
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -58,6 +69,12 @@ def lut_encoding(target):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
+def lut_scaled(target):
+    """Whether a target encoding is a palettized one with a scale per output channel, such as `lut4-g16-pc`."""
+    m = LUT.fullmatch(target or "")
+    return bool(m and m.group(3))
+
+
 def unpack(codes, bits):
     """MLX's packed codes (O, W) uint32, least significant bits first, as (O, W · 32 / bits) integers."""
     per_word = 32 // bits
@@ -76,7 +93,8 @@ def stored(value, data):
         if lo % data.rows or hi % data.rows:
             raise ViewError(f"constant {value.id} takes rows [{lo}, {hi}) of {value.weight}, which has a table per "
                             f"{data.rows} rows")
-        return Palettized(data.indices[lo:hi], data.tables[lo // data.rows:hi // data.rows])
+        return Palettized(data.indices[lo:hi], data.tables[lo // data.rows:hi // data.rows],
+                          None if data.scales is None else data.scales[lo:hi])
     if isinstance(data, Scaled):
         return Scaled(data.codes[lo:hi], data.scales[lo:hi])
     return tuple(np.asarray(d)[lo:hi] for d in data) if isinstance(data, tuple) else np.asarray(data)[lo:hi]
@@ -98,8 +116,13 @@ def _codes(value, data, fmt):
 
 def palettized(value, data):
     """A palettized constant as constexpr_lut_to_dense takes it: (indices uint8 in the declared shape, the tables
-    (O / rows, 1, …, 1, 2^bits, 1) float32: one table per `rows` along the first axis, spanning every other)."""
-    return _palette(value, stored(value, data))
+    (O / rows, 1, …, 1, 2^bits, 1) float32: one table per `rows` along the first axis, spanning every other). Of a
+    weight with a scale per row only the `entries` view is one."""
+    data = stored(value, data)
+    if isinstance(data, Palettized) and data.scales is not None and value.const.get("palette") != ENTRIES:
+        raise ViewError(f"constant {value.id} reads {value.weight}'s entries times their rows' scales, which no lookup "
+                        "makes; its entries view alone is one")
+    return _palette(value, data)
 
 
 def _palette(value, data):
@@ -139,8 +162,8 @@ def _scale(value, data):
 
 def dense(value, data, fmt):
     """The constant's data as a float32 array in its declared shape: a dense weight's views, an `exact` part decoded
-    (the codes times their scales), a palettized weight's table entries, or a scaled weight's codes times their
-    rows' scales."""
+    (the codes times their scales), a palettized weight's table entries (times their rows' scales when it has them) or
+    a `palette` part of it, or a scaled weight's codes times their rows' scales."""
     data = stored(value, data)
     view = value.const.get("exact")
     if view == "codes":
@@ -150,8 +173,17 @@ def dense(value, data, fmt):
         _, scales, biases = _affine(value, data, fmt)
         o, ng = scales.shape
         return (biases + float(2 ** (fmt["bits"] - 1)) * scales).reshape(o, ng, 1, 1)
+    part = value.const.get("palette")
+    if part and (not isinstance(data, Palettized) or data.scales is None):
+        raise ViewError(f"constant {value.id} reads the {part} of {value.weight}, which is not bound palettized with "
+                        "a scale per row")
+    if part == SCALES:
+        if [d for d in value.shape if d != 1] != [d for d in data.scales.shape if d != 1]:
+            raise ViewError(f"constant {value.id} is declared {list(value.shape)}, which no unit axes make of "
+                            f"{value.weight}'s {data.scales.shape[0]} scales")
+        return np.asarray(data.scales, np.float32).reshape(value.shape)
     if isinstance(data, Palettized):
-        return data.dense().reshape(_palette(value, data)[0].shape)
+        return (data.entries() if part == ENTRIES else data.dense()).reshape(_palette(value, data)[0].shape)
     if isinstance(data, Scaled):
         codes, scales = _scale(value, data)
         return codes.astype(np.float32) * np.asarray(scales, np.float32)

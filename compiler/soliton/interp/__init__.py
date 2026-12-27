@@ -64,10 +64,10 @@ def _check_shape(value, array, symbols, where):
 def _constant(value, weights, symbols, where, formats=None, rounding=None):
     """A constant's data: inline data in its declared dtype, or the weight it is bound to, in its declared views
     (soliton.ir.views: `rows`, then the whole MLX affine weight as (codes, scales, biases) for a uint32 constant, an
-    `exact` part, a palettized weight's table entries for a uint4 constant, a scaled weight's codes times their rows'
-    scales for an int8 constant, or a dense array transposed by `perm` with unit axes added or removed). With
-    rounding="declared", an `exact` kernel's scales are fp16 before they multiply its codes, as on the device (a scaled
-    weight's scales are fp16 values already); `formats` gives each weight's source format."""
+    `exact` or `palette` part, a palettized weight's table entries for a uint4 constant, a scaled weight's codes times
+    their rows' scales for an int8 constant, or a dense array transposed by `perm` with unit axes added or removed).
+    With rounding="declared", an `exact` kernel's scales are fp16 before they multiply its codes, as on the device (a
+    scaled weight's scales are fp16 values already); `formats` gives each weight's source format."""
     if value.weight is None:
         array = cast(value.const["inline"], value.dtype if value.dtype in NUMPY_DTYPES or value.dtype == "bf16"
                      else "fp32")
@@ -80,7 +80,7 @@ def _constant(value, weights, symbols, where, formats=None, rounding=None):
         if value.const.get("exact") == "codes" and rounding == "declared":
             kernel, scale = views.exact_codes(value, data, fmt)
             array = kernel.astype(np.float32) * declared(scale, "fp16")
-        elif "exact" in value.const:
+        elif "exact" in value.const or "palette" in value.const:
             array = views.dense(value, data, fmt)
         elif isinstance(data, views.Palettized) != (value.dtype == "uint4"):
             kind = "palettized" if isinstance(data, views.Palettized) else "not palettized"

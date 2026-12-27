@@ -104,10 +104,11 @@ def test_lut_modes_keep_projections_under_min_rows_in_fp16():
 
 
 @pytest.mark.parametrize("entry, mode", [("decode", "lut4-g32"), ("prefill", "lut4-g32"), ("head", "lut4-g32"),
-                                         ("decode", "lut4-g16"), ("prefill", "lut4-g8"), ("mtp.extend", "lut4-g32")])
+                                         ("decode", "lut4-g16"), ("prefill", "lut4-g8"), ("mtp.extend", "lut4-g32"),
+                                         ("decode", "lut4-g16-pc"), ("head", "lut4-g16-pc")])
 def test_lut_mode_computes_what_its_tables_hold(traced, entry, mode):
     """The palettized module run on its encoded data equals the fp16 module run on the matrices the tables decode to,
-    bit for bit: the indices read in the stored layout, each row by its own table."""
+    bit for bit: the indices read in the stored layout, each row by its own table (and times its own scale)."""
     module, _ = traced[entry]
     before = lowered(module)
     lut, fp16 = P5.run(before, mode), P5.run(before, "fp16")
@@ -117,6 +118,15 @@ def test_lut_mode_computes_what_its_tables_hold(traced, entry, mode):
     assert len(decoded) > sum(isinstance(v, views.Palettized) for v in palettized.values()) > 0
     for a, b in zip(_outputs(lut, palettized), _outputs(fp16, decoded), strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+def test_the_scaled_lut_mode_scales_8_bit_weights_per_row():
+    """lut4-g16-pc gives a projection of whole tables one scale per row beside them, an MLX affine weight of 8 bits an
+    int8-pc encoding, which keeps them, and a small projection fp16."""
+    for rows, bits, want in ((64, 4, "lut4-g16-pc"), (72, 4, "fp16"), (48, 4, "fp16"), (64, 8, "int8-pc"),
+                             (72, 8, "int8-pc"), (48, 8, "fp16")):
+        affine = {"kind": "affine", "bits": bits, "group_size": 64}
+        assert P5._target(ir.WeightRef("w", "w", (rows, 80), affine, None, "sha256:" + "0" * 64), "lut4-g16-pc") == want
 
 
 @pytest.mark.parametrize("entry", ["decode", "prefill", "head", "prefill/bf16"])
@@ -224,8 +234,7 @@ def test_int8_mode_moves_the_tiny_model_within_its_budget(traced, entry):
 
 def test_the_int8_selectors_refuse_what_they_cannot_encode(traced):
     """A head projection whose weight is not an MLX affine one, and a selector Soliton does not have, are refused. An
-    unquantized head as mlx-lm traces it (…/densehead: Flatten, a rank-2 linear, Unflatten) makes its logits from no
-    projection, as P6's shards need, so `lm_head` chooses nothing there."""
+    unquantized head as mlx-lm traces it (…/densehead: Flatten, a rank-2 linear, Unflatten) is such a projection."""
     b = Builder()
     x = b.value((1, 2, 8))
     b.op("soliton.linear", x, b.weight("head.weight", (96, 8)))
@@ -237,7 +246,8 @@ def test_the_int8_selectors_refuse_what_they_cannot_encode(traced):
         P5.run(module, "fp16", ("lm_head",))
     with pytest.raises(ValueError, match="no int8 selector 'mlp'"):
         P5.run(module, "fp16", ("lm_head", "mlp"))
-    assert P5.selected(lowered(traced["head/densehead"][0]), ("lm_head",)) == {}
+    with pytest.raises(ValueError, match=r"lm_head chooses \S*lm_head.weight, which is fp32"):
+        P5.run(lowered(traced["head/densehead"][0]), "fp16", ("lm_head",))
 
 
 def test_the_encoder_decodes_mlx_affine_as_the_interpreter_does():

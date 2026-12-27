@@ -308,7 +308,7 @@ def head(module, mode, shards):
 
 @pytest.mark.parametrize("mode", ["fp16", "exact"])
 @pytest.mark.parametrize("shards", [1, 4, 3])
-@pytest.mark.parametrize("entry", ["head", "head/bf16", "head/mixed"])
+@pytest.mark.parametrize("entry", ["head", "head/bf16", "head/mixed", "head/densehead"])
 def test_the_head_program_merges_its_shards(traced, entry, shards, mode):
     """P6 lowers the logits' projection in row shards and P10 makes each a function: the head program's (S, V)
     logits equal the unsharded lowered head's bit for bit, and the raised head's within 1e-5 of the largest (the exact
@@ -351,17 +351,13 @@ def _followed_by(module, kind, **attrs):
 
 
 def test_a_head_that_cannot_be_sharded_is_refused(traced):
-    """An unquantized LM head (traced as rank-2 rows, which P6 does not lower yet), a head whose projection an op over
-    all the logits follows (not one over each alone, as a softcap is), and more shards than logits are refused with
-    the reason, never left as one shard."""
-    raised = P5.run(hoist.run(raising.run(canonicalize.run(traced["head/densehead"][0]))), "fp16")
-    with pytest.raises(ValueError, match="no projection P6 lowers makes the logits"):
-        layout.run(raised, head_shards=4)
-    with pytest.raises(ValueError, match="not made by a projection lowered to the Neural Engine"):
-        partition.run(layout.run(raised))
+    """A head whose projection an op over all the logits follows (not one over each alone, as a softcap is), and more
+    shards than logits are refused with the reason, never left as one shard."""
     head4 = P5.run(hoist.run(raising.run(canonicalize.run(traced["head"][0]))), "fp16")
     with pytest.raises(ValueError, match="no projection P6 lowers makes the logits"):
         layout.run(_followed_by(head4, "mlx.Softmax", axes=[-1]), head_shards=4)
+    with pytest.raises(ValueError, match="not made by a projection lowered to the Neural Engine"):
+        partition.run(layout.run(_followed_by(head4, "mlx.Softmax", axes=[-1])))
     capped = partition.run(layout.run(_followed_by(head4, "mlx.Tanh"), head_shards=4))
     assert [Counter(op.kind for op in f.ops)["ne.tanh"] for f in capped.functions[1:]] == [1] * 4
     with pytest.raises(ValueError, match="head shards for 1024 rows"):

@@ -6,7 +6,7 @@ when nothing else reads them.
 
 | Pattern (after P1) | Raised op |
 |---|---|
-| `QuantizedMatmul(x, W)`, `Matmul(x, Transpose(W))` with W a weight | `soliton.linear` |
+| `QuantizedMatmul(x, W)`, `Matmul(x, Transpose(W))` with W a weight, of x or of its rows flattened | `soliton.linear` |
 | `RMSNorm(x, w)` with w a weight | `soliton.rms_norm` |
 | `RMSNorm(x, 1, ε) · c` (mlx-lm's normalize_qk) | `soliton.l2_norm` with ε·D and c·√D |
 | `RMSNorm(x, 1, ε)` elsewhere | `soliton.rms_norm` without a weight |
@@ -75,6 +75,21 @@ def linear(g, op):
                 list(t.attrs["axes"]) == [1, 0]:
             return _op(op, "soliton.linear", [op.operands[0], t.operands[0]], {}, parts=[t])
     return None
+
+
+def linear_of_rows(g, op):
+    """MLX multiplies x's rows as one matrix when W is a matrix: Flatten, the projection, Unflatten."""
+    if op.kind != "mlx.Unflatten":
+        return None
+    product = g.made_by(op.operands[0], "soliton.linear")
+    rows = g.made_by(product.operands[0], "mlx.Flatten") if product is not None and not product.attrs else None
+    if rows is None:
+        return None
+    lead = tuple(g.values[rows.operands[0]].shape[:-1])
+    if (rows.attrs["start_axis"], rows.attrs["end_axis"] % (len(lead) + 1)) != (0, len(lead) - 1) or \
+            op.attrs["axis"] != 0 or tuple(op.attrs["shape"]) != lead:
+        return None
+    return _op(op, "soliton.linear", [rows.operands[0], product.operands[1]], {}, parts=[rows, product])
 
 
 def rms_norm(g, op):
@@ -358,6 +373,7 @@ def residual_add(g, op):
 
 
 SINGLE = [linear, rms_norm, rope, gelu_approx, kv_write]
+ROWS = [linear_of_rows]
 COMPOSED = [l2_norm, weightless_rms_norm, glu_mlp, gated_rms_norm, attention, decomposed_attention, causal_conv1d,
             residual_add]
 
@@ -394,7 +410,7 @@ def _types_hold(g, op):
 
 
 def raise_function(f):
-    for patterns in (SINGLE, COMPOSED):
+    for patterns in (SINGLE, ROWS, COMPOSED):
         f = sweep(f, patterns)
     return f
 

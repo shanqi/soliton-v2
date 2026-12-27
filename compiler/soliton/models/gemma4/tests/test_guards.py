@@ -2,6 +2,7 @@
 author stage refuses with the guard's name. Each failing config is one mlx-lm would build into another model, one it
 refuses only after authoring, or one that needs a part this package does not have."""
 import copy
+import re
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -12,6 +13,7 @@ from soliton import authoring
 from soliton.authoring import Checkpoint
 from soliton.models.gemma4 import FAMILY
 from soliton.models.gemma4.guards import build
+from soliton.models.gemma4.limits import LIMITS
 
 from .configs import REAL, real, tiny
 
@@ -81,7 +83,8 @@ def test_known_configs_pass_every_guard(config):
 
 
 def test_every_guard_has_a_failing_config():
-    assert set(FAILING) == {g.name for g in FAMILY.all_guards()}
+    """`projection-limits-whole` reads the tensors alone: test_limits_are_whole_or_absent."""
+    assert {*FAILING, "projection-limits-whole"} == {g.name for g in FAMILY.all_guards()}
 
 
 @pytest.mark.parametrize("guard, change", [(name, change) for name, changes in FAILING.items() for change in changes])
@@ -102,6 +105,24 @@ def test_the_tiny_model_s_own_tensors_pass_every_guard(hub):
         tensors["model.vision_tower.patch_embedder.weight"] = ("BF16", (64, 256))
     checkpoint = Checkpoint(frozenset({"config.json", "model.safetensors"}), tensors)
     assert passed(tiny(), checkpoint) == [g.name for g in FAMILY.all_guards()]
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda t, p: None, None), (lambda t, p: t.pop(f"{p}.output_min"), "and no output_min"),
+    (lambda t, p: t.update({f"{p}.input_max": ("BF16", ())}), "input_max has shape [], not [1]"),
+    (lambda t, p: t.update({"vision_tower.blocks.0.proj.input_max": ("BF16", ())}), None)],
+    ids=["whole", "one-missing", "a-scalar", "another-tower's"])
+def test_limits_are_whole_or_absent(edit, message):
+    tensors, path = model_tensors(tiny()), "language_model.model.layers.3.mlp.up_proj"
+    tensors.update({f"{path}.{limit}": ("BF16", (1,)) for limit in LIMITS})
+    edit(tensors, path)
+    checkpoint = Checkpoint(frozenset({"config.json", "model.safetensors"}), tensors)
+    if message is None:
+        assert "projection-limits-whole" in passed(tiny(), checkpoint)
+    else:
+        assert refused(tiny(), checkpoint) == ["projection-limits-whole"]
+        with pytest.raises(authoring.GuardError, match=re.escape(message)):
+            passed(tiny(), checkpoint)
 
 
 @pytest.mark.parametrize("edit", [

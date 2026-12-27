@@ -48,7 +48,7 @@ def from_port(array, value):
     return np.transpose(array[:, :, 0, :], (0, 2, 1)) if value.layout == "bc1s" else array
 
 
-@pytest.mark.parametrize("mode", ["fp16", "exact", "lut4-g32", "int8-pc"])
+@pytest.mark.parametrize("mode", ["fp16", "exact", "lut4-g32", "lut4-g16-pc", "int8-pc"])
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_bc1s_keeps_every_entry_point_within_tolerance(traced, entry, mode):
     """Relative to each result's largest value: 5e-6 in float32; in bfloat16 5e-4, since a path through mlx-lm's cast
@@ -232,6 +232,32 @@ def test_lut_mode_reads_its_palettized_kernels_only_as_conv_weights(traced, entr
     jsonschema.validate(ir.to_dict(after), schema)
 
 
+@pytest.mark.parametrize("entry", ["decode", "prefill", "head"])
+def test_a_palettized_weight_with_scales_is_a_conv_over_its_entries_then_a_multiply(traced, entry):
+    """Every `entries` constant is a 1×1 conv's kernel, and the one reader of that conv multiplies it by the `scales`
+    of the same rows of the same weight; no constant reads the weight in any other way."""
+    after = layout.run(lowered(traced[entry][0], "lut4-g16-pc"), head_shards=4 if entry == "head" else 1)
+    refs = {w.id: w for w in after.weights}
+    for f in after.functions:
+        if f.entry == "reference":
+            continue
+        values = f.value_map()
+        convs = 0
+        for op in f.ops:
+            consts = [values[o].const or {} for o in op.operands]
+            parts = [c.get("palette") for c in consts]
+            if "entries" in parts:
+                (reader,) = [r for r in f.ops if op.results[0] in r.operands]
+                assert (op.kind, parts, reader.kind) == ("ne.conv1x1", [None, "entries"], "ne.mul"), f.name
+                scales = values[reader.operands[1]]
+                assert scales.const == {**consts[1], "palette": "scales"}
+                assert scales.shape == (1, values[op.operands[1]].shape[0], 1, 1) and \
+                    scales.dtype == values[op.results[0]].dtype
+                convs += 1
+        read = [v for v in f.values if v.weight is not None and refs[v.weight].target_encoding == "lut4-g16-pc"]
+        assert convs > 0 and all("palette" in v.const for v in read if any(v.id in op.operands for op in f.ops)), f.name
+
+
 def test_head_shards_of_a_palettized_head_hold_whole_tables():
     """Five shards of 96 rows in tables of 32: the bounds fall on table boundaries, every shard non-empty; more shards
     than tables are refused."""
@@ -313,14 +339,18 @@ def test_the_verifier_checks_each_weight_view_against_its_stored_array():
                 ir.WeightRef("d", "d", (6, 4), {"kind": "fp32"}, "fp16", "sha256:" + "0" * 64),
                 ir.WeightRef("p", "p", (64, 2), affine, "lut4-g32", "sha256:" + "0" * 64),
                 ir.WeightRef("q", "q", (64, 8), affine, "lut4-g32", "sha256:" + "0" * 64),
-                ir.WeightRef("s", "s", (64, 2), affine, "int8-pc", "sha256:" + "0" * 64)]
+                ir.WeightRef("s", "s", (64, 2), affine, "int8-pc", "sha256:" + "0" * 64),
+                ir.WeightRef("r", "r", (64, 2), affine, "lut4-g16-pc", "sha256:" + "0" * 64)]
         return ir.verify(ir.Module("lowered", {}, [f], refs))
     good = [((2 * 8, 64, 1, 1), "int4", {"weight": "w", "exact": "codes"}),
             ((8, 2, 1, 1), "fp16", {"weight": "w", "exact": "bias"}),
             ((2 * 3, 64, 1, 1), "int4", {"weight": "w", "rows": [5, 8], "exact": "codes"}),
             ((4, 6, 1, 1), "fp16", {"weight": "d", "perm": [1, 0]}), ((8, 16), "uint32", {"weight": "w"}),
             ((64, 16, 1, 1), "uint4", {"weight": "p"}), ((32, 16), "uint4", {"weight": "p", "rows": [32, 64]}),
-            ((64, 16, 1, 1), "int8", {"weight": "s"}), ((5, 16), "int8", {"weight": "s", "rows": [3, 8]})]
+            ((64, 16, 1, 1), "int8", {"weight": "s"}), ((5, 16), "int8", {"weight": "s", "rows": [3, 8]}),
+            ((64, 16), "uint4", {"weight": "r"}), ((64, 16, 1, 1), "uint4", {"weight": "r", "palette": "entries"}),
+            ((1, 64, 1, 1), "fp16", {"weight": "r", "palette": "scales"}),
+            ((1, 16, 1, 1), "fp16", {"weight": "r", "rows": [16, 32], "palette": "scales"})]
     assert module(*good) == []
     for bad, message in [(((8, 64, 1, 1), "int4", {"weight": "w", "exact": "codes"}), "exact codes view"),
                          (((2 * 8, 64, 1, 1), "int8", {"weight": "w", "exact": "codes"}), "exact codes view"),
@@ -344,6 +374,15 @@ def test_the_verifier_checks_each_weight_view_against_its_stored_array():
                          (((8, 16), "int8", {"weight": "w"}), "but w is encoded exact"),
                          (((16, 64, 1, 1), "int8", {"weight": "s"}), "no unit axes make of s's codes"),
                          (((16, 64, 1, 1), "int8", {"weight": "s", "perm": [1, 0]}), "declares a perm; scaled s"),
-                         (((5, 16), "int8", {"weight": "s", "rows": [60, 65]}), "takes rows [60, 65) of s")]:
+                         (((5, 16), "int8", {"weight": "s", "rows": [60, 65]}), "takes rows [60, 65) of s"),
+                         (((1, 64, 1, 1), "fp16", {"weight": "p", "palette": "scales"}),
+                          "reads the scales of p, which is encoded lut4-g32"),
+                         (((64, 16, 1, 1), "uint4", {"weight": "p", "palette": "entries"}),
+                          "reads the entries of p, which is encoded lut4-g32"),
+                         (((1, 64, 1, 1), "uint4", {"weight": "r", "palette": "scales"}), "r's scales are float"),
+                         (((1, 32, 1, 1), "fp16", {"weight": "r", "palette": "scales"}), "r's 64 scales"),
+                         (((64, 16, 1, 1), "fp16", {"weight": "r", "palette": "entries"}), "uint4 indices"),
+                         (((1, 24, 1, 1), "fp16", {"weight": "r", "rows": [0, 24], "palette": "scales"}),
+                          "span 16 rows")]:
         problems = module(bad)
         assert any(message in p for p in problems), (bad, problems)

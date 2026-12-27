@@ -10,7 +10,7 @@ from soliton.models import gemma4
 from soliton.models.gemma4.tests.configs import write_tiny as write_tiny_gemma4
 from soliton.models.qwen3_5 import FAMILY, mtp
 from soliton.models.qwen3_5.tests.configs import tiny_drafter, write_tiny, write_tiny_drafter
-from soliton.trace.stage import Weights, trace_head, trace_stack, weight_store
+from soliton.trace.stage import Weights, loaded, trace_head, trace_stack, weight_store
 
 T = 32
 SHAPES = {"decode": 1, "prefill": 16, "verify": 8}
@@ -32,9 +32,10 @@ def traced(tmp_path_factory):
     head is not quantized as "…/densehead". The
     base and bfloat16 variants have a drafter checkpoint of their MTP head too, traced as "mtp.prefill", "mtp.extend",
     "mtp.draft", "mtp.head" and "mtp.head_s8" (with the suffix), its MLX model as out["drafter" + suffix]. Each
-    module's store is out["store" + suffix]. "decode/gemma4", "prefill/gemma4" and "head/gemma4", and those of a
-    bfloat16 checkpoint as "…/gemma4-bf16", are the tiny gemma4 checkpoint's, whose blocks attend over a sliding window
-    of 12 positions or over all, own their KV cache or share an earlier block's, and take rows of their own."""
+    module's store is out["store" + suffix]. "decode/gemma4", "prefill/gemma4", "verify/gemma4" and "head/gemma4", and
+    those of a bfloat16 checkpoint as "…/gemma4-bf16", are the tiny gemma4 checkpoint's, whose blocks attend over a
+    sliding window of 12 positions or over all, own their KV cache or share an earlier block's, and take rows of their
+    own; "…/gemma4-limits" those of one with limits on its projections, one of them not quantized."""
     out = {}
     def mixed(path, m):
         if path.endswith("lm_head"):
@@ -80,12 +81,15 @@ def traced(tmp_path_factory):
                 for head, S in (("mtp.head", 1), ("mtp.head_s8", VERIFY)):
                     module, _ = trace_head(drafter, FAMILY, spec, S, Weights(store), drafted, component="mtp")
                     out[head + suffix] = (module, store.bind(module))
-    for dtype, suffix in ((mx.float32, "/gemma4"), (mx.bfloat16, "/gemma4-bf16")):
-        d = write_tiny_gemma4(tmp_path_factory.mktemp(suffix.strip("/")), dtype)
-        model, spec = load_model(d, lazy=True)[0], authoring.author(d)
+    def all_but_one(path, m):
+        return hasattr(m, "to_quantized") and not path.endswith("per_layer_model_projection")
+    for dtype, suffix, options in ((mx.float32, "/gemma4", {}), (mx.bfloat16, "/gemma4-bf16", {}),
+                                   (mx.float32, "/gemma4-limits", {"limits": True, "predicate": all_but_one})):
+        d = write_tiny_gemma4(tmp_path_factory.mktemp(suffix.strip("/")), dtype, **options)
+        model, spec = loaded(d, gemma4.FAMILY), authoring.author(d)
         store = out["store" + suffix] = weight_store(d, spec, {})
         types = gemma4.FAMILY.tracing.types(model)
-        for entry in ("decode", "prefill"):
+        for entry in ("decode", "prefill", "verify"):
             module, _ = trace_stack(model, gemma4.FAMILY, spec, SHAPES[entry], T, Weights(store), types, entry=entry)
             out[entry + suffix] = (module, store.bind(module))
         module, _ = trace_head(model, gemma4.FAMILY, spec, 1, Weights(store), types)

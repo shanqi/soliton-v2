@@ -2,15 +2,17 @@
 is a dense float32 array, or an MLX affine weight as (codes, scales, biases); `exact` keeps an affine weight as it is
 stored (the projections compute it through the grouped-conv decomposition), `fp16` rounds every weight to fp16, an
 affine one decoded to the dense matrix it stands for first, `lut4-gN` palettizes a projection's (O, I) matrix,
-decoded likewise, with a 16-entry table per N output channels (palettize()), and `int8-pc` scales each of its rows
-into symmetric int8 codes (scale_rows())."""
+decoded likewise, with a 16-entry table per N output channels (palettize()), `lut4-gN-pc` also scales each of its rows
+(palettize_scaled()), and `int8-pc` scales each of its rows into symmetric int8 codes (scale_rows()). The two encodings
+with a scale per row keep an affine weight's own codes where it is stored that way (per_channel())."""
 import re
 
 import numpy as np
 
-ENCODINGS = ("fp16", "exact", "lut4-g8", "lut4-g16", "lut4-g32", "int8-pc")
+ENCODINGS = ("fp16", "exact", "lut4-g8", "lut4-g16", "lut4-g32", "lut4-g16-pc", "int8-pc")
 AFFINE_BITS = (4, 8)              # the bit widths whose codes pack whole into uint32 words that Soliton reads
-LUT = re.compile(r"lut(\d)-g(\d+)")
+LUT = re.compile(r"lut(\d)-g(\d+)(-pc)?")
+ROUNDS = 3                        # palettize_scaled()'s rounds of fitting its tables, then its rows' scales
 FP16_MIN_NORMAL = 2.0 ** -14      # the Neural Engine flushes fp16 values below it to zero
 INT8_LEVELS = 127                 # int8-pc's codes are symmetric, −127 … 127
 BINS = 65536                      # histogram bins per table in palettize()'s k-means; a smaller table is exact
@@ -74,12 +76,7 @@ def palettize(w, rows, importance=None, bits=4, chunk=1 << 23):
     if importance is None:
         h = np.ones(n_in)
     else:
-        h = np.asarray(importance, np.float64)
-        if h.shape != (n_in,) or not np.isfinite(h).all() or (h < 0).any() or not h.any():
-            raise ValueError(f"importance must be {n_in} finite, non-negative values, not all zero")
-        if np.median(h) > 0:
-            h = np.minimum(h, IMPORTANCE_CAP * np.median(h))
-        h = np.maximum(h, h.max() * 1e-12)          # every value keeps some weight
+        h = _importance(importance, n_in)
     groups, per = o // rows, rows * n_in
     indices = np.empty((o, n_in), np.uint8)
     tables = np.empty((groups, 2 ** bits), np.float32)
@@ -93,6 +90,16 @@ def palettize(w, rows, importance=None, bits=4, chunk=1 << 23):
         for j in range(g1 - g0):
             indices[(g0 + j) * rows:(g0 + j + 1) * rows] = np.searchsorted(mid[j], v[j]).reshape(rows, n_in)
     return indices, tables
+
+
+def _importance(importance, n_in):
+    """Each input channel's weight, from its importance, as palettize() describes; ValueError for one it cannot take."""
+    h = np.asarray(importance, np.float64)
+    if h.shape != (n_in,) or not np.isfinite(h).all() or (h < 0).any() or not h.any():
+        raise ValueError(f"importance must be {n_in} finite, non-negative values, not all zero")
+    if np.median(h) > 0:
+        h = np.minimum(h, IMPORTANCE_CAP * np.median(h))
+    return np.maximum(h, h.max() * 1e-12)          # every value keeps some weight
 
 
 class _Rows:
@@ -114,14 +121,14 @@ class _Rows:
 
 
 def _tables(v, weights, k):
-    """palettize()'s fp16 tables (G, k) for G tables' values v (G, n), the values weighted by `weights` (n,): Lloyd
-    on the values sorted (each its own bin), or on a histogram of BINS bins when n > BINS, from two starts, keeping
-    per table the fixed point of lower cost."""
+    """palettize()'s fp16 tables (G, k) for G tables' values v (G, n), the values weighted by `weights` (n,) or (G, n):
+    Lloyd on the values sorted (each its own bin), or on a histogram of BINS bins when n > BINS, from two starts,
+    keeping per table the fixed point of lower cost."""
     G, n = v.shape
     if n <= BINS:
         order = np.argsort(v, axis=1, kind="stable")
         means = np.take_along_axis(v, order, 1)
-        hw = np.asarray(weights, np.float64)[order]
+        hw = np.take_along_axis(np.broadcast_to(np.asarray(weights, np.float64), v.shape), order, 1)
         hx = means * hw
     else:
         lo, hi = v.min(1), v.max(1)
@@ -216,17 +223,91 @@ def scale_rows(w, chunk=1 << 22):
     return codes, scales
 
 
+def per_channel(codes, scales, biases, bits):
+    """An MLX affine weight whose rows each have one scale and the symmetric bias −2^(bits − 1) · scale, as a checkpoint
+    quantized per output channel is stored, as (signed codes (O, I) int8, scales (O,) float32); None for any other, and
+    for scales fp16 does not hold as normal values. A row whose scale is zero is returned as zero codes."""
+    s, b = np.asarray(scales, np.float32), np.asarray(biases, np.float32)
+    row, dead = s[:, 0], s[:, 0] == 0
+    if (s != s[:, :1]).any() or (b != -float(2 ** (bits - 1)) * s).any() or dead.all() or \
+            (np.abs(row[~dead]) < FP16_MIN_NORMAL).any() or (to_fp16(row) != row).any():
+        return None
+    q = (np.asarray(codes, np.uint32)[..., None] >> (np.arange(32 // bits, dtype=np.uint32) * bits)) & \
+        np.uint32((1 << bits) - 1)
+    signed = (q.astype(np.int16) - 2 ** (bits - 1)).reshape(len(q), -1).astype(np.int8)
+    return np.where(dead[:, None], np.int8(0), signed), np.where(dead, np.float32(FP16_MIN_NORMAL), row)
+
+
+def palettize_scaled(w, rows, importance=None, bits=4, chunk=1 << 24):
+    """A (O, I) matrix as palettize()'s tables with a scale per output channel: (indices, tables, scales (O,) float32
+    holding fp16 values), row r standing for tables[r // rows][indices[r]] · scales[r].
+
+    The rows of a table share its 16 values up to their scales, so a channel much smaller than its neighbours keeps its
+    own resolution. A row starts at its root mean square; then, ROUNDS times, each table is fit to its rows over their
+    scales, a value weighing its column's importance times its row's scale squared (its share of the output's error),
+    and each row takes the least-squares scale for the entries its values are nearest. The largest scale of the matrix
+    is kept in (½, 1], the tables taking the power of two, so that what a projection makes of the entries alone stays
+    of the size of its output; the scale of a row of zeros is zero. ValueError as palettize()'s."""
+    w = np.asarray(w, np.float32)
+    o, n_in = w.shape
+    if rows < 1 or o % rows:
+        raise ValueError(f"{o} output channels do not split into tables of {rows}")
+    h = np.ones(n_in) if importance is None else _importance(importance, n_in)
+    indices, tables = np.empty((o, n_in), np.uint8), np.empty((o // rows, 2 ** bits), np.float32)
+    rms = np.sqrt(np.einsum("ri,ri,i->r", w, w, h, dtype=np.float64) / h.sum())
+    unit = 2.0 ** np.ceil(np.log2(rms.max())) if rms.max() > 0 else 1.0     # the largest scale is in (½, 1] of it
+    scales = np.maximum(to_fp16(rms / unit), FP16_MIN_NORMAL)
+    step = max(1, chunk // (rows * n_in))
+    for g0 in range(0, o // rows, step):
+        g1 = min(o // rows, g0 + step)
+        lo, hi = g0 * rows, g1 * rows
+        block = w[lo:hi].astype(np.float64)
+        for turn in range(ROUNDS + 1):
+            s = scales[lo:hi].astype(np.float64)[:, None]
+            v = (block / s).reshape(g1 - g0, -1)
+            t = _tables(v, (h * s ** 2).reshape(g1 - g0, -1), 2 ** bits)
+            mid = _Rows((t[:, 1:] + t[:, :-1]) / 2)
+            at = np.stack([np.searchsorted(m, x) for m, x in zip(mid.a, v, strict=True)])
+            if turn == ROUNDS:
+                break
+            entry = np.take_along_axis(t.astype(np.float64), at, 1).reshape(hi - lo, n_in)
+            square = (h * entry ** 2).sum(1)
+            fit = np.where(square > 0, (h * entry * block).sum(1) / np.where(square > 0, square, 1), s[:, 0])
+            scales[lo:hi] = np.where(fit >= FP16_MIN_NORMAL, to_fp16(fit), scales[lo:hi])
+        tables[g0:g1], indices[lo:hi] = t, at.reshape(hi - lo, n_in)
+    return indices, tables, np.where(rms == 0, np.float32(0), scales).astype(np.float32)
+
+
+def _kept(codes, scales, rows, bits):
+    """per_channel()'s codes and scales as palettize_scaled()'s (indices, tables, scales): every table the codes'
+    values, times the power of two that keeps the largest scale in (½, 1]."""
+    unit = 2.0 ** np.ceil(np.log2(np.abs(scales).max()))
+    lo = 2 ** (bits - 1)
+    table = to_fp16(np.arange(-lo, lo) * unit)
+    indices = (codes.astype(np.int16) + lo).astype(np.uint8)
+    return indices, np.tile(table, (len(codes) // rows, 1)), to_fp16(scales / unit)
+
+
 def encode(data, source_format, target, importance=None):
     """A weight's data in `target` (None keeps the source); for `lut4-gN`, palettize()'s (indices, tables), weighted
-    by `importance` (its input channels' mean squares) when given; for `int8-pc`, scale_rows()'s (codes, scales)."""
+    by `importance` (its input channels' mean squares) when given; for `lut4-gN-pc`, palettize_scaled()'s (indices,
+    tables, scales), likewise; for `int8-pc`, scale_rows()'s (codes, scales). In the last two, an affine weight of as
+    many bits that is stored with a scale per row keeps its codes."""
     affine = source_format.get("kind") == "affine"
     if target is None or (target == "exact" and affine):
         return data
+    m = LUT.fullmatch(target)
+    if affine and source_format["bits"] == (8 if target == "int8-pc" else int(m.group(1)) if m and m.group(3) else 0) \
+            and (stored := per_channel(*data, source_format["bits"])) is not None:
+        if target != "int8-pc":
+            return _kept(*stored, int(m.group(2)), int(m.group(1)))
+        if stored[0].min() >= -INT8_LEVELS:
+            return stored
     dense = affine_to_dense(*data, source_format["bits"], source_format["group_size"]) if affine else data
     if target in ("fp16", "exact"):
         return to_fp16(dense)
     if target == "int8-pc":
         return scale_rows(dense)
     if target in ENCODINGS and (lut := lut_format(target)):
-        return palettize(dense, lut[1], importance, lut[0])
+        return (palettize_scaled if m.group(3) else palettize)(dense, lut[1], importance, lut[0])
     raise ValueError(f"no encoder for {target} (Soliton has {', '.join(ENCODINGS)})")
