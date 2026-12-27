@@ -275,10 +275,11 @@ def test_the_gated_delta_state_comes_out_float32(state):
     assert ir.infer("soliton.gated_delta", specs, {}) == [((1, 3, 2, 4), "bf16"), ((1, 2, 4, 4), "fp32")]
 
 
-def test_a_palettized_table_is_read_by_projections_only():
-    """A uint4 weight stands for its rows' table entries, which a projection reads through the conv P6 makes; an
+@pytest.mark.parametrize("dtype", ["uint2", "uint4"])
+def test_a_palettized_table_is_read_by_projections_only(dtype):
+    """A palettized weight stands for its rows' table entries, which a projection reads through the conv P6 makes; an
     embedding's gather would read the indices themselves."""
-    w = ir.Value("w", (32, 16), "uint4", const={"weight": "w"})
+    w = ir.Value("w", (32, 16), dtype, const={"weight": "w"})
     assert ir.infer("soliton.linear", [ir.Value("x", (1, 3, 16), "fp16"), w], {}) == [((1, 3, 32), "fp16")]
     with pytest.raises(ir.TypeRuleError, match="palettized table cannot be gathered"):
         ir.infer("soliton.embedding", [w, ir.Value("ids", (3,), "int32")], {})
