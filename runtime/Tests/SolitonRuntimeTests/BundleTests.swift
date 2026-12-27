@@ -31,6 +31,8 @@ func manifest(_ change: [String: String] = [:]) throws -> JSON {
      "a predict step with unknown fields cache"),
     (["components": #"[{"name": "text", "states": [], "step_programs": {"d": [{"op": "host.sample", "seed": 1}]}}]"#],
      "a host.sample step with unknown fields seed"),
+    (["components": #"[{"name": "text", "states": [], "step_programs": {"d": [{"op": "host.embedding_lookup", "table": "host/rows", "scale": 2.0}]}}]"#],
+     "a host.embedding_lookup step with unknown fields scale"),
     (["pipelines": #"[{"name": "chat", "driver": "autoregressive", "speed": 2}]"#], "pipeline chat: unknown fields speed"),
     (["pipelines": #"[{"name": "chat", "driver": "autoregressive", "host": {"embedding": "e", "lm_head": "h"}}]"#],
      "pipeline chat host: unknown fields lm_head"),

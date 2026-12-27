@@ -277,6 +277,8 @@ def test_the_embedding_matches_mlx_lm():
     attrs = {"bits": 4, "group_size": 64, "dtype": "fp32"}
     close(OPS["soliton.embedding"]([table, ids], attrs)[0], expected, 1e-6)
     close(OPS["host.embedding_lookup"]([table, ids[0]], attrs)[0][0, :, 0, :].T, expected[0], 1e-6)
+    scaled = OPS["host.embedding_lookup"]([table, ids[0]], {**attrs, "scale": 39.25, "columns": [8, 24]})[0]
+    close(scaled[0, :, 0, :].T, 39.25 * expected[0][:, 8:24], 1e-6)
 
 
 def test_rope_by_host_tables_is_rope_by_positions():

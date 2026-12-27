@@ -33,7 +33,8 @@ import pytest
 CRASH_ON_CORE_ML = ("tests/passes/test_p11_package.py::test_a_segment_instance_packages_decode_and_prefill_together",)
 
 # Tests that assert what Core ML's compute plan puts on the Neural Engine. With no Neural Engine the plan puts
-# every op on the CPU (seen on GitHub's macOS 26 runner, a virtual M1), and they fail.
+# every op on the CPU (seen on GitHub's macOS 26 runner, a virtual M1), and they fail. A name holds every variant of
+# its test.
 NEED_A_NEURAL_ENGINE = (
     "tests/compiler/test_lower_stage.py::test_every_function_of_a_wider_bundle_is_planned_on_the_neural_engine",
     "tests/harness/test_placement.py::test_a_named_function_gets_its_own_plan",
@@ -121,7 +122,7 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.skip(reason=crash))
     for names, lacking, reason in ((NEED_A_NEURAL_ENGINE, no_neural_engine, NO_NEURAL_ENGINE),
                                    (NEED_TF32, virtual_machine, NO_TF32)):
-        needing = [item for item in items if item.nodeid in names]
+        needing = [item for item in items if item.nodeid in names or item.nodeid.split("[")[0] in names]
         if needing and lacking():
             for item in needing:
                 item.add_marker(pytest.mark.skip(reason=reason))

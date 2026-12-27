@@ -53,6 +53,7 @@ def write_tiny(directory, dtype=mx.float32, quantized=True, predicate=None, **te
     directory."""
     config = tiny()
     config["text_config"].update(text)
+    config["vocab_size"] = config["text_config"]["vocab_size"]
     if not quantized:
         del config["quantization"]
     mx.random.seed(0)

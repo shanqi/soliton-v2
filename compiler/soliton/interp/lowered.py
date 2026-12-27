@@ -97,8 +97,13 @@ def blend_state(args, attrs):
 # ---------------------------------------------------------------------------------------------- host.*
 @reference("host.embedding_lookup")
 def embedding_lookup(args, attrs):
-    """The rows of ids (S,) as a BC1S input (1, D, 1, S)."""
+    """The rows of ids (S,), or their `columns` [begin, end), as a BC1S input (1, D, 1, S), each value times `scale`
+    in float32."""
     rows = embedding(args, {**attrs, "dtype": None})[0]
+    if attrs.get("columns") is not None:
+        rows = rows[:, slice(*attrs["columns"])]
+    if attrs.get("scale", 1.0) != 1.0:
+        rows = rows * np.float32(attrs["scale"])
     return [_out(rows.T[None, :, None, :], attrs)]
 
 

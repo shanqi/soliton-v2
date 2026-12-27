@@ -47,6 +47,12 @@ var greedy: HostOps.Environment { HostOps.Environment(table: nil) { Sampler.argm
         #expect(Fixtures.bits(got) == e["rows"]!["bits"]!.array!.map { $0.int! })
         tokens.ints()[0] = Int32(table.rows)                // past the table
         #expect(throws: SolitonError.self) { try HostOps.run("host.embedding_lookup", [tokens], attrs, into: outputs, env) }
+        for columns in ["[0, \(table.width + 1)]", "[4, 4]", "[-1, 4]", "[3]"] {
+            let bad = attrs.merging(["columns": try JSON.parse(Array(columns.utf8))]) { $1 }
+            #expect(throws: SolitonError.self) {
+                _ = try HostOps.outputs("host.embedding_lookup", [tokens], bad, table: table)
+            }
+        }
     }
 }
 
@@ -90,6 +96,25 @@ func digest(_ tensors: [Tensor]) -> String {
         masks.append(try HostOps.run("host.make_mask", args, attrs, into: [try Tensor(out.0, out.1)], greedy)[0])
     }
     #expect(digest(masks) == prefill["sha256"]!.string!)
+}
+
+@Test func aWindowIsNoWiderThanTheCacheAndEndsInsideIt() throws {
+    let cache = try Tensor(.float16, [1, 2, 1, 8])
+    func window(_ w: Int, _ offset: Int) throws -> Tensor {
+        let args = [cache, try int(offset, shape: [])], attrs = ["window": JSON.number("\(w)")]
+        let out = try HostOps.outputs("host.kv_window", args, attrs, table: nil)[0]
+        return try HostOps.run("host.kv_window", args, attrs, into: [try Tensor(out.0, out.1)], greedy)[0]
+    }
+    #expect(try window(8, 8).shape == [1, 2, 1, 8])
+    #expect(throws: SolitonError.self) { _ = try window(9, 0) }
+    #expect(throws: SolitonError(.capacity, "the KV cache holds 8 positions; a window that ends at 9 is past it")) {
+        _ = try window(4, 9)
+    }
+    let mask: [String: JSON] = ["capacity": .number("8"), "chunk": .number("1"), "window": .number("4"),
+                                "pattern": .string("readonly_io")]
+    #expect(throws: SolitonError.self) {
+        try HostOps.makeMask([try int(0, shape: [])], mask, try Tensor(.float16, [1, 9, 1, 1]))
+    }
 }
 
 @Test func aKVStoreRefusesToWritePastTheCache() throws {

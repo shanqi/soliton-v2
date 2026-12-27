@@ -1,10 +1,11 @@
 @testable import SolitonRuntime
 import Testing
 
-/// A host step that needs no call runs first, and a KV store with the call it follows, or with the call that reads
-/// the cache it writes; a KV cache stored in one stage and read in another (whether or not its store names it as its
-/// output), a state group that two calls bind, or draws from the sampler in two stages leave the program a single
-/// stage, and draws in one stage keep their order (the prototype's test of `stages`).
+/// A host step that needs no call runs first, and a KV store with the call that makes its columns, or with the first
+/// that reads the cache it writes. A later stage may read the cache too, and a window of it is read with the first call
+/// that takes it; a cache read in a stage before its store's (whether or not the store names it as its output), a state
+/// group that two calls bind, or draws from the sampler in two stages leave the program a single stage, and draws in
+/// one stage keep their order (the prototype's test of `stages`).
 @Test func stagesKeepTheOrderEachChunkSees() {
     func host(_ op: String, _ inputs: [String], _ outputs: [String]?) -> Step {
         step(0, op: op, inputs: inputs, outputs: outputs)
@@ -25,10 +26,20 @@ import Testing
     let b = program[3]
     program[3] = call("b.f", [("x", "h1"), ("m", "mask"), ("k", "kv[1]"), ("k0", "kv[0]")],
                       [("y", "h2"), ("n", "new1")])         // b reads the cache stored in a's stage
-    #expect(order() == [Array(0..<6)])
-    program[4] = host("host.kv_store", ["kv[0]", "new0", "position"], nil)    // in place all the same
+    #expect(order() == [[0, 2], [1, 4], [3, 5]])
+    program[4] = host("host.kv_store", ["kv[0]", "new1", "position"], ["kv[0]"])
+    #expect(order() == [Array(0..<6)])                      // b makes the columns: a's next chunk would miss them
+    program[4] = host("host.kv_store", ["kv[0]", "new1", "position"], nil)    // in place all the same
     #expect(order() == [Array(0..<6)])
     program[3] = b
+    program[4] = host("host.kv_store", ["kv[0]", "new0", "position"], ["kv[0]"])
+    let (a, mask) = (program[1], program[2])
+    program[2] = host("host.kv_window", ["kv[0]", "position"], ["mask"])      // b reads a window of a's cache
+    #expect(order() == [[0], [1, 4], [2, 3, 5]])
+    program[1] = program[2]                                                   // and a too: the window goes with a
+    program[2] = call("a.f", [("x", "h"), ("k", "mask")], [("y", "h1"), ("n", "new0")], states: ["s[0]"])
+    #expect(order() == [[0], [1, 2, 4], [3, 5]])
+    (program[1], program[2]) = (a, mask)
     program[4] = host("host.kv_store", ["kv[0]", "mask", "position"], nil)    // columns no call made, after a reads
     #expect(order() == [[0, 2], [1, 4], [3, 5]])
     program[3] = call("b.f", [("x", "h1"), ("m", "mask"), ("k", "kv[1]")], [("y", "h2"), ("n", "new1")],

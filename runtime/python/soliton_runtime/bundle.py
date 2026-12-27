@@ -16,9 +16,9 @@ import re
 FORMAT, VERSION = "soliton-bundle", 1
 # The fields schema v1 defines for each step op, state kind and pipeline; any other makes the reader refuse the bundle.
 STEP_FIELDS = {op: frozenset({"op", "in", "out", "attrs"}) for op in (
-    "host.embedding_lookup", "host.row_mask", "host.conv_select", "host.decay_scale", "host.logits_merge",
-    "host.sample")}
-STEP_FIELDS |= {"predict": frozenset({"op", "function", "in", "out", "repeat", "states"}),
+    "host.kv_window", "host.row_mask", "host.conv_select", "host.decay_scale", "host.logits_merge", "host.sample")}
+STEP_FIELDS |= {"host.embedding_lookup": frozenset({"op", "table", "in", "out", "attrs"}),
+                "predict": frozenset({"op", "function", "in", "out", "repeat", "states"}),
                 "host.rope_tables": frozenset({"op", "partial_dims", "in", "out", "attrs"}),
                 "host.make_mask": frozenset({"op", "kind", "in", "out", "attrs"}),
                 "host.kv_store": frozenset({"op", "pattern", "in", "out", "attrs"})}
@@ -107,8 +107,8 @@ def inside(root, rel, what):
 
 
 def named_paths(manifest):
-    """Every path a manifest names, as (what names it, the path): each function's package, each pipeline's host
-    embedding and the fidelity's encodings."""
+    """Every path a manifest names, as (what names it, the path): each function's package, each table its lookups
+    name, each pipeline's host embedding and the fidelity's encodings."""
     out = []
     fidelity = manifest.get("fidelity")
     if isinstance(fidelity, dict) and "encodings" in fidelity:
@@ -116,11 +116,20 @@ def named_paths(manifest):
     for c in manifest.get("components", []):
         for f in c.get("functions", []):
             out.append((f"component {c.get('name')}: function {f.get('name')}", f.get("package")))
+        out += [(f"component {c.get('name')}: a lookup", table) for table in tables(c)]
     for p in manifest.get("pipelines", []):
         host = p.get("host", {})
         if "embedding" in host:
             out.append((f"pipeline {p.get('name')}", host["embedding"]))
     return out
+
+
+def tables(component):
+    """The tables a component's `host.embedding_lookup` steps name, each once, in order. A step without one reads the
+    pipeline's embedding; one that scales its rows or takes some of their columns names its table, so that a reader
+    that knows neither refuses the step."""
+    steps = (s for program in component.get("step_programs", {}).values() for s in program)
+    return list(dict.fromkeys(s["table"] for s in steps if "table" in s))
 
 
 def _version(text):

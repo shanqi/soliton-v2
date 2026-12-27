@@ -64,6 +64,19 @@ def host_ops():
         args = [np.array(offset, np.int32)] + ([] if length is None else [np.array([length], np.int32)])
         cases.append(case("host.make_mask", args, attrs, lowered.make_mask(args, attrs), ["int32"] * len(args),
                           ["fp16"]))
+    attrs = {"dims": 8, "inverse_frequencies": [1.0, 0.03, 0.0, 0.0], "chunk": 4, "dtype": "fp16"}   # a part turns
+    for offset in (0, 8190):
+        args = [np.array(offset, np.int32)]
+        cases.append(case("host.rope_tables", args, attrs, lowered.rope_tables(args, attrs), ["int32"], ["fp16"] * 2))
+    for offset, chunk, length in WINDOWS:
+        attrs = {"capacity": 6, "chunk": chunk, "pattern": "readonly_io", "dtype": "fp16", "window": 6}
+        args = [np.array(offset, np.int32)] + ([] if length is None else [np.array([length], np.int32)])
+        cases.append(case("host.make_mask", args, attrs, lowered.make_mask(args, attrs), ["int32"] * len(args),
+                          ["fp16"]))
+    cache = np.random.default_rng(5).standard_normal((1, 3, 1, 16)).astype(np.float16)
+    for window, offset in ((6, 0), (6, 4), (6, 6), (6, 15), (16, 16), (1, 3)):
+        args, attrs = [cache, np.array(offset, np.int32)], {"window": window}
+        cases.append(case("host.kv_window", args, attrs, lowered.kv_window(args, attrs), ["fp16", "int32"], ["fp16"]))
     for length in (0, 3, 8, 11):
         attrs, args = {"chunk": 8, "dtype": "fp16"}, [np.array([length], np.int32)]
         cases.append(case("host.row_mask", args, attrs, lowered.row_mask(args, attrs), ["int32"], ["fp16"]))
@@ -93,8 +106,13 @@ def host_ops():
     return cases
 
 
+WINDOWS = ((0, 1, None), (4, 1, None), (9, 1, None), (0, 8, 8), (3, 8, 5), (12, 8, 8))   # offset, chunk, real rows
+LOOKUPS = ({}, {"scale": 39.25}, {"columns": [64, 128]}, {"columns": [70, 90], "scale": 16.0}, {"scale": 0.1})
+
+
 def embedding_cases():
-    """MLX-format 4-bit and fp16 tables as the bundle writer writes host/embedding, with ids and their rows."""
+    """MLX-format 4-bit and fp16 tables as the bundle writer writes host/embedding, with ids and their rows: whole, a
+    range of their columns (whole groups or not), and scaled."""
     rng = np.random.default_rng(3)
     out = []
     codes = rng.integers(0, 2**32, (96, 16), dtype=np.uint32)
@@ -104,16 +122,19 @@ def embedding_cases():
     fmt = {"kind": "affine", "bits": 4, "group_size": 64}
     ids = np.array([0, 5, 95, 5, 17], np.int32)
     as_f32 = [(np.asarray(a, np.uint32) << 16).view(np.float32) for a in (scales, biases)]
-    want = lowered.embedding_lookup([(codes, *as_f32), ids], {**fmt, "dtype": "fp16"})
-    out.append({"parts": safetensors(parts), "described": {"parameter": "t.weight", "format": fmt,
-                                                            "tensors": list(parts)},
-                "ids": [int(i) for i in ids], "attrs": {"dtype": "fp16"}, "rows": tensor(want[0], "fp16")})
+    for change in LOOKUPS:
+        attrs = {"dtype": "fp16", **change}
+        want = lowered.embedding_lookup([(codes, *as_f32), ids], {**fmt, **attrs})
+        out.append({"parts": safetensors(parts), "described": {"parameter": "t.weight", "format": fmt,
+                                                                "tensors": list(parts)},
+                    "ids": [int(i) for i in ids], "attrs": attrs, "rows": tensor(want[0], "fp16")})
     table = rng.standard_normal((40, 24)).astype(np.float16)
     ids = np.array([39, 0, 7], np.int32)
-    want = lowered.embedding_lookup([table, ids], {"dtype": "fp16"})
-    out.append({"parts": safetensors({"e.weight": (table, "F16")}),
-                "described": {"parameter": "e.weight", "format": {"kind": "fp16"}, "tensors": ["e.weight"]},
-                "ids": [int(i) for i in ids], "attrs": {"dtype": "fp16"}, "rows": tensor(want[0], "fp16")})
+    for attrs in ({"dtype": "fp16"}, {"dtype": "fp16", "columns": [5, 12], "scale": 39.25}):
+        want = lowered.embedding_lookup([table, ids], attrs)
+        out.append({"parts": safetensors({"e.weight": (table, "F16")}),
+                    "described": {"parameter": "e.weight", "format": {"kind": "fp16"}, "tensors": ["e.weight"]},
+                    "ids": [int(i) for i in ids], "attrs": attrs, "rows": tensor(want[0], "fp16")})
     return out
 
 

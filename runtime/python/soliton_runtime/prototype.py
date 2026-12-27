@@ -29,7 +29,7 @@ import weakref
 import coremltools as ct
 import numpy as np
 
-from .bundle import Bundle, BundleError
+from .bundle import Bundle, BundleError, tables
 
 MASKED = -40000.0                               # the additive mask value of host-built masks, as the interpreter's
 UNITS = {"cpu_and_ne": ct.ComputeUnit.CPU_AND_NE, "cpu_only": ct.ComputeUnit.CPU_ONLY}
@@ -58,7 +58,8 @@ def _float(x, dtype):
 
 
 class EmbeddingTable:
-    """The bundle's embedding table (`host/embedding`), memory-mapped: rows dequantized on demand."""
+    """A table of the bundle's token rows (`host/embedding`, or one a lookup names), memory-mapped: rows dequantized
+    on demand."""
 
     def __init__(self, directory):
         directory = pathlib.Path(directory)
@@ -88,21 +89,29 @@ class EmbeddingTable:
 
 
 # ------------------------------------------------------------------------------------------------- host ops
-# Each takes (session, args, attrs) and returns its outputs, as the interpreter's reference (soliton.interp.lowered).
+# Each takes (session, args, attrs) and returns its outputs, as the interpreter's reference (soliton.interp.lowered); a
+# lookup also takes the table its step names.
 
-def embedding_lookup(session, args, attrs):
-    """The token rows (S,) as a BC1S input (1, D, 1, S)."""
-    rows = session.runtime.table.rows(np.asarray(args[0]).reshape(-1))
+def embedding_lookup(session, args, attrs, table=None):
+    """The token rows (S,), or their `columns` [begin, end), as a BC1S input (1, D, 1, S), each value times `scale` in
+    float32."""
+    runtime = session.runtime
+    rows = (runtime.tables[table] if table else runtime.table).rows(np.asarray(args[0]).reshape(-1))
+    if attrs.get("columns") is not None:
+        rows = rows[:, slice(*attrs["columns"])]
+    if attrs.get("scale", 1.0) != 1.0:
+        rows = rows * np.float32(attrs["scale"])
     return [cast(rows.T[None, :, None, :], attrs.get("dtype", "fp16"))]
 
 
 def rope_tables(session, args, attrs):
     """cos and sin (1, 1, dims, S) at offset + 0 … chunk − 1, each half repeated for the rotate-half form, from
-    float64."""
+    float64; the angles' frequencies come from `base`, or are `inverse_frequencies`."""
     positions = _int(args[0]) + np.arange(attrs["chunk"]) if "chunk" in attrs else np.asarray(args[0])
     dims = attrs["dims"]
-    theta = (np.asarray(positions, np.float64)[:, None] * attrs.get("scale", 1.0)) * \
-        attrs["base"] ** (-np.arange(0, dims, 2) / dims)
+    inverse = attrs.get("inverse_frequencies")
+    inverse = attrs["base"] ** (-np.arange(0, dims, 2) / dims) if inverse is None else np.asarray(inverse, np.float64)
+    theta = (np.asarray(positions, np.float64)[:, None] * attrs.get("scale", 1.0)) * inverse
     theta = np.concatenate([theta, theta], axis=-1).T[None, None]
     dtype = attrs.get("dtype", "fp16")
     return [cast(np.cos(theta), dtype), cast(np.sin(theta), dtype)]
@@ -110,7 +119,8 @@ def rope_tables(session, args, attrs):
 
 def make_mask(session, args, attrs):
     """Query i (position offset + i) reads the cache columns before the offset and the real new rows up to i:
-    `readonly_io` keys are [T cache columns ; S new rows]."""
+    `readonly_io` keys are [T cache columns ; S new rows]. With a `window` W the cache columns are kv_window's,
+    positions offset − W …, and query i also reads no position W or more before its own."""
     offset, t, s = _int(args[0]), attrs["capacity"], attrs["chunk"]
     length = _int(args[1]) if len(args) > 1 else s
     i = np.arange(s)[None]
@@ -118,7 +128,18 @@ def make_mask(session, args, attrs):
         raise BundleError(f"the prototype runtime builds readonly_io masks, not {attrs['pattern']}")
     j = np.arange(t + s)[:, None]
     keep = np.where(j < t, j < offset, (j - t <= i) & (j - t < length))
+    if attrs.get("window") is not None:
+        keep = np.where(j < t, j >= t - offset, keep) & (j > i)
     return [cast(np.where(keep, 0.0, MASKED)[None, :, None, :], attrs.get("dtype", "fp16"))]
+
+
+def kv_window(session, args, attrs):
+    """The cache columns of positions offset − W … offset − 1, for `window` W; zeros before position 0."""
+    cache, offset, w = args[0], _int(args[1]), attrs["window"]
+    rows = cache[..., max(0, offset - w):offset]
+    out = np.zeros((*cache.shape[:3], w), cache.dtype)
+    out[..., w - rows.shape[3]:] = rows
+    return [out]
 
 
 def row_mask(session, args, attrs):
@@ -161,8 +182,8 @@ def sample(session, args, attrs):
 
 
 HOST = {"host.embedding_lookup": embedding_lookup, "host.rope_tables": rope_tables, "host.make_mask": make_mask,
-        "host.row_mask": row_mask, "host.conv_select": conv_select, "host.kv_store": kv_store,
-        "host.logits_merge": logits_merge, "host.sample": sample}
+        "host.kv_window": kv_window, "host.row_mask": row_mask, "host.conv_select": conv_select,
+        "host.kv_store": kv_store, "host.logits_merge": logits_merge, "host.sample": sample}
 
 
 def greedy(logits):
@@ -202,6 +223,8 @@ class Runtime:
         pipeline = next(p for p in self.bundle.manifest["pipelines"] if component in p["components"])
         self.table = EmbeddingTable(self.bundle.inside(pipeline["host"]["embedding"],
                                                        f"pipeline {pipeline.get('name')}"))
+        self.tables = {t: self.table if t == pipeline["host"]["embedding"] else
+                       EmbeddingTable(self.bundle.inside(t, "a lookup")) for t in tables(self.component)}
 
     def model(self, key):
         """The function `package.name`, loaded from the package's compiled form beside it."""
@@ -286,19 +309,33 @@ def stages(steps, persistent):
       steps see the bindings they would see in order.
     - A binding in `persistent` (a KV cache or a state) carries from chunk to chunk, as does the sampler. If the
       program writes one that steps in two stages touch, a chunk's later stage would run after the next chunk's
-      earlier one; the program is then a single stage, run chunk by chunk."""
+      earlier one; the program is then a single stage, run chunk by chunk.
+    - A KV cache that only KV stores write is the exception, as a call reads its columns before the chunk's position
+      alone (its mask hides the rest), which neither the chunk's own store nor a later chunk's writes. Its store goes
+      with the call that makes its columns, or the first that reads the cache, and a stage after that may read it too,
+      by when every chunk's columns are there; one before may not. A window of it (`host.kv_window`) is read with the
+      first call that takes it, not ahead of every call."""
     footprints = [_footprint(s) for s in steps]
+    writers = {b: {s["op"] for s, (_, w) in zip(steps, footprints, strict=True) if b in w} for b in persistent}
+    caches = {b for b, ops in writers.items() if ops == {"host.kv_store"}}
     stage, calls = [], 0
     for j, (reads, writes) in enumerate(footprints):
         if steps[j]["op"] == "predict":
             calls += 1                              # after every earlier stage
             stage.append(calls)
             continue
-        stage.append(max((stage[i] for i, (r, w) in enumerate(footprints[:j]) if w & (reads | writes) or r & writes),
-                         default=0))
+        earlier = list(zip(stage, footprints[:j], strict=True))
+        after = [n for n, (r, w) in earlier if w & (reads | writes) or r & (writes - caches)]
+        first = [n for n, (r, _) in earlier if r & writes & caches]
+        stage.append(max([*after, *([min(first)] if first else [])], default=0))
+    for j, (reads, made) in enumerate(footprints):
+        if steps[j]["op"] == "host.kv_window":      # as late as the later steps it must run before allow
+            stage[j] = min((n for n, (r, w) in zip(stage[j + 1:], footprints[j + 1:], strict=True)
+                            if made & (r | w) or w & (reads - caches)), default=stage[j])
     for b in {*persistent, SAMPLER}:
         touched = {n for n, (r, w) in zip(stage, footprints, strict=True) if b in r | w}
-        if len(touched) > 1 and any(b in w for _, w in footprints):
+        stored = {n for n, (_, w) in zip(stage, footprints, strict=True) if b in w}
+        if len(touched) > 1 and stored and not (b in caches and stored == {min(touched)}):
             return [list(steps)]
     return [group for n in range(calls + 1) if (group := [s for s, m in zip(steps, stage, strict=True) if m == n])]
 
@@ -393,9 +430,10 @@ class Session:
                 if i in released:
                     self.runtime.hold(set(self.runtime.models) - {step["function"]})
             else:
+                named = {"table": step["table"]} if "table" in step else {}
                 results = zip(_bindings(step.get("out")),                           # a KV store may name none
                               HOST[step["op"]](self, [bindings[b] for b in _bindings(step.get("in"))],
-                                               step.get("attrs", {})), strict="out" in step)
+                                               step.get("attrs", {}), **named), strict="out" in step)
             for b, r in results:
                 (self.persistent if b in self.persistent else local[c])[b] = r
             if not keep and (i + 1 == len(order) or order[i + 1][:2] != (n, c)):    # chunk c's stage n is done

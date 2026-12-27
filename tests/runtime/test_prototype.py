@@ -15,6 +15,7 @@ from mlx_lm.utils import load_model
 
 from soliton import bundle, cli, interp, ir
 from soliton.lower import weights as P5
+from soliton.models.gemma4.tests import configs as gemma4_configs
 from soliton.models.qwen3_5.tests.configs import write_tiny, write_tiny_drafter
 from soliton_runtime import prototype
 from soliton_runtime.bundle import BundleError
@@ -44,13 +45,14 @@ def tokenizer_files():
     return {"tokenizer.json": tokenizer.to_str(), "tokenizer_config.json": json.dumps(config)}
 
 
-def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", **text):
-    """The tiny checkpoint (its text config changed by `text`) packaged as a bundle at KV capacity `capacity`, with
-    verify (S = 8), its `states` variant and the head at eight rows when `verify`, with its MTP drafter as the `mtp`
-    component (its prefill, extend, draft and bare head) when `drafter`, its DeltaNet states decaying as `decay` says
-    (ADR-052), its functions planned on the CPU (so degraded): the bundle, its workspace and the checkpoint."""
+def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", write=None, **text):
+    """The tiny checkpoint (`write`'s, or write_tiny's, its text config changed by `text`) packaged as a bundle at KV
+    capacity `capacity`, with verify (S = 8), its `states` variant and the head at eight rows when `verify`, with its
+    MTP drafter as the `mtp` component (its prefill, extend, draft and bare head) when `drafter`, its DeltaNet states
+    decaying as `decay` says (ADR-052), its functions planned on the CPU (so degraded): the bundle, its workspace and
+    the checkpoint."""
     (root / "tiny").mkdir()
-    checkpoint = write_tiny(root / "tiny", mx.bfloat16, **text)
+    checkpoint = (write or write_tiny)(root / "tiny", mx.bfloat16, **text)
     for name, contents in tokenizer_files().items():
         (checkpoint / name).write_text(contents)
     work = root / "w"
@@ -89,6 +91,16 @@ def two_part(tmp_path_factory):
     """The tiny checkpoint packaged with its recurrent states in two halves (`--decay two-part`), its workspace, and
     MLX's model of it in float32."""
     path, work, checkpoint = packaged(tmp_path_factory.mktemp("two_part"), decay="two-part")
+    model, _ = load_model(checkpoint)
+    model.set_dtype(mx.float32)
+    return path, work, model
+
+
+@pytest.fixture(scope="module")
+def gemma4(tmp_path_factory):
+    """The tiny gemma4 checkpoint (two segments whose blocks own KV caches, sliding-window ones among them, then two
+    whose blocks share those) packaged as a bundle, its workspace, and MLX's model of it in float32."""
+    path, work, checkpoint = packaged(tmp_path_factory.mktemp("gemma4"), write=gemma4_configs.write_tiny)
     model, _ = load_model(checkpoint)
     model.set_dtype(mx.float32)
     return path, work, model
@@ -305,8 +317,9 @@ def test_a_prefill_runs_each_stage_over_every_chunk(two_segments, monkeypatch):
 
 
 def test_stages_keep_the_order_each_chunk_sees():
-    """A host step that needs no call runs first, and a KV store with the call it follows, or with the call that reads
-    the cache it writes; a KV cache stored in one stage and read in another (whether or not its store names it as its
+    """A host step that needs no call runs first, and a KV store with the call that makes its columns, or with the
+    first that reads the cache it writes. A later stage may read the cache too, and a window of it is read with the
+    first call that takes it; a cache read in a stage before its store's (whether or not the store names it as its
     output), a state group that two calls bind, or draws from the sampler in two stages leave the program a single
     stage, and draws in one stage keep their order."""
     def host(op, inputs, outputs):
@@ -327,10 +340,20 @@ def test_stages_keep_the_order_each_chunk_sees():
 
     assert order() == [[0, 2], [1, 4], [3, 5]]
     program[3]["in"]["k0"] = "kv[0]"                # b reads the cache stored in a's stage
+    assert order() == [[0, 2], [1, 4], [3, 5]]
+    program[4]["in"][1] = "new1"                    # b makes the columns: a's next chunk would miss them
     assert order() == [list(range(6))]
     del program[4]["out"]                           # the store writes it in place all the same
     assert order() == [list(range(6))]
     del program[3]["in"]["k0"]
+    program[4]["in"][1] = "new0"
+    program[2] = host("host.kv_window", ["kv[0]", "position"], ["mask"])        # b reads a window of a's cache
+    assert order() == [[0], [1, 4], [2, 3, 5]]
+    program[2], program[1] = program[1], program[2]
+    program[2]["in"]["k"] = "mask"                  # and a too: the window goes with a
+    assert order() == [[0], [1, 2, 4], [3, 5]]
+    program[2]["in"]["k"] = "kv[0]"
+    program[1], program[2] = program[2], host("host.make_mask", ["position"], ["mask"])
     program[4]["in"][1] = "mask"                    # columns no call made, stored after a reads the cache
     assert order() == [[0, 2], [1, 4], [3, 5]]
     program[3]["states"] = ["s[0]"]                 # b binds a's state group
@@ -367,7 +390,8 @@ class FakeRuntime:
 
 class FakeSession(prototype.Session):
     """A session of one step program on a fake runtime: a call's results, and its states' next values, are integers
-    mixed from its inputs and states, which are held in `persistent`; the sampler draws an integer from a counter."""
+    mixed from its inputs and states, which are held in `persistent`; the sampler draws an integer from a counter. A
+    KV cache is an integer per chunk, of which a call sees those of the chunks before its own, as its mask shows it."""
 
     def __init__(self, runtime, program, persistent):
         self.runtime, self.programs, self.mlstates, self.staged, self.draws = runtime, {"p": program}, {}, {}, 0
@@ -382,12 +406,17 @@ class FakeSession(prototype.Session):
         return called(self, step, bindings)
 
 
+def seen(cache, chunk):
+    """What a call at chunk `chunk`, or a window read there, sees of a KV cache."""
+    return np.array([mixed(7, cache[:int(chunk[0])])])
+
+
 def called(session, step, bindings):
-    seed = mixed(step["id"], [*(bindings[b] for b in step["in"].values()),
-                              *(session.persistent[s] for s in step["states"])])
+    seed = mixed(step["id"], [*(seen(bindings[b], bindings["chunk"]) if b.startswith("kv") else bindings[b]
+                                for b in step["in"].values()), *(session.persistent[s] for s in step["states"])])
     for s in step["states"]:
         session.persistent[s] = np.array([mixed(seed, [session.persistent[s]])])
-    return {b: np.array([seed + k]) for k, b in enumerate(step["out"].values())}
+    return {b: np.full(4 if b.startswith("kv") else 1, seed + k) for k, b in enumerate(step["out"].values())}
 
 
 def in_order(session, chunks):
@@ -408,7 +437,8 @@ def in_order(session, chunks):
 
 def random_program(rng):
     """2 to 9 steps over the inputs, two KV caches and two states: calls of four functions (some called twice), KV
-    stores in place or rebinding their cache, host steps that mix bindings and draws, some rebinding a binding."""
+    stores in place or rebinding their cache, windows of a cache, host steps that mix bindings and draws, some
+    rebinding a binding. Each call is given its chunk, which says what it sees of a cache."""
     available, steps = ["tokens", "position"], []
     for i in range(rng.integers(2, 10)):
         kind, reads = rng.random(), [str(b) for b in rng.choice(available + ["kv[0]", "kv[1]"], rng.integers(1, 4))]
@@ -416,12 +446,12 @@ def random_program(rng):
         if kind < 0.35:
             writes = outs + ([f"kv[{rng.integers(2)}]"] if rng.random() < 0.1 else [])     # some write a cache
             steps.append({"op": "predict", "function": f"f{rng.integers(4)}", "id": i,
-                          "in": {f"i{k}": b for k, b in enumerate(reads)},
+                          "in": {"c": "chunk", **{f"i{k}": b for k, b in enumerate(reads)}},
                           "out": {f"o{k}": b for k, b in enumerate(writes)},
                           "states": [s for s in ("s[0]", "s[1]") if rng.random() < 0.4]})
         elif kind < 0.6:
             rebind = bool(rng.random() < 0.5)
-            steps.append({"op": "host.kv_store", "in": [f"kv[{rng.integers(2)}]", str(rng.choice(available))],
+            steps.append({"op": "host.kv_store", "in": [f"kv[{rng.integers(2)}]", str(rng.choice(available)), "chunk"],
                           "attrs": {"id": i, "rebind": rebind}})
             if rebind or rng.random() < 0.5:
                 steps[-1]["out"] = steps[-1]["in"][:1]
@@ -429,32 +459,36 @@ def random_program(rng):
         elif kind < 0.7:
             steps.append({"op": "host.sample", "in": [str(rng.choice(available))], "out": outs[:1]})
             outs = outs[:1]
+        elif kind < 0.85:
+            outs = outs[-1:]
+            steps.append({"op": "host.kv_window", "in": [f"kv[{rng.integers(2)}]", "chunk"], "out": outs})
         else:
+            reads = [b for b in reads if not b.startswith("kv")]
             steps.append({"op": "host.mix", "in": reads, "out": outs, "attrs": {"id": i, "n": len(outs)}})
         available += [b for b in outs if b not in available]
     return steps
 
 
 def test_a_staged_run_ends_as_the_program_run_chunk_by_chunk(monkeypatch):
-    """1,000 random step programs on a fake runtime, each over 1 to 4 chunks: run stage by stage, keeping each chunk's
+    """2,000 random step programs on a fake runtime, each over 1 to 4 chunks: run stage by stage, keeping each chunk's
     bindings or not, every persistent binding and every kept binding ends as the program run as written, chunk by
     chunk, leaves it; not kept, no chunk's binding is left; and no two on-demand functions are ever loaded at once."""
     def kv_store(session, args, attrs):
-        value = mixed(attrs["id"], args)
-        if attrs["rebind"]:
-            return [np.array([value])]
-        args[0][...] = value
-        return [args[0]]
+        cache = args[0].copy() if attrs["rebind"] else args[0]
+        cache[int(args[2][0])] = mixed(attrs["id"], args[1:2])
+        return [cache]
 
     monkeypatch.setitem(prototype.HOST, "host.kv_store", kv_store)
+    monkeypatch.setitem(prototype.HOST, "host.kv_window", lambda session, args, attrs: [seen(*args)])
     monkeypatch.setitem(prototype.HOST, "host.mix", lambda session, args, attrs: [
         np.array([mixed(attrs["id"] + k, args)]) for k in range(attrs["n"])])
-    persistent = {b: np.array([k + 1]) for k, b in enumerate(["kv[0]", "kv[1]", "s[0]", "s[1]"])}
+    persistent = {"kv[0]": np.arange(1, 5), "kv[1]": np.arange(5, 9), "s[0]": np.array([3]), "s[1]": np.array([4])}
     loads = {f"f{k}": "on_demand" if k % 2 else "eager" for k in range(4)}
-    rng, staged = np.random.default_rng(0), 0
-    for _ in range(1000):
+    rng, staged, shared = np.random.default_rng(0), 0, 0
+    for _ in range(2000):
         program = random_program(rng)
-        chunks = [{"tokens": np.array([100 + c]), "position": np.array([64 * c])} for c in range(rng.integers(1, 5))]
+        chunks = [{"tokens": np.array([100 + c]), "position": np.array([64 * c]), "chunk": np.array([c])}
+                  for c in range(rng.integers(1, 5))]
         reference = FakeSession(FakeRuntime(loads), program, persistent)
         want = in_order(reference, chunks)
         for keep in (True, False):
@@ -468,8 +502,12 @@ def test_a_staged_run_ends_as_the_program_run_chunk_by_chunk(monkeypatch):
             else:
                 assert not any(got), program
             assert session.runtime.most <= 1, program
-        staged += len(session.staged["p"]) > 1
-    assert staged > 200, staged                     # 283 of them run in more than one stage
+        stages = session.staged["p"]
+        staged += len(stages) > 1
+        shared += any(len({n for n, group in enumerate(stages) for s in group if b in prototype._footprint(s)[0]}) > 1
+                      and any(s["op"] == "host.kv_store" and s["in"][0] == b for s in program)
+                      for b in ("kv[0]", "kv[1]"))
+    assert staged > 600 and shared > 150, (staged, shared)      # 809, and 225 that read a cache in later stages
 
 
 def test_a_failed_run_leaves_no_on_demand_function_beside_the_next():
@@ -748,3 +786,34 @@ def test_the_runtime_takes_two_part_decay_and_refuses_the_others(two_part, tmp_p
     (copy / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(BundleError, match="scaled decay"):
         prototype.Runtime(copy, "cpu_only")
+
+
+def test_shared_and_windowed_kv_give_mlxs_logits_when_the_interpreter_runs_each_call(gemma4):
+    """The gemma4 bundle's step programs, host ops and session, in float32: 79 tokens in two chunks, both past the
+    window of 12, then six decode steps, each step's logits within 2e-3 of MLX's and its argmax MLX's; the same tokens
+    by decode steps alone. A prefill runs in a stage per call, though two calls read the caches of the call before
+    them."""
+    path, work, model = gemma4
+    runtime = prototype.Runtime(path, "cpu_only")
+    session = InterpretedSession(runtime, work)
+    tokens, logits = session.generate(PROMPT, 6)
+    errs, agree, _ = errors(model, PROMPT, tokens, logits)
+    assert max(errs) < 2e-3 and all(agree), (errs, agree)
+    assert [[s["function"] for s in group if s["op"] == "predict"] for group in session.staged["prefill_t128"]] == [
+        [], *([f"sb0{k}.prefill_t128"] for k in range(4))]
+    session = InterpretedSession(runtime, work)
+    session.programs = {k: v for k, v in session.programs.items() if not k.startswith("prefill")}
+    assert session.generate(PROMPT, 6)[0] == tokens
+
+
+@pytest.mark.parametrize("prefill", [True, False])
+def test_core_ml_runs_a_bundle_of_shared_and_windowed_kv_within_fp16s_error(gemma4, prefill):
+    """As test_core_ml_runs_the_bundle_within_fp16s_error, of the gemma4 bundle, whose fp16 error is 7e-3 here."""
+    path, _, model = gemma4
+    session = prototype.Session(prototype.Runtime(path, "cpu_only"))
+    if not prefill:
+        session.programs = {k: v for k, v in session.programs.items() if not k.startswith("prefill")}
+    tokens, logits = session.generate(PROMPT, 6)
+    errs, agree, margins = errors(model, PROMPT, tokens, logits)
+    assert max(errs) < 3e-2 and all(a or m < 2 * e for a, m, e in zip(agree, margins, errs, strict=True)), \
+        (errs, agree, margins)

@@ -4,7 +4,8 @@ bundle directory.
 - `components/text/` holds the back end's packages and their compiled forms (hard links to `lowered/coreml/`, copies
   across volumes, so a bundle beside its workspace takes no second copy of the weights), and `components/<name>/` a
   component authored from a checkpoint of its own (ADR-045's `mtp` drafter) its own; `host/embedding/` the
-  embedding table as the checkpoint stores it (an affine weight's codes, scales and biases, byte for byte);
+  embedding table as the checkpoint stores it (an affine weight's codes, scales and biases, byte for byte), and
+  `host/<name>/` each further table of token rows the spec declares (`host_tables`);
   `tokenizer/` the checkpoint's tokenizer files and chat template; `provenance/` the authored source and spec, the
   toolchain, the device and the calibration statistics palettized weights were weighted by, a checkpoint read from
   a directory named by the directory's name and never by its path on the author's machine; `reports/` the planned
@@ -15,7 +16,7 @@ bundle directory.
   (`decode_t8192`, `prefill_t8192`), each host op with its attributes (ADR-034), each call a `predict` step whose
   bindings are its ports: a value's binding is its id within its program (prefixed with the program's name), a
   persistent state's its state name (`<name>[<layer>]`, the state entry listing the names), the session's inputs
-  `tokens`, `position` and `lengths`. A decode program is the embedding lookup, the stack's program, the head's and
+  `tokens`, `position` and `lengths`. A decode program is the embedding lookups, the stack's program, the head's and
   sampling (the session's sampler, the manifest's defaults, greedy without them); a prefill program stops after the
   stack, so a prompt's last token goes through decode. Decode and head functions load eagerly, prefill functions on
   demand (ADR-031).
@@ -54,6 +55,7 @@ DRAFT = "draft"              # the spec's kind for a drafter component, whose en
 MIN_OS = {"macOS": "27.0.1"}                                    # ADR-030
 UNHASHED = ("reports/verification.json",)
 CHUNK = 1 << 24
+EMBEDDING = "host/embedding"
 MASK_KINDS = {"extend": "verify", "draft": "decode"}     # the drafter's masks: those of the text's entries of its rows
 STEP_FIELDS = {"host.rope_tables": lambda op, entry: {"partial_dims": op.attrs["dims"]},
                "host.make_mask": lambda op, entry: {"kind": MASK_KINDS.get(entry, entry)},
@@ -238,22 +240,61 @@ def _embedding(store, parameter, directory, source):
 ROW_BINDINGS = {"hidden": "h", "embeddings": "e"}
 
 
-def _lookup(program, fmt):
-    """The embedding lookup that makes the program's token rows from the session's tokens, as it takes them: its
-    hidden rows, or its `embeddings` where it has them (the mtp drafter's, whose hidden rows are the driver's)."""
-    role = "embeddings" if any(p.role == "embeddings" for p in program.args) else "hidden"
-    v = program.value_map()[next(p.value for p in program.args if p.role == role)]
-    return {"op": "host.embedding_lookup", "in": "tokens", "out": ROW_BINDINGS[role],
-            "attrs": {"table": "host/embedding", "format": fmt, "shape": list(v.shape), "layout": v.layout,
-                      "dtype": v.dtype}}
+def _tables(spec):
+    """The tables of token rows the text's programs look up: those the spec declares, or the embedding table alone, as
+    the checkpoint has it (`rows` None: whichever rows a program takes, see _lookups). The rows of role `hidden` come
+    from `host/embedding`, the pipelines' embedding; another table has a directory of its name."""
+    declared = spec.get("host_tables") or []
+    if not declared:
+        return [{"rows": None, "path": EMBEDDING}]
+    if [t["rows"] for t in declared].count("hidden") != 1:
+        raise BundleError("the spec's host tables must hold the token rows (role hidden) once")
+    return [{**t, "path": EMBEDDING if t["rows"] == "hidden" else f"host/{t['name']}"} for t in declared]
 
 
-def _binder(program, prefix, hidden="h", hidden_out="h_out"):
-    """A program's value id → its binding: a state's name, the session's inputs and the rows by role (hidden `h`, token
-    embeddings `e`), the rest its id prefixed with the program's name."""
+def _lookups(program, tables):
+    """The embedding lookups that make the program's token rows from the session's tokens, and the bindings of the rows
+    by role. Without declared tables, one: its hidden rows (`h`), or its `embeddings` (`e`) where it has them (the mtp
+    drafter's, whose hidden rows are the driver's). A declared table of role `hidden` makes the hidden rows, and a
+    stack that reads its token rows again further up has them as `embeddings`: the same rows, one binding. A table
+    with `columns` makes each block's rows of its role, `<role>_<L>`, from that block's columns. The first lookup
+    makes the program's own rows, whose shape gives a prefill its chunk."""
+    args, values = {p.role: p.value for p in program.args}, program.value_map()
+    steps, bound = [], dict(ROW_BINDINGS)
+
+    def lookup(role, out, table, columns=None):
+        v = values[args[role]]
+        scale = table.get("scale", 1.0)
+        attrs = {"table": table["path"], "format": table["format"], "shape": list(v.shape), "layout": v.layout,
+                 "dtype": v.dtype, **({"scale": scale} if scale != 1.0 else {}),
+                 **({"columns": columns} if columns else {})}
+        plain = table["path"] == EMBEDDING and "scale" not in attrs and not columns
+        steps.append({"op": "host.embedding_lookup", "in": "tokens", "out": out,
+                      **({} if plain else {"table": table["path"]}), "attrs": attrs})
+
+    for table in tables:
+        rows, width = table["rows"], table.get("columns")
+        if rows is None:
+            rows = "embeddings" if "embeddings" in args else "hidden"
+        elif rows == "hidden":
+            bound["embeddings"] = bound["hidden"]
+        if width is None:
+            lookup(rows, bound.get(rows, rows), table)
+            continue
+        blocks = sorted(int(r.rpartition("_")[2]) for r in args if r.rpartition("_")[0] == rows)
+        if not blocks:
+            raise BundleError(f"{program.name} takes no {rows}, which the spec's host table {table['name']} makes")
+        for L in blocks:
+            lookup(f"{rows}_{L}", f"{rows}_{L}", table, [L * width, (L + 1) * width])
+    return steps, bound
+
+
+def _binder(program, prefix, rows, hidden_out="h_out"):
+    """A program's value id → its binding: a state's name, the token and hidden rows as `rows` binds their roles, the
+    session's inputs and each block's own rows by role, the rest its id prefixed with the program's name."""
     named = {}
     for p in program.args:
-        named[p.value] = p.state or {**ROW_BINDINGS, "hidden": hidden}.get(p.role, p.role)
+        named[p.value] = p.state or rows.get(p.role, p.role)
     for p in program.results:
         named[p.value] = p.state or {"hidden_out": hidden_out}.get(p.role, p.role)
     return lambda vid: named.get(vid, f"{prefix}:{vid}")
@@ -295,10 +336,10 @@ def _io(f, names, ports):
 
 
 def _states(modules):
-    """The component's states by kind, from the lowered modules' declarations: the layers, the bindings' names, the
-    KV caches' capacities (their last axis, ADR-034), the recurrent states' scales, one number when every layer has the
-    same, and how they decay: `two_part` when P8b held each recurrent state as two halves (the modules' `lowering`
-    record; ADR-052), else `plain`. Its modules lowered one way or the other alike, or ValueError."""
+    """The component's states by kind and shape, from the lowered modules' declarations: the layers, the bindings'
+    names, the KV caches' capacities (their last axis, ADR-034), the recurrent states' scales, one number when every
+    layer has the same, and how they decay: `two_part` when P8b held each recurrent state as two halves (the modules'
+    `lowering` record; ADR-052), else `plain`. Its modules lowered one way or the other alike, or ValueError."""
     decays = {m.metadata.get("lowering", {}).get("decay", "plain") for m in modules.values()
               if any(s.kind == "recurrent" for s in m.states)}
     if len(decays) > 1:
@@ -311,14 +352,14 @@ def _states(modules):
             if s.capacity == "bucketed":
                 buckets.add(capacity)
             name, _, layer = s.name.partition("[")
-            kind = kinds.setdefault(s.kind, {"layers": {}, "names": {}, "decl": s})
+            shape = (*s.shape[:-1], "T") if s.capacity == "bucketed" else tuple(s.shape)
+            kind = kinds.setdefault((s.kind, shape), {"layers": {}, "names": {}, "decl": s})
             kind["layers"].setdefault(int(layer.rstrip("]")), s.scale)
             kind["names"][name] = None
     out = []
-    for kind, found in sorted(kinds.items()):
+    for (kind, shape), found in sorted(kinds.items(), key=lambda k: (k[0][0], min(k[1]["layers"]))):
         s, layers = found["decl"], sorted(found["layers"])
-        shape = [*s.shape[:-1], "T"] if s.capacity == "bucketed" else list(s.shape)
-        entry = {"kind": kind, "layers": layers, "shape_per_layer": shape, "dtype": s.dtype,
+        entry = {"kind": kind, "layers": layers, "shape_per_layer": list(shape), "dtype": s.dtype,
                  "names": list(found["names"])}
         if kind == "kv":
             entry.update(buckets=sorted(b for b in buckets if b is not None), pattern="readonly_io")
@@ -326,7 +367,7 @@ def _states(modules):
             entry["update"] = "overwrite"
         if kind == "recurrent":
             scales = [found["layers"][layer] for layer in layers]
-            entry.update(decay=decays.pop() if decays else "plain",
+            entry.update(decay=next(iter(decays), "plain"),
                          scale=scales[0] if len(set(scales)) == 1 else scales)
         out.append(entry)
     return out
@@ -465,7 +506,12 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
                 if desc["states"]:
                     entry["states"] = io_in(desc["states"])
                 functions[component].append(entry)
-        host_bytes, fmt = _embedding(store, embedding, partial / "host" / "embedding", source)
+        tables, host_bytes = _tables(spec), 0
+        for table in tables:
+            size, table["format"] = _embedding(store, table.get("parameter", embedding), partial / table["path"],
+                                               source)
+            host_bytes += size
+        plain = [{**_tables({})[0], "format": next(t["format"] for t in tables if t["path"] == EMBEDDING)}]
         sampling, eos = _sampling(source, store.directory), _eos_ids(source, store.directory)
         tokenizer = partial / "tokenizer"
         tokenizer.mkdir()
@@ -492,10 +538,10 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
                     "path": w.path, "source_format": w.source_format, "target_encoding": w.target_encoding,
                     "content_hash": w.content_hash, **({"component": component} if component != COMPONENT else {})}
         (reports / "weights.json").write_text(json.dumps(encodings, indent=2, sort_keys=True) + "\n")
-        programs = {c: _programs({f: m for f, m in modules.items() if component_of(m) == c}, index, fmt)
-                    for c in order}
-        rope = next((s["attrs"] for steps in programs[COMPONENT].values() for s in steps
-                     if s["op"] == "host.rope_tables"), None)
+        programs = {c: _programs({f: m for f, m in modules.items() if component_of(m) == c}, index,
+                                 tables if c == COMPONENT else plain) for c in order}
+        ropes = [s["attrs"] for steps in programs[COMPONENT].values() for s in steps if s["op"] == "host.rope_tables"]
+        one = len({(r["dims"], r.get("base")) for r in ropes}) == 1 and "base" in ropes[0]
         declared = {c["name"]: c for c in spec["components"]}
         every = [f for c in order for f in functions[c]]
         reasons = [f"{f['package'].rsplit('/', 1)[-1].removesuffix('.mlpackage')}.{f['name']} is planned "
@@ -527,7 +573,7 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
                             "dims": {k: v for k, v in declared[c]["dims"].items() if isinstance(v, int)},
                             "states": _states({f: m for f, m in modules.items() if component_of(m) == c}),
                             "functions": functions[c], "step_programs": programs[c]} for c in order],
-            "pipelines": _pipelines(rope, programs[COMPONENT],
+            "pipelines": _pipelines(ropes[0] if one else None, programs[COMPONENT],
                                     [c for c in order if declared[c]["kind"] == DRAFT]),
             **({"sampling_defaults": sampling} if sampling else {}),
             "eos_token_ids": eos,                       # [] for none, so that a bundle without it is an older one
@@ -553,7 +599,8 @@ def _pipelines(rope, text_programs, drafters):
     """The manifest's pipelines: `chat`, the text decoded one token a step (`autoregressive`), and, when the text has
     a verify program and the bundle a drafter component, `speculative` (ABI 2, ADR-048), the text's verify program
     checking the drafter's drafts; a pipeline lists its target first. ABI 1 runtimes refuse the `speculative` driver,
-    so a bundle with both is read by ABI 2 runtimes only."""
+    so a bundle with both is read by ABI 2 runtimes only. `rope` holds the attributes of the text's rotary embedding,
+    or is None when its blocks rotate by several: each program's steps name their own."""
     host = {"embedding": "host/embedding",
             **({"rope": {"partial_dims": rope["dims"], "theta": rope["base"]}} if rope else {})}
     out = [{"name": "chat", "driver": "autoregressive", "components": [COMPONENT], "host": host}]
@@ -564,9 +611,10 @@ def _pipelines(rope, text_programs, drafters):
     return out
 
 
-def _programs(modules, index, fmt):
+def _programs(modules, index, tables):
     """One component's step programs from its lowered modules (by back end key): each stack module's program, after
-    the embedding lookup, and, for an entry point whose program gives logits, the head at its rows and sampling."""
+    the lookups of its token rows in `tables`, and, for an entry point whose program gives logits, the head at its
+    rows and sampling."""
     heads = {m.metadata["trace"]["seq_len"]: (f, m) for f, m in modules.items()
              if m.metadata["trace"]["entry"] == "head"}
     programs = {}
@@ -577,8 +625,8 @@ def _programs(modules, index, fmt):
         name = m.entry_name
         if name in programs:
             raise BundleError(f"two modules make step program {name}")
-        steps = [_lookup(m.functions[0], fmt),
-                 *_steps(m, entry, index["calls"][f], index, _binder(m.functions[0], name))]
+        lookups, bound = _lookups(m.functions[0], tables)
+        steps = [*lookups, *_steps(m, entry, index["calls"][f], index, _binder(m.functions[0], name, bound))]
         rows = m.metadata["trace"]["seq_len"]
         if entry in LOGITS and heads:
             if rows not in heads:
@@ -586,7 +634,7 @@ def _programs(modules, index, fmt):
                                   f"head lowered at S = {rows}: trace the head at it")
             head = heads[rows]
             steps += _steps(head[1], "head", index["calls"][head[0]], index,
-                            _binder(head[1].functions[0], f"{name}.head", hidden="h_out"))
+                            _binder(head[1].functions[0], f"{name}.head", {"hidden": "h_out"}))
             steps.append({"op": "host.sample", "in": "logits", "out": "next_token"})
         programs[name] = steps
     return programs
@@ -648,6 +696,11 @@ def verify(bundle):
     for c in items(manifest.get("components"), "the manifest's components"):
         for f in items(c.get("functions"), f"component {c.get('name')}'s functions"):
             named(f"function {f.get('name')}", f.get("package"), "package", pathlib.Path.is_dir)
+        programs = c.get("step_programs")
+        steps = [s for p in programs.values() if isinstance(p, list) for s in p] if isinstance(programs, dict) else []
+        read = [s["table"] for s in steps if isinstance(s, dict) and isinstance(s.get("table"), str)]
+        for table in dict.fromkeys(read):
+            named(f"component {c.get('name')}'s lookups", table, "host data", pathlib.Path.is_dir)
     for p in items(manifest.get("pipelines"), "the manifest's pipelines"):
         host = p.get("host")
         if not isinstance(host, dict):

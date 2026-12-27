@@ -15,7 +15,7 @@ evaluation built in. The first target is Qwen3.8-27B at 4-bit on a 24 GB M5 Mac.
 
 | Path | Contents |
 |---|---|
-| `compiler/` | Python package `soliton`: the stages author → trace → lower → package; Soliton's IR and reference interpreter (`ir/`, `interp/`), the lowering passes (`lower/`), the Core ML back end (`backends/coreml/`), weight encodings (`quant/`), the bundle writer (`bundle/`) and the model packages (`models/qwen3_5/`) |
+| `compiler/` | Python package `soliton`: the stages author → trace → lower → package; Soliton's IR and reference interpreter (`ir/`, `interp/`), the lowering passes (`lower/`), the Core ML back end (`backends/coreml/`), weight encodings (`quant/`), the bundle writer (`bundle/`) and the model packages (`models/qwen3_5/`, `models/gemma4/`) |
 | `runtime/` | Swift package `SolitonRuntime`, which runs a bundle's step programs, and its C ABI `CSoliton`; in `runtime/python/`, `soliton_runtime`: the bundle reader, the prototype runtime and the binding to the C ABI |
 | `harness/` | Python package `soliton_harness`, the judge: strict records, verdict statistics and the results store; device probes (`soliton probe`), placement verification (`soliton placement`), benchmarks against `mlx/gpu` (`soliton bench`), evaluation against MLX references (`soliton eval`) and the speculative driver's recorded streams (`soliton speculate`); the Swift bench driver in `harness/driver/` (bundle runs through the C ABI, compute-plan reports, signposted diagnostic runs, weight residency) |
 | `schemas/` | JSON schemas (v1) for the model spec, IR, bundle manifest, device profile, harness records, evaluation reports, benchmark matrices and prompt sets, with valid and invalid fixtures |
@@ -40,6 +40,11 @@ rungs. The rungs' state, as `compiler/soliton/models/qwen3_5/__init__.py` record
 | Qwen3.5-0.8B 4-bit | converted in `exact`; parity, the oracles and long context pass on the Neural Engine |
 | Qwen3.5-9B 4-bit | converted and placed on the Neural Engine; **three eval gates fail** (one boundary position, two greedy pins and the last long-context band), where an fp16 MLX run of the same weights passes |
 | Qwen3.8-27B 4-bit | converts, every function `ne_planned`; not yet run against the contract, since the 9B rung must pass first |
+
+Beside the contract's family, `compiler/soliton/models/gemma4/` holds Gemma 4's text decoder (E2B's shape:
+per-layer embeddings, sliding-window and full attention, KV caches that blocks share). Its tiny random config
+converts, and both runtimes run its bundle on Core ML's CPU within fp16's error of MLX; no real checkpoint of it has
+been evaluated yet. Its images, audio and drafter are not supported.
 
 Three gates differ from the contract's first draft. Each change was the maintainer's, and the trust lock
 (`tools/trust-policy.lock`) records its approval:

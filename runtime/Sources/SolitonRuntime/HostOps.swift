@@ -4,12 +4,13 @@ import Foundation
 /// (`soliton.interp.lowered`, ADR-034), value for value, from its attributes and its arguments, into output tensors
 /// the session keeps from step to step.
 enum HostOps {
-    static let names: Set<String> = ["host.embedding_lookup", "host.rope_tables", "host.make_mask", "host.row_mask",
-                                     "host.conv_select", "host.kv_store", "host.logits_merge", "host.sample"]
+    static let names: Set<String> = ["host.embedding_lookup", "host.rope_tables", "host.make_mask", "host.kv_window",
+                                     "host.row_mask", "host.conv_select", "host.kv_store", "host.logits_merge",
+                                     "host.sample"]
     /// The additive mask value of host-built masks, as the interpreter's.
     static let masked: Float = -40000
 
-    /// What host ops need from their session: the embedding table and the sampler of `host.sample`.
+    /// What host ops need from their session: the table a lookup reads and the sampler of `host.sample`.
     struct Environment {
         let table: EmbeddingTable?
         let sample: (UnsafeBufferPointer<Float>) throws -> Int32
@@ -22,7 +23,7 @@ enum HostOps {
         switch op {
         case "host.embedding_lookup":
             guard let table else { throw SolitonError.runtime("no embedding table") }
-            return [(dtype, [1, table.width, 1, try arg(args, 0).count])]
+            return [(dtype, [1, try columns(attrs, of: table).count, 1, try arg(args, 0).count])]
         case "host.rope_tables":
             let s = try attrs["chunk"].map { try int($0, "chunk") } ?? arg(args, 0).count
             let shape = [1, 1, try int(attrs["dims"], "dims"), s]
@@ -32,6 +33,12 @@ enum HostOps {
             let (keys, overflow) = t.addingReportingOverflow(s)
             guard !overflow else { throw SolitonError.format("a mask of capacity \(t) and chunk \(s)") }
             return [(dtype, [1, keys, 1, s])]
+        case "host.kv_window":
+            let cache = try arg(args, 0), w = try int(attrs["window"], "window")
+            guard cache.shape.count == 4, w > 0, w <= cache.shape[3] else {
+                throw SolitonError.format("a window of \(w) over a KV cache \(cache.shape)")
+            }
+            return [(cache.dtype, Array(cache.shape[0..<3]) + [w])]
         case "host.row_mask":
             return [(dtype, [1, 1, 1, try int(attrs["chunk"], "chunk")])]
         case "host.conv_select":
@@ -63,9 +70,10 @@ enum HostOps {
     static func run(_ op: String, _ args: [Tensor], _ attrs: [String: JSON], into outputs: [Tensor],
                     _ env: Environment) throws -> [Tensor] {
         switch op {
-        case "host.embedding_lookup": try embeddingLookup(args, outputs[0], env)
+        case "host.embedding_lookup": try embeddingLookup(args, attrs, outputs[0], env)
         case "host.rope_tables": try ropeTables(args, attrs, outputs[0], outputs[1])
         case "host.make_mask": try makeMask(args, attrs, outputs[0])
+        case "host.kv_window": try kvWindow(args, attrs, outputs[0])
         case "host.row_mask": try rowMask(args, attrs, outputs[0])
         case "host.conv_select": try convSelect(args, attrs, outputs[0])
         case "host.kv_store": return [try kvStore(args)]
@@ -111,20 +119,32 @@ enum HostOps {
         }
     }
 
-    /// The token rows (S,) as a BC1S input (1, D, 1, S).
-    static func embeddingLookup(_ args: [Tensor], _ out: Tensor, _ env: Environment) throws {
+    /// The columns [begin, end) of a table's rows that a lookup takes: all of them, or its `columns`.
+    static func columns(_ attrs: [String: JSON], of table: EmbeddingTable) throws -> Range<Int> {
+        guard let given = attrs["columns"] else { return 0..<table.width }
+        let ends = (given.array ?? []).compactMap(\.int)
+        guard ends.count == 2, given.array?.count == 2, ends[0] >= 0, ends[0] < ends[1], ends[1] <= table.width else {
+            throw SolitonError.format("a lookup of columns \(given.pythonDumps()) of a table \(table.width) wide")
+        }
+        return ends[0]..<ends[1]
+    }
+
+    /// The token rows (S,), or their `columns`, as a BC1S input (1, D, 1, S), each value times `scale` in float32.
+    static func embeddingLookup(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor, _ env: Environment) throws {
         guard let table = env.table else { throw SolitonError.runtime("no embedding table") }
-        let ids = try arg(args, 0), s = ids.count, width = table.width
-        var row = [Float](repeating: 0, count: width)
+        let ids = try arg(args, 0), s = ids.count, columns = try columns(attrs, of: table)
+        let scale = Float(try attrs["scale"].map { try double($0, "scale") } ?? 1)
+        let groups = table.groups(covering: columns), skipped = columns.lowerBound - groups.lowerBound * table.unit
+        var row = [Float](repeating: 0, count: groups.count * table.unit)
         for j in 0..<s {
             let id = try ids.integer(at: j)
-            try row.withUnsafeMutableBufferPointer { try table.row(id, into: $0.baseAddress!) }
-            for d in 0..<width { store(out, d * s + j, row[d]) }
+            try row.withUnsafeMutableBufferPointer { try table.row(id, groups: groups, into: $0.baseAddress!) }
+            for d in 0..<columns.count { store(out, d * s + j, row[skipped + d] * scale) }
         }
     }
 
     /// cos and sin (1, 1, dims, S) at offset + 0 … chunk − 1 (or at the positions given), each half repeated for the
-    /// rotate-half form, from float64.
+    /// rotate-half form, from float64; the angles' frequencies come from `base`, or are `inverse_frequencies`.
     static func ropeTables(_ args: [Tensor], _ attrs: [String: JSON], _ cos: Tensor, _ sin: Tensor) throws {
         let first = try arg(args, 0)
         let positions: [Int]
@@ -136,8 +156,16 @@ enum HostOps {
         }
         let dims = try int(attrs["dims"], "dims"), half = dims / 2, s = positions.count
         guard dims % 2 == 0 else { throw SolitonError.format("RoPE over \(dims) dimensions, an odd number") }
-        let base = try double(attrs["base"], "base"), scale = attrs["scale"]?.double ?? 1.0
-        let inverse = (0..<half).map { Foundation.pow(base, Double(-2 * $0) / Double(dims)) }
+        let scale = attrs["scale"]?.double ?? 1.0, inverse: [Double]
+        if let given = attrs["inverse_frequencies"] {
+            inverse = try (given.array ?? []).map { try double($0, "inverse_frequencies") }
+            guard inverse.count == half else {
+                throw SolitonError.format("\(inverse.count) inverse frequencies for RoPE over \(dims) dimensions")
+            }
+        } else {
+            let base = try double(attrs["base"], "base")
+            inverse = (0..<half).map { Foundation.pow(base, Double(-2 * $0) / Double(dims)) }
+        }
         for (j, p) in positions.enumerated() {
             let scaled = Double(p) * scale
             for c in 0..<half {
@@ -152,19 +180,40 @@ enum HostOps {
     }
 
     /// Query i (at position offset + i) reads the cache columns before the offset and the real new rows up to i:
-    /// `readonly_io` keys are [T cache columns ; S new rows]. (1, T + S, 1, S).
+    /// `readonly_io` keys are [T cache columns ; S new rows]. (1, T + S, 1, S). With a `window` W the cache columns are
+    /// kvWindow's, positions offset − W …, and query i also reads no position W or more before its own.
     static func makeMask(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor) throws {
         let offset = try arg(args, 0).scalar(), t = try int(attrs["capacity"], "capacity")
         let s = try int(attrs["chunk"], "chunk")
         let length = args.count > 1 ? try args[1].scalar() : s
+        let window = try attrs["window"].map { try int($0, "window") }
+        guard window == nil || window == t else {
+            throw SolitonError.format("a mask of window \(window!) over \(t) cache columns")
+        }
         guard attrs["pattern"]?.string == "readonly_io" else {
             throw SolitonError.format("the runtime builds readonly_io masks, not \(BundleSchema.python(attrs["pattern"]))")
         }
         for j in 0..<(t + s) {
             for i in 0..<s {
-                let keep = j < t ? j < offset : (j - t <= i && j - t < length)
+                let real = j < t ? (window == nil ? j < offset : j >= t - offset) : (j - t <= i && j - t < length)
+                let keep = real && (window == nil || j > i)         // key j is position offset − W + j
                 store(out, j * s + i, keep ? Float(0) : masked)
             }
+        }
+    }
+
+    /// The cache columns (1, C, 1, W) of positions offset − W … offset − 1, for `window` W; zeros before position 0.
+    static func kvWindow(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor) throws {
+        let cache = try arg(args, 0), offset = try arg(args, 1).scalar(), t = cache.shape[3], w = out.shape[3]
+        guard offset >= 0, offset <= t else {
+            throw SolitonError.capacity("the KV cache holds \(t) positions; a window that ends at \(offset) is past it")
+        }
+        try cache.ensureHostAccess()
+        let rows = cache.count / t, size = cache.byteCount / cache.count, n = min(w, offset)
+        for r in 0..<rows {
+            let to = out.pointer + r * w * size
+            memset(to, 0, (w - n) * size)
+            (to + (w - n) * size).copyMemory(from: cache.pointer + (r * t + offset - n) * size, byteCount: n * size)
         }
     }
 

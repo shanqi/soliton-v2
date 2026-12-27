@@ -22,6 +22,7 @@ from safetensors.numpy import save_file
 from soliton import cli, interp, ir
 from soliton.backends import coreml
 from soliton.lower import weights as P5
+from soliton.models.gemma4.tests import configs as gemma4_configs
 from soliton.models.qwen3_5.tests.configs import write_tiny, write_tiny_drafter
 
 SCHEMA = json.loads((pathlib.Path(__file__).resolve().parents[2] / "schemas" / "soliton-ir.v1.schema.json").read_text())
@@ -313,11 +314,22 @@ def test_lower_refuses_a_count_that_is_not_positive(traced_work, capsys):
     assert "positive" in capsys.readouterr().err
 
 
+# Each family's tiny checkpoint at a real model's widths, and how many functions its packages have.
+WIDER = {
+    "qwen3_5": (write_tiny, {"hidden_size": 2048, "intermediate_size": 6144, "vocab_size": 16384}, 6),
+    "gemma4": (gemma4_configs.write_tiny, {
+        "hidden_size": 1536, "intermediate_size": 2048, "num_attention_heads": 8, "head_dim": 256,
+        "global_head_dim": 512, "hidden_size_per_layer_input": 256, "vocab_size": 16384,
+        "vocab_size_per_layer_input": 16384}, 12)}
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Core ML needs macOS")
-def test_every_function_of_a_wider_bundle_is_planned_on_the_neural_engine(tmp_path):
-    """Step 1.5's residency check, from Core ML's compute plan (nothing runs): at 8× the tiny model's width, every
-    function of every package is planned wholly on the Neural Engine. At the tiny width every op is supported there
-    too, but the plan keeps the decode and head functions on the CPU, as it keeps small graphs (EXP-0007)."""
+@pytest.mark.parametrize("family", sorted(WIDER))
+def test_every_function_of_a_wider_bundle_is_planned_on_the_neural_engine(tmp_path, family):
+    """Step 1.5's residency check, from Core ML's compute plan (nothing runs): at 8× the tiny model's width, or at
+    Gemma 4 E2B's and its head dimensions, every function of every package is planned wholly on the Neural Engine. At
+    the tiny width every op is supported there too, but the plan keeps the decode and head functions on the CPU, as it
+    keeps small graphs (EXP-0007)."""
     from soliton_harness import hardware
     try:
         if not hardware.driver_path().exists():
@@ -325,8 +337,8 @@ def test_every_function_of_a_wider_bundle_is_planned_on_the_neural_engine(tmp_pa
     except hardware.HardwareError as exc:
         pytest.skip(f"no plan here: {exc}")
     (tmp_path / "wide").mkdir()
-    checkpoint = write_tiny(tmp_path / "wide", mx.bfloat16, hidden_size=2048, intermediate_size=6144,
-                            vocab_size=16384)
+    write, config, functions = WIDER[family]
+    checkpoint = write(tmp_path / "wide", mx.bfloat16, **config)
     work = tmp_path / "w"
     assert run("author", checkpoint, "-w", work) == 0
     assert run("trace", checkpoint, "-w", work, "--shape", "decode=1,128", "--shape", "prefill=64,128",
@@ -342,7 +354,7 @@ def test_every_function_of_a_wider_bundle_is_planned_on_the_neural_engine(tmp_pa
                                    "--store", str(tmp_path / "store")], capture_output=True, text=True)
             planned[name, function] = "plan: neural_engine 100.0%" in proc.stdout and \
                 "verdict: ne_planned" in proc.stdout
-    assert len(planned) == 6 and all(planned.values()), planned
+    assert len(planned) == functions and all(planned.values()), planned
 
 
 @pytest.fixture(scope="module")

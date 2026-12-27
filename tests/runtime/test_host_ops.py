@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from swift_fixtures import LOOKUPS, WINDOWS
 
 from soliton.interp import lowered
 from soliton_runtime import bundle, prototype
@@ -16,7 +17,7 @@ from soliton_runtime import bundle, prototype
 
 class FakeSession:
     def __init__(self, table=None):
-        self.runtime = type("R", (), {"table": table})()
+        self.runtime = type("R", (), {"table": table, "tables": {}})()
         self.sampler = prototype.greedy
 
 
@@ -28,7 +29,9 @@ def same(runtime_out, reference_out):
 
 @pytest.mark.parametrize("attrs", [{"dims": 16, "base": 1e7, "scale": 1.0, "chunk": 1, "dtype": "fp16"},
                                    {"dims": 64, "base": 1e4, "scale": 0.5, "chunk": 64, "dtype": "fp16"},
-                                   {"dims": 32, "base": 1e6, "chunk": 8, "dtype": "fp32"}])
+                                   {"dims": 32, "base": 1e6, "chunk": 8, "dtype": "fp32"},
+                                   {"dims": 8, "inverse_frequencies": [1.0, 0.03, 0.0, 0.0], "chunk": 4,
+                                    "dtype": "fp16"}])
 @pytest.mark.parametrize("offset", [0, 13, 8191])
 def test_rope_tables(attrs, offset):
     args = [np.array(offset, np.int32)]
@@ -40,6 +43,26 @@ def test_make_mask(offset, chunk, length):
     attrs = {"capacity": 32, "chunk": chunk, "pattern": "readonly_io", "dtype": "fp16"}
     args = [np.array(offset, np.int32)] + ([] if length is None else [np.array([length], np.int32)])
     same(prototype.make_mask(FakeSession(), args, attrs), lowered.make_mask(args, attrs))
+
+
+@pytest.mark.parametrize("offset, chunk, length", WINDOWS)
+def test_make_mask_of_a_window(offset, chunk, length):
+    """Query i reads the real positions from offset + i − W + 1 to its own, of a window's columns and the chunk's."""
+    attrs = {"capacity": 6, "chunk": chunk, "pattern": "readonly_io", "dtype": "fp16", "window": 6}
+    args = [np.array(offset, np.int32)] + ([] if length is None else [np.array([length], np.int32)])
+    got = prototype.make_mask(FakeSession(), args, attrs)
+    same(got, lowered.make_mask(args, attrs))
+    for i in range(chunk):
+        read = {offset - 6 + j for j in range(6 + chunk) if got[0][0, j, 0, i] == 0}
+        assert read == {p for p in range(offset + i - 5, offset + i + 1)
+                        if 0 <= p < offset + (chunk if length is None else length)}, i
+
+
+@pytest.mark.parametrize("window, offset", [(6, 0), (6, 4), (6, 6), (6, 15), (16, 16), (1, 3)])
+def test_kv_window(window, offset):
+    cache = np.random.default_rng(5).standard_normal((1, 3, 1, 16)).astype(np.float16)
+    args, attrs = [cache, np.array(offset, np.int32)], {"window": window}
+    same(prototype.kv_window(FakeSession(), args, attrs), lowered.kv_window(args, attrs))
 
 
 @pytest.mark.parametrize("length", [0, 3, 8, 11])
@@ -74,8 +97,10 @@ def test_logits_merge_and_greedy_sample():
     same(prototype.sample(FakeSession(), merged, {}), lowered.sample(merged, {}))
 
 
-def test_embedding_lookup_dequantizes_the_tables_rows(tmp_path):
-    """An MLX 4-bit table written as the bundle writer writes host/embedding: rows equal the interpreter's lookup."""
+@pytest.mark.parametrize("change", LOOKUPS, ids=str)
+def test_embedding_lookup_dequantizes_the_tables_rows(tmp_path, change):
+    """An MLX 4-bit table written as the bundle writer writes host/embedding: rows, or a range of their columns, scaled
+    or not, equal the interpreter's lookup and MLX's."""
     mx.random.seed(3)
     table = nn.Embedding(96, 128)
     table.set_dtype(mx.bfloat16)
@@ -93,15 +118,20 @@ def test_embedding_lookup_dequantizes_the_tables_rows(tmp_path):
     (tmp_path / "embedding.json").write_text(json.dumps({"parameter": "t.weight", "format": fmt,
                                                          "tensors": list(parts)}))
     ids = np.array([0, 5, 95, 5, 17], np.int32)
-    attrs = {"shape": [1, 128, 1, 5], "layout": "bc1s", "dtype": "fp16"}
+    begin, end = change.get("columns", [0, 128])
+    attrs = {"shape": [1, end - begin, 1, 5], "layout": "bc1s", "dtype": "fp16", **change}
+    named = FakeSession()
+    named.runtime.tables = {"host/rows": prototype.EmbeddingTable(tmp_path)}
     got = prototype.embedding_lookup(FakeSession(prototype.EmbeddingTable(tmp_path)), [ids], attrs)
+    same(got, prototype.embedding_lookup(named, [ids], attrs, table="host/rows"))
     stored = tuple(np.asarray(a.view(mx.uint16) if k != "t.weight" else a) for k, a in
                    {k: v for k, (v, _) in parts.items()}.items())
     stored = (stored[0], (np.asarray(stored[1], np.uint32) << 16).view(np.float32),
               (np.asarray(stored[2], np.uint32) << 16).view(np.float32))
-    want = lowered.embedding_lookup([stored, ids], {**fmt, "dtype": "fp16"})
+    want = lowered.embedding_lookup([stored, ids], {**fmt, **attrs})
     same(got, want)
-    np.testing.assert_allclose(got[0][0, :, 0, :].T, np.asarray(q(mx.array(ids)).astype(mx.float32)), atol=1e-2)
+    scale, rows = change.get("scale", 1.0), np.asarray(q(mx.array(ids)).astype(mx.float32))
+    np.testing.assert_allclose(got[0][0, :, 0, :].T, rows[:, begin:end] * scale, atol=1e-2 * max(scale, 1))
 
 
 def manifest(**change):
@@ -124,6 +154,9 @@ def manifest(**change):
      "a predict step with unknown fields cache"),
     ({"components": [{"name": "text", "states": [], "step_programs": {"d": [{"op": "host.sample", "seed": 1}]}}]},
      "a host.sample step with unknown fields seed"),
+    ({"components": [{"name": "text", "states": [], "step_programs": {
+        "d": [{"op": "host.embedding_lookup", "table": "host/rows", "scale": 2.0}]}}]},
+     "a host.embedding_lookup step with unknown fields scale"),
     ({"pipelines": [{"name": "chat", "driver": "autoregressive", "speed": 2}]}, "pipeline chat: unknown fields speed"),
     ({"pipelines": [{"name": "chat", "driver": "autoregressive", "host": {"embedding": "e", "lm_head": "h"}}]},
      "pipeline chat host: unknown fields lm_head"),

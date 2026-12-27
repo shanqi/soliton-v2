@@ -18,8 +18,8 @@ why = "one test's four variants, in conftest.py's CRASH_ON_CORE_ML: Core ML ends
 
 [[python-compiler]]
 reason = "needs a Neural Engine for Core ML to plan on"
-count = 1
-why = "the test that every function of a wider bundle is planned on the Neural Engine: the runner has none, and Core ML plans every op on the CPU"
+count = 2
+why = "the test that every function of a wider bundle is planned on the Neural Engine, for each model family: the runner has none, and Core ML plans every op on the CPU"
 
 [[python-rest]]
 reason = "needs a Neural Engine for Core ML to plan on"

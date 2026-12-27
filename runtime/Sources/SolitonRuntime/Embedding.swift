@@ -1,8 +1,8 @@
 import Foundation
 
-/// The bundle's embedding table (`host/embedding`), memory-mapped and dequantized one row at a time, as the
-/// prototype's `EmbeddingTable`: MLX's affine codes, LSB-first in uint32 words, times their group's scale plus its
-/// bias, in float32; or a float table as stored.
+/// A table of the bundle's token rows (`host/embedding`, or one a lookup names), memory-mapped and dequantized one
+/// row, or some of its groups of columns, at a time, as the prototype's `EmbeddingTable`: MLX's affine codes,
+/// LSB-first in uint32 words, times their group's scale plus its bias, in float32; or a float table as stored.
 final class EmbeddingTable {
     struct Stored {
         let dtype: String
@@ -100,8 +100,16 @@ final class EmbeddingTable {
         }
     }
 
-    /// The row of `id` as float32, into `out` (width values).
-    func row(_ id: Int, into out: UnsafeMutablePointer<Float>) throws {
+    /// The columns a row is read by: an affine table's groups, else single columns.
+    var unit: Int { kind == "affine" ? groupSize : 1 }
+
+    /// The groups of `unit` columns that hold `columns`.
+    func groups(covering columns: Range<Int>) -> Range<Int> {
+        columns.lowerBound / unit..<(columns.upperBound + unit - 1) / unit
+    }
+
+    /// The row of `id` over the groups `taken` as float32, into `out` (as many times `unit` values).
+    func row(_ id: Int, groups taken: Range<Int>, into out: UnsafeMutablePointer<Float>) throws {
         guard id >= 0 && id < rows else {
             throw SolitonError.invalid("token \(id) is outside the embedding table's \(rows) rows")
         }
@@ -109,13 +117,13 @@ final class EmbeddingTable {
             let base = raw.baseAddress!
             if kind != "affine" {
                 let t = tensors[names[0]]!
-                for d in 0..<width { out[d] = EmbeddingTable.float(base, t, id * width + d) }
+                for d in taken { out[d - taken.lowerBound] = EmbeddingTable.float(base, t, id * width + d) }
                 return
             }
             let codes = tensors[names[0]]!, scales = tensors[names[1]]!, biases = tensors[names[2]]!
             let perWord = 32 / bits, mask = UInt32((1 << bits) - 1), groups = width / groupSize
-            let words = base + codes.offset + 4 * id * (width / perWord)
-            for g in 0..<groups {
+            let words = base + codes.offset + 4 * id * (width / perWord), first = taken.lowerBound * groupSize
+            for g in taken {
                 let scale = EmbeddingTable.float(base, scales, id * groups + g)
                 let bias = EmbeddingTable.float(base, biases, id * groups + g)
                 for w in g * groupSize / perWord..<(g + 1) * groupSize / perWord {
@@ -123,7 +131,7 @@ final class EmbeddingTable {
                     for k in 0..<perWord {
                         let q = (word >> UInt32(k * bits)) & mask
                         let scaled = Float(q) * scale         // two roundings, as NumPy's product, then its sum
-                        out[w * perWord + k] = scaled + bias
+                        out[w * perWord + k - first] = scaled + bias
                     }
                 }
             }

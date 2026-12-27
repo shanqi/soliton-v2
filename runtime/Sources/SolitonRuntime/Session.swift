@@ -1,12 +1,14 @@
 import Foundation
 import os
 
-/// A bundle's component opened for running (11-runtime.md): its manifest, its embedding table, and the model host
+/// A bundle's component opened for running (11-runtime.md): its manifest, its embedding tables, and the model host
 /// that loads its functions. Sessions on one runtime run their step programs one at a time.
 public final class Runtime {
     public let bundle: BundleManifest
     let host: ModelHost
     let table: EmbeddingTable?
+    /// The tables its lookups name, by the path they name.
+    let tables: [String: EmbeddingTable]
     /// Shared with the runtime of the drafter component opened beside it, so that the step programs of one bundle's
     /// sessions run one at a time.
     let lock: NSRecursiveLock
@@ -30,7 +32,11 @@ public final class Runtime {
                 checkHash: Bool = false, kvBuffers: KVBuffers = .surface, loading: LoadPolicy = .ahead,
                 residency: SpeculativeResidency = .verify, loader: FunctionLoader? = nil) throws {
         bundle = try BundleManifest(url: url, component: component, checkHash: checkHash)
-        table = try EmbeddingTable(directory: bundle.embedding)
+        let embedding = try EmbeddingTable(directory: bundle.embedding), directory = bundle.embedding.standardizedFileURL
+        table = embedding
+        tables = try bundle.tables.mapValues {
+            $0.standardizedFileURL == directory ? embedding : try EmbeddingTable(directory: $0)
+        }
         host = ModelHost(bundle: bundle, loader: loader ?? CoreMLLoader(units: units), policy: loading)
         lock = NSRecursiveLock()
         self.kvBuffers = kvBuffers
@@ -42,6 +48,7 @@ public final class Runtime {
          residency: SpeculativeResidency = .verify) {
         self.bundle = bundle
         table = nil
+        tables = [:]
         host = ModelHost(bundle: bundle, loader: loader, policy: loading)
         lock = NSRecursiveLock()
         self.kvBuffers = kvBuffers
@@ -50,9 +57,13 @@ public final class Runtime {
 
     /// The runtime of another component of the same bundle (a drafter): its own functions and model host, this
     /// runtime's loader, policies, lock and host-op overrides, and its embedding table where both read the same one.
-    private init(beside target: Runtime, bundle: BundleManifest, table: EmbeddingTable?) {
+    private init(beside target: Runtime, bundle: BundleManifest, table: EmbeddingTable?) throws {
         self.bundle = bundle
         self.table = table
+        tables = try bundle.tables.mapValues { directory in
+            let same = target.bundle.tables.first { $0.value.standardizedFileURL == directory.standardizedFileURL }
+            return try same.flatMap { target.tables[$0.key] } ?? EmbeddingTable(directory: directory)
+        }
         host = ModelHost(bundle: bundle, loader: target.host.loader, policy: target.host.policy)
         lock = target.lock
         kvBuffers = target.kvBuffers
@@ -87,8 +98,9 @@ public final class Runtime {
                                       + "its name")
         }
         let sameTable = manifest.embedding.standardizedFileURL == bundle.embedding.standardizedFileURL
-        let runtime = Runtime(beside: self, bundle: manifest,
-                              table: sameTable || table == nil ? table : try EmbeddingTable(directory: manifest.embedding))
+        let runtime = try Runtime(beside: self, bundle: manifest,
+                                  table: sameTable || table == nil ? table
+                                      : EmbeddingTable(directory: manifest.embedding))
         drafterRuntime = runtime
         return runtime
     }
@@ -678,13 +690,14 @@ public final class Session {
     func host(_ step: Step, _ local: inout [String: Tensor]) throws -> [(String, Tensor)] {
         let args = try step.inputs.map { try value($0, local) }
         if let results = try runtime.hostOverride?(self, step, args) { return Array(zip(step.outputs, results)) }
-        let shapes = try HostOps.outputs(step.op, args, step.attrs, table: runtime.table)
+        let table = step.table.map { runtime.tables[$0] } ?? runtime.table
+        let shapes = try HostOps.outputs(step.op, args, step.attrs, table: table)
         if step.namesOutputs && step.op != "host.kv_store" && shapes.count != step.outputs.count {
             throw SolitonError.format("\(step.op) gives \(shapes.count) outputs; the step binds \(step.outputs.count)")
         }
         let outputs = try zip(step.outputs + Array(repeating: "", count: max(0, shapes.count - step.outputs.count)),
                               shapes).map { try output($0, $1.0, $1.1, local, besides: args) }
-        let env = HostOps.Environment(table: runtime.table) { [sampler] in sampler.draw($0) }
+        let env = HostOps.Environment(table: table) { [sampler] in sampler.draw($0) }
         let results = try HostOps.run(step.op, args, step.attrs, into: outputs, env)
         if step.namesOutputs && results.count != step.outputs.count {
             throw SolitonError.format("\(step.op) gives \(results.count) results; the step binds \(step.outputs.count)")

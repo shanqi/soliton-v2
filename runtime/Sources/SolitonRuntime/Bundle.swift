@@ -14,10 +14,11 @@ public enum BundleSchema {
     /// The fields schema v1 defines for each step op, state kind and pipeline.
     public static let stepFields: [String: Set<String>] = {
         var fields: [String: Set<String>] = [:]
-        for op in ["host.embedding_lookup", "host.row_mask", "host.conv_select", "host.decay_scale",
-                   "host.logits_merge", "host.sample"] {
+        for op in ["host.kv_window", "host.row_mask", "host.conv_select", "host.decay_scale", "host.logits_merge",
+                   "host.sample"] {
             fields[op] = ["op", "in", "out", "attrs"]
         }
+        fields["host.embedding_lookup"] = ["op", "table", "in", "out", "attrs"]
         fields["predict"] = ["op", "function", "in", "out", "repeat", "states"]
         fields["host.rope_tables"] = ["op", "partial_dims", "in", "out", "attrs"]
         fields["host.make_mask"] = ["op", "kind", "in", "out", "attrs"]
@@ -202,8 +203,8 @@ public enum BundleSchema {
         return url      // no `..` and no link on the way: under the bundle, wherever the bundle itself resolves to
     }
 
-    /// Every path a manifest names, as (what names it, the path): each function's package, each pipeline's host
-    /// embedding and the fidelity's encodings.
+    /// Every path a manifest names, as (what names it, the path): each function's package, each table its lookups
+    /// name, each pipeline's host embedding and the fidelity's encodings.
     static func namedPaths(_ manifest: JSON) -> [(String, String?)] {
         var out: [(String, String?)] = []
         if let encodings = manifest["fidelity"]?["encodings"] {
@@ -213,6 +214,13 @@ public enum BundleSchema {
             for f in c["functions"]?.array ?? [] {
                 out.append(("component \(python(c["name"])): function \(python(f["name"]))", f["package"]?.string))
             }
+            var tables: [JSON] = []
+            for (_, steps) in (c["step_programs"]?.object ?? [:]).sorted(by: { $0.key < $1.key }) {
+                for table in (steps.array ?? []).compactMap({ $0["table"] }) where !tables.contains(table) {
+                    tables.append(table)
+                }
+            }
+            out += tables.map { ("component \(python(c["name"])): a lookup", $0.string) }
         }
         for p in manifest["pipelines"]?.array ?? [] {
             if let embedding = p["host"]?["embedding"] {
@@ -306,6 +314,9 @@ public struct Step: Sendable {
     /// The states a `predict` step's function keeps in its package's MLState, by binding.
     public let states: [String]
     public let attrs: [String: JSON]
+    /// The table an embedding lookup reads, by its path in the bundle; nil for the pipeline's embedding. A lookup that
+    /// scales its rows or takes some of their columns names its table, so that a reader that knows neither refuses it.
+    public var table: String?
     public let pattern: String?
     public let repeatCount: Int
 
@@ -359,6 +370,8 @@ public struct BundleManifest: Sendable {
     public let programs: [String: [Step]]
     /// The embedding table's directory, from the pipeline that runs the component.
     public let embedding: URL
+    /// The directories of the tables the component's lookups name, by the path they name.
+    public let tables: [String: URL]
     public let eosTokenIDs: [Int]
 
     /// Reads the bundle at `url` for `component`; every path the manifest names must stay inside the bundle. With
@@ -416,6 +429,11 @@ public struct BundleManifest: Sendable {
             programs[name] = try (steps.array ?? []).enumerated().map { try parse.step($1, index: $0, program: name) }
         }
         self.programs = programs
+        var tables: [String: URL] = [:]
+        for table in programs.values.joined().compactMap(\.table) where tables[table] == nil {
+            tables[table] = try BundleSchema.inside(url, table, what: "component \(component): a lookup")
+        }
+        self.tables = tables
         guard let pipeline = (manifest["pipelines"]?.array ?? []).first(where: { p in
             (p["components"]?.array ?? []).contains { $0.string == component }
         }), let embedding = pipeline["host"]?["embedding"]?.string else {
@@ -441,6 +459,7 @@ public struct BundleManifest: Sendable {
         self.functions = functions
         self.programs = programs
         embedding = url
+        tables = [:]
         eosTokenIDs = []
     }
 
@@ -571,7 +590,7 @@ private struct Parse {
                     namedOutputs: predict ? try named(s["out"], "\(what)'s out") : [],
                     inputs: predict ? [] : bindings(s["in"]), outputs: predict ? [] : bindings(s["out"]),
                     namesOutputs: s["out"] != nil, states: bindings(s["states"]),
-                    attrs: s["attrs"]?.object ?? [:], pattern: s["pattern"]?.string,
+                    attrs: s["attrs"]?.object ?? [:], table: s["table"]?.string, pattern: s["pattern"]?.string,
                     repeatCount: s["repeat"]?.int ?? 1)
     }
 }

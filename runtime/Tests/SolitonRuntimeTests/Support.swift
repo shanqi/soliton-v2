@@ -84,7 +84,7 @@ extension Trait where Self == ConditionTrait {
 /// A bundle without compiled models: a manifest of one segment, one head shard and a KV state at capacity 16, and
 /// the fixtures' fp16 embedding table (40 × 24). `change` edits the manifest's text before it is written.
 func syntheticBundle(_ scratch: Scratch, minOS: String = bundleOS, change: (String) -> String = { $0 }) throws -> URL {
-    let embedding = try Fixtures.json("host_ops.json")["embedding"]!.array![1]
+    let embedding = try Fixtures.json("host_ops.json")["embedding"]!.array!.first { $0["described"]!["parameter"]!.string == "e.weight" }!
     try scratch.write("b.soliton/host/embedding/embedding.safetensors", Fixtures.bytes(embedding["parts"]!))
     try scratch.write("b.soliton/host/embedding/embedding.json", embedding["described"]!.pythonDumps())
     let manifest = """

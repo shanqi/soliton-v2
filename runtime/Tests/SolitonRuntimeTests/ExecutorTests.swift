@@ -8,7 +8,8 @@ import Testing
 
 /// A fake function. With int32 ports it mixes, as the prototype's fake session: each output an integer mixed from the
 /// function's index, its inputs in port order and its states, plus the output's port index, each state's next value
-/// mixed from that. With fp16 ports it fills each output with its first input's first value plus one and counts its
+/// mixed from that; of a KV cache, an integer per chunk, it sees those of the chunks before the one its port `i99`
+/// names, as a call's mask shows it. With fp16 ports it fills each output with its first input's first value plus one and counts its
 /// calls in its states. It counts its binds and calls.
 final class FakeFunction: LoadedFunction {
     let spec: FunctionSpec
@@ -72,7 +73,10 @@ final class FakeSite: CallSite {
 
     /// An int32 input's value, from its tensor or, for an arrays-only site, from the memory its array holds.
     func value(_ port: String) -> Int {
-        if let t = inputs[port] { return Int(t.ints()[0]) }
+        if let t = inputs[port] {
+            guard t.count > 1, let chunk = inputs["i99"] else { return Int(t.ints()[0]) }
+            return seen(ints(t), Int(chunk.ints()[0]))
+        }
         return Int(arrays[port]!.withUnsafeBytes { $0.load(as: Int32.self) })
     }
 
@@ -92,7 +96,7 @@ final class FakeSite: CallSite {
             var seed = mixed(function.index, ports.map(value))
             seed = mixed(seed, states.map { Int(fake?.values[$0] ?? 0) })
             for p in states { fake?.values[p] = Float(mixed(seed, [Int(fake?.values[p] ?? 0)])) }
-            for (port, t) in outputs { t.ints()[0] = Int32(seed + Int(port.dropFirst())!) }
+            for (port, t) in outputs { _ = t.filled(Int32(seed + Int(port.dropFirst())!)) }
         } else {
             let first = inputs.keys.sorted().first.map { inputs[$0]!.float(at: 0) } ?? 0
             for t in outputs.values { for i in 0..<t.count { HostOps.store(t, i, first + 1) } }
@@ -199,6 +203,13 @@ final class Residency {
 
 let stateBindings = [["s[0]"], ["s[1]"], [], ["s[0]"]]     // pkg.f0 and pkg.f3 share a state group
 
+/// What a call at chunk `chunk`, or a window read there, sees of a KV cache.
+func seen(_ cache: [Int], _ chunk: Int) -> Int { mixed(7, Array(cache.prefix(chunk))) }
+
+func ints(_ t: Tensor) -> [Int] { (0..<t.count).map { Int(t.ints()[$0]) } }
+
+/// Steps over the inputs, two KV caches and two states, as the prototype's test draws them. Each call is given its
+/// chunk, which says what it sees of a cache.
 func randomProgram(_ r: inout Stream) -> [Step] {
     var available = ["tokens", "position"], steps: [Step] = []
     for i in 0..<r.int(2..<10) {
@@ -211,15 +222,15 @@ func randomProgram(_ r: inout Stream) -> [Step] {
         }
         let id = JSON.number("\(i)")
         if kind < 0.35 {
-            var writes = outs
-            if r.uniform() < 0.1 { writes.append("kv[\(r.int(0..<2))]") }      // some write a cache
+            var writes = outs.enumerated().map { ("o\($0)", $1) }
+            if r.uniform() < 0.1 { writes.append(("o9", "kv[\(r.int(0..<2))]")) }     // some write a cache
             let f = r.int(0..<4)
             steps.append(step(i, op: "predict", function: "pkg.f\(f)",
-                              named: reads.enumerated().map { ("i\($0)", $1) },
-                              out: writes.enumerated().map { ("o\($0)", $1) }, states: stateBindings[f]))
+                              named: reads.enumerated().map { ("i\($0)", $1) } + [("i99", "chunk")],
+                              out: writes, states: stateBindings[f]))
         } else if kind < 0.6 {
             let rebind = r.uniform() < 0.5
-            let inputs = ["kv[\(r.int(0..<2))]", r.choice(available)]
+            let inputs = ["kv[\(r.int(0..<2))]", r.choice(available), "chunk"]
             let named = rebind || r.uniform() < 0.5
             steps.append(step(i, op: "host.kv_store", inputs: inputs, outputs: named ? [inputs[0]] : nil,
                               attrs: ["id": id, "rebind": .bool(rebind)]))
@@ -227,8 +238,11 @@ func randomProgram(_ r: inout Stream) -> [Step] {
         } else if kind < 0.7 {
             steps.append(step(i, op: "host.sample", inputs: [r.choice(available)], outputs: [outs[0]]))
             outs = [outs[0]]
+        } else if kind < 0.85 {
+            outs = [outs.last!]
+            steps.append(step(i, op: "host.kv_window", inputs: ["kv[\(r.int(0..<2))]", "chunk"], outputs: outs))
         } else {
-            steps.append(step(i, op: "host.mix", inputs: reads, outputs: outs,
+            steps.append(step(i, op: "host.mix", inputs: reads.filter { !$0.hasPrefix("kv") }, outputs: outs,
                               attrs: ["id": id, "n": .number("\(outs.count)")]))
         }
         for b in outs where !available.contains(b) { available.append(b) }
@@ -236,16 +250,20 @@ func randomProgram(_ r: inout Stream) -> [Step] {
     return steps
 }
 
-let persistentStates = ["kv[0]": 1, "kv[1]": 2, "s[0]": 3, "s[1]": 4]
+let persistentStates = ["kv[0]": [1, 2, 3, 4], "kv[1]": [5, 6, 7, 8], "s[0]": [3], "s[1]": [4]]
 
 /// The program as written, chunk by chunk: each chunk's bindings, those it writes that persist written there.
-func inOrder(_ steps: [Step], _ chunks: [[String: Int]], _ persistent: inout [String: Int]) -> [[String: Int]] {
+func inOrder(_ steps: [Step], _ chunks: [[String: Int]], _ persistent: inout [String: [Int]]) -> [[String: Int]] {
     var out: [[String: Int]] = [], draws = 0
     for inputs in chunks {
         var local = inputs
-        func get(_ b: String) -> Int { local[b] ?? persistent[b]! }
+        let chunk = inputs["chunk"] ?? 0
+        func get(_ b: String) -> Int {
+            if let v = local[b] { return v }
+            return b.hasPrefix("kv") ? seen(persistent[b]!, chunk) : persistent[b]![0]
+        }
         func set(_ b: String, _ v: Int) {
-            if persistent[b] != nil { persistent[b] = v } else { local[b] = v }
+            if let old = persistent[b] { persistent[b] = old.map { _ in v } } else { local[b] = v }
         }
         for s in steps {
             let id = s.attrs["id"]?.int ?? 0
@@ -253,16 +271,13 @@ func inOrder(_ steps: [Step], _ chunks: [[String: Int]], _ persistent: inout [St
             case "predict":
                 let f = Int(s.function!.filter(\.isNumber))!
                 var seed = mixed(f, s.namedInputs.map { get($0.binding) })
-                seed = mixed(seed, s.states.map { persistent[$0]! })
-                for st in s.states { persistent[st] = mixed(seed, [persistent[st]!]) }
-                for (k, p) in s.namedOutputs.enumerated() { set(p.binding, seed + k) }
+                seed = mixed(seed, s.states.map { persistent[$0]![0] })
+                for st in s.states { persistent[st] = [mixed(seed, persistent[st]!)] }
+                for p in s.namedOutputs { set(p.binding, seed + Int(p.port.dropFirst())!) }
             case "host.kv_store":
-                let v = mixed(id, s.inputs.map(get))
-                if s.attrs["rebind"]!.bool! {
-                    set(s.outputs[0], v)
-                } else {
-                    persistent[s.inputs[0]] = v
-                }
+                persistent[s.inputs[0]]![chunk] = mixed(id, [get(s.inputs[1])])
+            case "host.kv_window":
+                set(s.outputs[0], get(s.inputs[0]))
             case "host.sample":
                 draws += 1
                 set(s.outputs[0], mixed(draws, [get(s.inputs[0])]))
@@ -283,10 +298,11 @@ func mixingRuntime(_ program: [Step], loading: LoadPolicy = .ahead) -> (Runtime,
         functions["pkg.f\(k)"] = FunctionSpec(
             key: "pkg.f\(k)", package: "components/text/pkg.mlpackage", name: "f\(k)", displayName: nil,
             load: k % 2 == 1 ? .onDemand : .eager, inputs: [],
-            outputs: (0..<3).map { TensorPort(name: "o\($0)", shape: int1.shape, dtype: "int32") }, states: states,
+            outputs: (0..<3).map { TensorPort(name: "o\($0)", shape: int1.shape, dtype: "int32") }
+                + [TensorPort(name: "o9", shape: [4], dtype: "int32")], states: states,
             plannedResidency: [:])
     }
-    let states = [StateSpec(kind: "kv", layers: [0, 1], shapePerLayer: [1], dtype: "int32", names: ["kv"], buckets: [],
+    let states = [StateSpec(kind: "kv", layers: [0, 1], shapePerLayer: [4], dtype: "int32", names: ["kv"], buckets: [],
                             pattern: "readonly_io"),
                   StateSpec(kind: "conv", layers: [0, 1], shapePerLayer: [1], dtype: "int32", names: ["s"], buckets: [],
                             pattern: nil)]
@@ -299,10 +315,11 @@ func mixingRuntime(_ program: [Step], loading: LoadPolicy = .ahead) -> (Runtime,
         let values = args.map { Int($0.ints()[0]) }, id = step.attrs["id"]?.int ?? 0
         switch step.op {
         case "host.kv_store":
-            let v = mixed(id, values)
-            if step.attrs["rebind"]!.bool! { return [try int(v)] }
-            args[0].ints()[0] = Int32(v)
-            return [args[0]]
+            let cache = step.attrs["rebind"]!.bool! ? try tensor(ints(args[0])) : args[0]
+            cache.ints()[values[2]] = Int32(mixed(id, [values[1]]))
+            return [cache]
+        case "host.kv_window":
+            return [try int(seen(ints(args[0]), values[1]))]
         case "host.sample":
             draws[ObjectIdentifier(session), default: 0] += 1
             return [try int(mixed(draws[ObjectIdentifier(session)]!, values))]
@@ -315,29 +332,35 @@ func mixingRuntime(_ program: [Step], loading: LoadPolicy = .ahead) -> (Runtime,
     return (runtime, loader)
 }
 
+/// An int32 tensor of these values.
+func tensor(_ values: [Int]) throws -> Tensor {
+    let t = try Tensor(.int32, [values.count])
+    for (i, v) in values.enumerated() { t.ints()[i] = Int32(v) }
+    return t
+}
+
 /// A session with the persistent values the oracle starts from: the KV caches on the host, the states in their groups.
 func mixingSession(_ runtime: Runtime) throws -> Session {
     let session = try runtime.session()
-    session.persistent["kv[0]"] = try int(1)
-    session.persistent["kv[1]"] = try int(2)
+    for b in ["kv[0]", "kv[1]"] { session.persistent[b] = try tensor(persistentStates[b]!) }
     session.groups[.init(package: "pkg", bindings: ["s[0]"])] = .host(maker: "pkg.f0", values: ["s[0]": try int(3)])
     session.groups[.init(package: "pkg", bindings: ["s[1]"])] = .host(maker: "pkg.f1", values: ["s[1]": try int(4)])
     return session
 }
 
 /// Every persistent value the session holds: the KV caches, and the states wherever they are now.
-func persistentValues(_ session: Session) throws -> [String: Int] {
-    var out = ["kv[0]": Int(session.persistent["kv[0]"]!.ints()[0]), "kv[1]": Int(session.persistent["kv[1]"]!.ints()[0])]
+func persistentValues(_ session: Session) throws -> [String: [Int]] {
+    var out = ["kv[0]": ints(session.persistent["kv[0]"]!), "kv[1]": ints(session.persistent["kv[1]"]!)]
     for (group, held) in session.groups {
         switch held {
         case .live(let maker, let state):
             for (port, b) in zip(session.bundle.functions[maker]!.states, group.bindings) {
                 let t = try int(0)
                 try state.read(port.name, into: t)
-                out[b] = Int(t.ints()[0])
+                out[b] = ints(t)
             }
         case .host(_, let values):
-            for (b, t) in values { out[b] = Int(t.float(at: 0)) }
+            for (b, t) in values { out[b] = [Int(t.float(at: 0))] }
         }
     }
     return out
@@ -349,7 +372,7 @@ func persistentValues(_ session: Session) throws -> [String: Int] {
     var r = Stream(7), staged = 0, full = 0
     for _ in 0..<1000 {
         let program = randomProgram(&r)
-        let chunks = (0..<r.int(1..<5)).map { c in ["tokens": 100 + c, "position": 64 * c] }
+        let chunks = (0..<r.int(1..<5)).map { c in ["tokens": 100 + c, "position": 64 * c, "chunk": c] }
         var reference = persistentStates
         let want = inOrder(program, chunks, &reference)
         for keep in [true, false] {

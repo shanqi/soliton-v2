@@ -716,10 +716,17 @@ def blend_state(xs, attrs):
 # ---------------------------------------------------------------------------------------------- host.* (step program)
 @rule("host.embedding_lookup")
 def embedding_lookup(xs, attrs):
-    """Rows of the table for ids (S,), as a BC1S input (1, D, 1, S)."""
+    """Rows of the table for ids (S,), as a BC1S input (1, D, 1, S), each value times `scale` (1 by default); with
+    `columns` [begin, end), those columns of the rows alone."""
     table, ids = arity(xs, 2)
     rank_of(ids, 1)
     ((_, d), dtype), = embedding(xs, attrs)
+    scale, columns = attrs.get("scale", 1.0), attrs.get("columns")
+    need(math.isfinite(scale) and scale > 0, f"a scale of {scale}")
+    if columns is not None:
+        begin, end = columns
+        need(0 <= begin < end and (not known(d) or end <= d), f"columns {list(columns)} of {d}")
+        d = end - begin
     return [((1, d, 1, ids.shape[0]), attrs.get("dtype", dtype))]
 
 

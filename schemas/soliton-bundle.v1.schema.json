@@ -191,19 +191,22 @@
       "required": ["op"],
       "properties": {
         "op": {
-          "enum": ["predict", "host.embedding_lookup", "host.rope_tables", "host.make_mask", "host.row_mask",
-                   "host.conv_select", "host.kv_store", "host.decay_scale", "host.logits_merge", "host.sample"]
+          "enum": ["predict", "host.embedding_lookup", "host.rope_tables", "host.make_mask", "host.kv_window",
+                   "host.row_mask", "host.conv_select", "host.kv_store", "host.decay_scale", "host.logits_merge",
+                   "host.sample"]
         }
       },
       "allOf": [
         {"if": {"required": ["op"], "properties": {"op": {"const": "predict"}}}, "then": {"$ref": "#/$defs/step_predict"}},
+        {"if": {"required": ["op"], "properties": {"op": {"const": "host.embedding_lookup"}}},
+         "then": {"$ref": "#/$defs/step_embedding_lookup"}},
         {"if": {"required": ["op"], "properties": {"op": {"const": "host.rope_tables"}}},
          "then": {"$ref": "#/$defs/step_rope_tables"}},
         {"if": {"required": ["op"], "properties": {"op": {"const": "host.make_mask"}}},
          "then": {"$ref": "#/$defs/step_make_mask"}},
         {"if": {"required": ["op"], "properties": {"op": {"const": "host.kv_store"}}},
          "then": {"$ref": "#/$defs/step_kv_store"}},
-        {"if": {"required": ["op"], "properties": {"op": {"enum": ["host.embedding_lookup", "host.row_mask",
+        {"if": {"required": ["op"], "properties": {"op": {"enum": ["host.kv_window", "host.row_mask",
                                                                    "host.conv_select", "host.decay_scale",
                                                                    "host.logits_merge", "host.sample"]}}},
          "then": {"$ref": "#/$defs/step_io"}}
@@ -220,6 +223,21 @@
         "in": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/binding"}},
         "states": {"type": "array", "items": {"$ref": "#/$defs/binding"}},
         "out": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/binding"}}
+      }
+    },
+    "step_embedding_lookup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op"],
+      "properties": {
+        "op": {"const": "host.embedding_lookup"},
+        "table": {
+          "description": "The table of token rows the step reads; without it, the pipeline's embedding, as stored. A step that multiplies its rows (attrs `scale`) or takes a range of their columns (attrs `columns`) names its table, the pipeline's embedding too, so that a reader that knows neither refuses the step.",
+          "$ref": "#/$defs/bundle_path"
+        },
+        "in": {"$ref": "#/$defs/bindings"},
+        "out": {"$ref": "#/$defs/bindings"},
+        "attrs": {"$ref": "#/$defs/attrs"}
       }
     },
     "step_rope_tables": {

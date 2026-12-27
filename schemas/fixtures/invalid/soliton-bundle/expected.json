@@ -11,6 +11,10 @@
     "path": "/eos_token_ids",
     "keyword": "uniqueItems"
   },
+  "lookup-outside-the-bundle.json": {
+    "path": "/components/0/step_programs/decode_t8192/1/table",
+    "keyword": "pattern"
+  },
   "shared-display-name.json": {
     "path": "/components/0/functions/0/display_name",
     "keyword": "pattern"
@@ -18,6 +22,10 @@
   "unknown-driver.json": {
     "path": "/pipelines/0/driver",
     "keyword": "enum"
+  },
+  "unknown-field-in-lookup.json": {
+    "path": "/components/0/step_programs/decode_t8192/1",
+    "keyword": "additionalProperties"
   },
   "unknown-field-in-pipeline.json": {
     "path": "/pipelines/0/host/rope",

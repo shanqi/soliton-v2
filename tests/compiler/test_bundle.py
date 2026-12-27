@@ -15,6 +15,7 @@ import mlx.core as mx
 import pytest
 
 from soliton import bundle, cli, ir
+from soliton.models.gemma4.tests import configs as gemma4_configs
 from soliton.models.qwen3_5.tests.configs import write_tiny, write_tiny_drafter
 from soliton_harness import placement
 
@@ -32,11 +33,11 @@ def run(*argv):
     return args.handler(args)
 
 
-def workspace(root, *shapes, check=True, files=None, lower=(), drafter=False, **config):
-    """A tiny checkpoint (with `files` added before authoring; with a drafter checkpoint of its MTP head as the `mtp`
-    component) authored, traced and lowered in root/w (with the `lower` options)."""
+def workspace(root, *shapes, check=True, files=None, lower=(), drafter=False, write=write_tiny, **config):
+    """A tiny checkpoint (`write`'s, with `files` added before authoring; with a drafter checkpoint of its MTP head
+    as the `mtp` component) authored, traced and lowered in root/w (with the `lower` options)."""
     (root / "tiny").mkdir(parents=True)
-    checkpoint = write_tiny(root / "tiny", mx.bfloat16, **config)
+    checkpoint = write(root / "tiny", mx.bfloat16, **config)
     for name, text in (files or {}).items():
         (checkpoint / name).write_text(text)
     work = root / "w"
@@ -307,6 +308,66 @@ def test_two_segments_at_two_capacities(tmp_path, capsys):
     (checkpoint / "tokenizer.json").write_text('{"changed": true}')
     assert package(work, out, residency(work), "--allow-degraded") == 1
     assert "not the file the workspace was authored from" in capsys.readouterr().err
+
+
+def test_a_bundle_holds_every_table_and_kv_shape_its_spec_declares(tmp_path, capsys):
+    """The gemma4 bundle: the per-layer embeddings' table beside the token embeddings', each byte for byte the
+    checkpoint's; every lookup scales its rows, so names its table, and a block's own rows are its columns of the
+    second; the stack's two readers of the token rows share one lookup; a KV state per shape; no one RoPE for the
+    pipeline, whose blocks rotate by two. A lookup's table that is gone, or outside the bundle, is a problem."""
+    work, checkpoint = workspace(tmp_path / "g", "decode=1,128", "prefill=64,128", "head=1",
+                                 write=gemma4_configs.write_tiny)
+    out = tmp_path / "g.soliton"
+    assert package(work, out, residency(work)) == 0 and run("verify", out) == 0 and run("inspect", out) == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    jsonschema.validate(manifest, SCHEMA)
+    store, sizes = ir.WeightStore(checkpoint), 0
+    for directory, parameter in (("embedding", "embed_tokens"), ("layer_tokens", "embed_tokens_per_layer")):
+        data = (out / "host" / directory / "embedding.safetensors").read_bytes()
+        (n,) = struct.unpack("<Q", data[:8])
+        header = json.loads(data[8:8 + n])
+        assert set(header) == {f"language_model.model.{parameter}.{k}" for k in ("weight", "scales", "biases")}
+        for name, entry in header.items():
+            begin, end = entry["data_offsets"]
+            assert data[8 + n + begin:8 + n + end] == store.raw(name).tobytes(), name
+            sizes += end - begin
+    assert manifest["footprint"]["host_bytes"] == sizes
+    component = manifest["components"][0]
+    defined_before_read(component)
+    assert [(s["kind"], s["layers"], s["shape_per_layer"], s["names"]) for s in component["states"]] == [
+        ("kv", [0, 1, 3, 4], [1, 64, 1, "T"], ["kv_k", "kv_v"]), ("kv", [2, 5], [1, 128, 1, "T"], ["kv_k", "kv_v"])]
+    for steps in component["step_programs"].values():
+        first, *rest = [s for s in steps if s["op"] == "host.embedding_lookup"]
+        assert steps[0] == first and first["out"] == "h" and first["table"] == "host/embedding"
+        assert first["attrs"]["scale"] == 16.0 and "columns" not in first["attrs"]
+        assert [(s["out"], s["table"], s["attrs"]["scale"], s["attrs"]["columns"]) for s in rest] == [
+            (f"layer_embeddings_{L}", "host/layer_tokens", 8.0, [64 * L, 64 * (L + 1)]) for L in range(12)]
+        segments = [s for s in steps if s["op"] == "predict" and s["function"].startswith("sb")]
+        assert len(segments) == 4 and {s["in"]["embeddings"] for s in segments} == {"h"}
+        assert [sorted(b for b in s["in"].values() if b.startswith("kv")) for s in segments] == [
+            ["kv_k[2]", "kv_v[2]"], *[["kv_k[5]", "kv_v[5]"]] * 3]       # the last two share the second's
+        assert len([s for s in steps if s["op"] == "host.kv_window"]) == 8
+    assert manifest["pipelines"][0]["host"] == {"embedding": "host/embedding"}
+    steps = component["step_programs"]["decode_t128"]
+    steps[1]["table"] = "../g"
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    assert any("lookups: ../g leaves the bundle" in p for p in bundle.verify(out))
+    shutil.rmtree(out / "host" / "layer_tokens")
+    assert any("lookups: no host data host/layer_tokens" in p for p in bundle.verify(out))
+
+
+def test_a_spec_whose_tables_the_programs_cannot_use_is_refused(lowered):
+    """No declared table of the hidden rows, and a table of rows by block for a stack that takes none."""
+    with pytest.raises(bundle.BundleError, match="must hold the token rows"):
+        bundle._tables({"host_tables": [{"name": "a", "parameter": "p", "rows": "layer_embeddings", "columns": 4}]})
+    tables = bundle._tables({"host_tables": [{"name": "t", "parameter": "p", "rows": "hidden"},
+                                             {"name": "a", "parameter": "q", "rows": "layer_embeddings",
+                                              "columns": 4}]})
+    assert [t["path"] for t in tables] == ["host/embedding", "host/a"]
+    work, _ = lowered
+    program = ir.loads((work / "lowered" / "text" / "decode@S1,T128.ir.json").read_text()).functions[0]
+    with pytest.raises(bundle.BundleError, match="takes no layer_embeddings, which the spec's host table a makes"):
+        bundle._lookups(program, [{**t, "format": {"kind": "fp16"}} for t in tables])
 
 
 def test_the_harness_digests_a_package_as_the_bundle_writer_does(lowered):

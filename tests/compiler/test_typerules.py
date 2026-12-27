@@ -293,3 +293,15 @@ def test_a_scaled_weight_is_read_by_projections_only():
         ir.infer("soliton.embedding", [w, ir.Value("ids", (3,), "int32")], {})
     with pytest.raises(ir.TypeRuleError, match="float, affine codes, palettized indices or scaled codes, not int16"):
         ir.infer("soliton.linear", [ir.Value("x", (1, 3, 16), "fp16"), ir.Value("w", (32, 16), "int16")], {})
+
+
+def test_a_lookup_takes_a_range_of_a_tables_columns_and_a_scale():
+    table, ids = S((10, 8)), S((3,), "int32", 10)
+    assert ir.infer("host.embedding_lookup", [table, ids], {"scale": 2.5}) == [((1, 8, 1, 3), "fp32")]
+    assert ir.infer("host.embedding_lookup", [table, ids], {"columns": [2, 6]}) == [((1, 4, 1, 3), "fp32")]
+    for columns in ([2, 2], [-1, 4], [4, 9]):
+        with pytest.raises(ir.TypeRuleError, match="columns .* of 8"):
+            ir.infer("host.embedding_lookup", [table, ids], {"columns": columns})
+    for scale in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ir.TypeRuleError, match="a scale of"):
+            ir.infer("host.embedding_lookup", [table, ids], {"scale": scale})
