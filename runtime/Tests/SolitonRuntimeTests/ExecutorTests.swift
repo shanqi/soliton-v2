@@ -408,11 +408,11 @@ func persistentValues(_ session: Session) throws -> [String: [Int]] {
     let session = try mixingSession(runtime)
     let chunks = try (0..<2).map { ["tokens": try int($0)] }
     loader.failing = ["pkg.f3"]
-    #expect(throws: SolitonError.self) { _ = try session.run("p", chunks, keep: false) }
+    #expect(throws: SolitonError.self) { _ = try session.run("p", chunks, keep: false, keeping: ["h2"]) }
     // both loaded (at once when several loads may run together), then f3's call failed
     #expect(loader.loads.sorted() == ["pkg.f1", "pkg.f3"] && runtime.loaded == ["pkg.f3"])
     let residency = Residency(runtime)
-    _ = try session.run("p", chunks, keep: false)
+    _ = try session.run("p", chunks, keep: false, keeping: ["h2"])
     #expect(residency.most == min(onDemandLimit(policy), 2) && runtime.resident.isEmpty)
     #expect(residency.sets.first == ["pkg.f1"])                             // the failed run's function released first
 }
@@ -428,10 +428,10 @@ func persistentValues(_ session: Session) throws -> [String: [Int]] {
     let session = try mixingSession(runtime)
     let chunks = try (0..<2).map { ["tokens": try int($0)] }
     loader.failing = ["pkg.f1"]
-    #expect(throws: SolitonError.self) { _ = try session.run("p", chunks, keep: false) }
+    #expect(throws: SolitonError.self) { _ = try session.run("p", chunks, keep: false, keeping: ["h2"]) }
     #expect(runtime.resident == (policy.threads > 0 ? ["pkg.f1", "pkg.f3"] : ["pkg.f1"]))
     let residency = Residency(runtime)
-    _ = try session.run("p", chunks, keep: false)
+    _ = try session.run("p", chunks, keep: false, keeping: ["h2"])
     #expect(residency.sets.first == ["pkg.f1"] && residency.most <= onDemandLimit(policy))
     #expect(runtime.resident.isEmpty && loader.alive("pkg.f1") == 0 && loader.alive("pkg.f3") == 0)
 }
@@ -455,6 +455,17 @@ func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
     return (Runtime(bundle: bundle, loader: loader, loading: loading), loader)
 }
 
+@Test func aRunMakesOnlyTheCallsThatWhatItKeepsNeeds() throws {
+    // Three functions in a chain, none of which writes a state: a run that keeps nothing calls and loads none, one
+    // that keeps the second's result the first two, and one that keeps every binding all three.
+    for (keep, keeping, called) in [(false, [], 0), (false, ["h1"], 2), (true, [], 3)] as [(Bool, Set<String>, Int)] {
+        let (runtime, loader) = chainRuntime(3, loading: .onCall)
+        let out = try runtime.session().run("p", [["tokens": try int(3)]], keep: keep, keeping: keeping)
+        #expect(loader.loads == (0..<called).map { "pkg.f\(2 * $0 + 1)" })
+        #expect(Set(out[0].keys) == (keep ? ["tokens", "h0", "h1", "h2"] : keeping))
+    }
+}
+
 @Test func loadsAheadOverlapTheCallsBeforeThem() throws {
     // Six on-demand functions in a chain, each load and each call 40 ms: on call, the run waits for every load; ahead,
     // each load after the first runs during the call before it, and the run waits for little of it.
@@ -464,8 +475,8 @@ func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
         loader.loadTime = 0.04
         loader.callTime = 0.04
         let session = try runtime.session()
-        let out = try session.run("p", [["tokens": try int(3)]], keep: false)
-        #expect(out[0].isEmpty && runtime.resident.isEmpty && loader.loads.count == 6)
+        let out = try session.run("p", [["tokens": try int(3)]], keep: false, keeping: ["h5"])
+        #expect(Array(out[0].keys) == ["h5"] && runtime.resident.isEmpty && loader.loads.count == 6)
         #expect(session.stats.loads == 6 && session.stats.loadNanos >= 6 * 40_000_000)
         waited[policy] = Double(session.stats.loadWaitNanos) / Double(session.stats.loadNanos)
         #expect(loader.threads.contains(currentThread()) == (policy.threads == 0))   // ahead: never on the run's
@@ -483,21 +494,21 @@ func chainRuntime(_ n: Int, loading: LoadPolicy) -> (Runtime, FakeLoader) {
     let session = try runtime.session()
     let residency = Residency(runtime)
     loader.unloadable = ["pkg.f3"]
-    _ = try session.run("p", [["tokens": try int(3)]], keep: false)
+    _ = try session.run("p", [["tokens": try int(3)]], keep: false, keeping: ["h2"])
     #expect(loader.loads == ["pkg.f1", "pkg.f3", "pkg.f3", "pkg.f5"] && runtime.resident.isEmpty)
     #expect(session.stats.loads == 3 && session.stats.loadWaitNanos > 0)
     // f3 is made again on the run's thread with no load ahead beside it; f5 starts after
     #expect(residency.sets == [["pkg.f1"], ["pkg.f1", "pkg.f3"], ["pkg.f3"], ["pkg.f3", "pkg.f5"]])
     loader.refuse("pkg.f3", times: 2)
     do {
-        _ = try session.run("p", [["tokens": try int(3)]], keep: false)
+        _ = try session.run("p", [["tokens": try int(3)]], keep: false, keeping: ["h2"])
         Issue.record("a function that cannot load ran")
     } catch let e as SolitonError {
         #expect(e.kind == .residency && e.message.contains("step 1 of p (pkg.f3): pkg.f3: cannot load"), "\(e.message)")
     }
     // f1 was released after its call, and no load ahead started beside f3's failed one
     #expect(runtime.resident.isEmpty && session.stats.loads == 4)
-    _ = try session.run("p", [["tokens": try int(3)]], keep: false)
+    _ = try session.run("p", [["tokens": try int(3)]], keep: false, keeping: ["h2"])
     #expect(Array(loader.loads.suffix(3)) == ["pkg.f1", "pkg.f3", "pkg.f5"] && runtime.resident.isEmpty)
     #expect(session.stats.loads == 7)
 }

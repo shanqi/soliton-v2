@@ -16,6 +16,22 @@ public enum Stages {
     /// The session's sampler, as a binding: each `host.sample` draw changes its state.
     public static let sampler = "<sampler>"
 
+    /// The steps of a program that a run must make when only the bindings in `kept` outlive it, as indices into
+    /// `steps`: those that write one, or draw from the sampler, and those that write what such a step reads. A prefill
+    /// keeps the persistent bindings alone (and a speculative driver's hidden rows), so a call that only makes hidden
+    /// rows for calls like it (the blocks after a stack's last KV cache of its own, which read earlier blocks' caches)
+    /// is not made, nor its function loaded.
+    public static func needed(_ steps: [Step], kept: Set<String>) -> [Int] {
+        var live = kept.union([sampler]), made: [Int] = []
+        for j in steps.indices.reversed() {
+            let (reads, writes) = steps[j].footprint
+            guard !writes.isDisjoint(with: live) else { continue }
+            live.formUnion(reads)
+            made.append(j)
+        }
+        return made.reversed()
+    }
+
     /// The stages of `steps`, as lists of their indices into `steps`.
     public static func of(_ steps: [Step], persistent: Set<String>) -> [[Int]] {
         let footprints = steps.map(\.footprint)

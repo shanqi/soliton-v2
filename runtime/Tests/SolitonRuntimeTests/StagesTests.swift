@@ -51,3 +51,24 @@ import Testing
     program.swapAt(6, 7)                                     // a draw in a's stage, then one in b's
     #expect(order() == [Array(0..<8)])
 }
+
+@Test func aRunNeedsTheStepsThatMakeWhatItKeeps() {
+    // The first call makes a cache's columns; the second reads the cache and makes hidden rows alone, from token rows
+    // that only it reads. Keeping the cache needs neither those rows nor the call; keeping its rows needs every step,
+    // as does a draw from the sampler that reads them.
+    func host(_ op: String, _ inputs: [String], _ outputs: [String]?) -> Step {
+        step(0, op: op, inputs: inputs, outputs: outputs)
+    }
+    func call(_ function: String, _ inputs: [(String, String)], _ outputs: [(String, String)]) -> Step {
+        step(0, op: "predict", function: function, named: inputs, out: outputs)
+    }
+    var program = [host("host.embedding_lookup", ["tokens"], ["h"]), host("host.embedding_lookup", ["tokens"], ["r1"]),
+                   call("a.f", [("x", "h"), ("k", "kv[0]")], [("y", "h1"), ("n", "new0")]),
+                   call("b.f", [("x", "h1"), ("r", "r1"), ("k", "kv[0]")], [("y", "h_out")]),
+                   host("host.kv_store", ["kv[0]", "new0", "position"], nil)]
+    #expect(Stages.needed(program, kept: ["kv[0]"]) == [0, 2, 4])
+    #expect(Stages.needed(program, kept: ["kv[0]", "h_out"]) == [0, 1, 2, 3, 4])
+    #expect(Stages.needed(program, kept: []) == [])
+    program.append(host("host.sample", ["h_out"], ["t"]))
+    #expect(Stages.needed(program, kept: ["kv[0]"]) == [0, 1, 2, 3, 4, 5])
+}

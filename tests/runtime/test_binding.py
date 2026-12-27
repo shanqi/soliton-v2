@@ -163,7 +163,8 @@ def test_a_staged_prefill_through_two_segments_gives_the_prototypes_logits(lib, 
 def test_shared_and_windowed_kv_give_the_prototypes_logits(lib, gemma4, prefill):  # noqa: F811
     """The gemma4 bundle (two tables of token rows, KV caches of two shapes, windows of them, blocks that share the
     caches of a segment before theirs): the prototype's tokens and logits, bit for bit, then again after a reset; a
-    prompt's chunks go through a segment before the next, so each prefill function loads once."""
+    prompt's chunks go through a segment before the next, so each prefill function loads once, and those of the two
+    segments that own no cache, whose hidden rows no step reads, not at all."""
     path, _, _ = gemma4
     want_tokens, want_logits = prototype_run(path, PROMPT, 6, prefill)
     with binding.open(path, units="cpu_only") as bundle, bundle.session() as session:
@@ -172,7 +173,7 @@ def test_shared_and_windowed_kv_give_the_prototypes_logits(lib, gemma4, prefill)
             assert tokens == want_tokens and same(logits, want_logits)
             loads = session.stats()["loads"]
             session.reset()
-    assert loads == 4 + 8 if prefill else loads == 0
+    assert loads == 2 + 8 if prefill else loads == 0
 
 
 @pytest.mark.parametrize("loading, window, threads", [("on_call", 0, 0), ("ahead", 0, 0), ("ahead", 1, 4),

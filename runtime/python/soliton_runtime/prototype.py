@@ -15,7 +15,7 @@ tokens and parity runs.
   (or when `Session.prepare` readies its program): an eager one (decode) stays loaded until another program runs, and
   one that loads on demand (prefill) is released when the run next calls another function. A prefill runs each stage
   over all of the prompt's chunks before the next stage, so each prefill function loads once per prompt, not once
-  per chunk.
+  per chunk. It runs only the steps its states need (`needed`), as no step reads a prefill's hidden rows.
   Before a function is released, every session on the runtime reads out the states in the MLStates it made; the next
   function to use them writes them into a new MLState of its own.
 - A session's position never passes its KV capacity: a prefill or decode step that would is refused before it runs.
@@ -340,6 +340,20 @@ def stages(steps, persistent):
     return [group for n in range(calls + 1) if (group := [s for s, m in zip(steps, stage, strict=True) if m == n])]
 
 
+def needed(steps, kept):
+    """The steps of a program that a run must make when only the bindings in `kept` outlive it: those that write one,
+    or draw from the sampler, and those that write what such a step reads. A prefill keeps the persistent bindings
+    alone, so a call that only makes hidden rows for calls like it (the blocks after a stack's last KV cache of its
+    own, which read earlier blocks' caches) is not made, nor its function loaded."""
+    live, made = {*kept, SAMPLER}, []
+    for step in reversed(steps):
+        reads, writes = _footprint(step)
+        if writes & live:
+            live |= reads
+            made.append(step)
+    return made[::-1]
+
+
 class Session:
     """One conversation's state on a runtime, at KV capacity `capacity` (the largest bucket by default)."""
 
@@ -405,16 +419,18 @@ class Session:
     def _run(self, name, chunks, keep=True):
         """Step program `name` over `chunks` (each chunk's inputs), each of its stages over every chunk before the
         next, so that a function loads once for all of them; one that loads on demand is released when the run next
-        calls another. Returns each chunk's bindings. Without `keep`, a chunk's bindings that no later stage reads are
-        dropped when it finishes a stage, as a long prompt's chunks would otherwise hold every segment's results.
+        calls another. Returns each chunk's bindings. Without `keep`, only the steps that the persistent bindings need
+        run (`needed`), and a chunk's bindings that no later stage reads are dropped when it finishes a stage, as a
+        long prompt's chunks would otherwise hold every segment's results.
         The run first releases every loaded function but the eager ones it calls, so an on-demand function that a
         failed run left loaded is not held beside the next."""
         program = self.programs[name]
         self.runtime.hold(self._eager(name))
-        if name not in self.staged:
-            self.staged[name] = stages(program, self.persistent)
-        order = [(n, c, s) for n, group in enumerate(self.staged[name]) for c in range(len(chunks)) for s in group]
-        last = {b: n for n, group in enumerate(self.staged[name]) for s in group for b in _footprint(s)[0]}
+        if (name, keep) not in self.staged:
+            self.staged[name, keep] = stages(program if keep else needed(program, self.persistent), self.persistent)
+        staged = self.staged[name, keep]
+        order = [(n, c, s) for n, group in enumerate(staged) for c in range(len(chunks)) for s in group]
+        last = {b: n for n, group in enumerate(staged) for s in group for b in _footprint(s)[0]}
         released, after = set(), None
         for i in reversed(range(len(order))):
             step = order[i][2]
@@ -422,7 +438,7 @@ class Session:
                 if step["function"] != after and self.runtime.functions[step["function"]]["load"] == "on_demand":
                     released.add(i)
                 after = step["function"]
-        local = [dict(inputs) for inputs in chunks]
+        local = [{b: v for b, v in inputs.items() if keep or b in last} for inputs in chunks]
         for i, (n, c, step) in enumerate(order):
             bindings = collections.ChainMap(local[c], self.persistent)
             if step["op"] == "predict":

@@ -231,7 +231,8 @@ public struct SessionStats: Sendable, Equatable {
 ///   the first function to use them. Before a function is released its MLStates are read out to host tensors, and
 ///   the next function to use those states writes them into an MLState of its own (ADR-035).
 /// - A step program runs in its stages (ADR-038): a prefill runs each stage over all of a prompt's chunks, so each
-///   prefill function loads once per prompt. A session prefills a prompt and then decodes, never interleaving the two.
+///   prefill function loads once per prompt. It runs only the steps its states need (`Stages.needed`), as no step
+///   reads a prefill's hidden rows. A session prefills a prompt and then decodes, never interleaving the two.
 /// - A run loads the functions it calls ahead of its calls, on background threads, as the runtime's `LoadPolicy`
 ///   allows (ADR-041): the next prefill function loads while the last one runs its chunks.
 /// - A session on the `auto` route prefills a short prompt by decode steps instead, the decode program's functions
@@ -562,8 +563,9 @@ public final class Session {
     /// Step program `name` over `chunks` (each chunk's inputs), each stage over every chunk before the next, so that a
     /// function loads once for all of them; one that loads on demand is released when the run next calls another.
     /// The run first releases every function but the eager ones it calls. When it comes to call a function it starts
-    /// the loads ahead its runtime's policy allows, so that they run during its calls (ADR-041). Without `keep`, a
-    /// chunk's bindings that no later stage reads are dropped when it finishes a stage, as a long prompt's chunks would
+    /// the loads ahead its runtime's policy allows, so that they run during its calls (ADR-041). Without `keep`, only
+    /// the steps that the persistent bindings and those `keeping` names need run (`Stages.needed`), and a chunk's
+    /// bindings that no later stage reads are dropped when it finishes a stage, as a long prompt's chunks would
     /// otherwise hold every segment's results. A kept run of one chunk (a decode step) reuses the tensors and call
     /// sites of the program's last such run. The bindings `keeping` names are never dropped (a speculative driver's
     /// hidden rows); the functions the session is `holding` stay resident beside the run's own eager ones. Returns
@@ -587,8 +589,12 @@ public final class Session {
         guard let program = bundle.programs[name] else { throw SolitonError.invalid("no step program \(name)") }
         let reuse = keep && chunks.count == 1
         try runtime.hold(eager(name).union(holding))
-        if staged[name] == nil { staged[name] = Stages.of(program, persistent: persistentNames) }
-        let stages = staged[name]!
+        let key = keep ? name : ([name] + keeping.sorted()).joined(separator: " needed for ")
+        if staged[key] == nil {
+            let made = keep ? Array(program.indices) : Stages.needed(program, kept: persistentNames.union(keeping))
+            staged[key] = Stages.of(made.map { program[$0] }, persistent: persistentNames).map { $0.map { made[$0] } }
+        }
+        let stages = staged[key]!
         var order: [(stage: Int, chunk: Int, step: Int)] = []
         for (n, group) in stages.enumerated() {
             for c in chunks.indices { order += group.map { (n, c, $0) } }
@@ -611,7 +617,7 @@ public final class Session {
             sequence.append(program[s].function!)
         }
         if sequence.allSatisfy({ runtime.host.loaded[$0] != nil }) { begins = [:] }
-        var local = chunks
+        var local = keep ? chunks : chunks.map { $0.filter { last[$0.key] != nil || keeping.contains($0.key) } }
         if reuse { local[0] = (frames[name] ?? [:]).merging(chunks[0]) { $1 } }
         for (i, (n, c, s)) in order.enumerated() {
             let step = program[s]

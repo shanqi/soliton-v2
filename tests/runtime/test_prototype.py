@@ -309,7 +309,7 @@ def test_a_prefill_runs_each_stage_over_every_chunk(two_segments, monkeypatch):
                                                            for n, b in zip(ports, bindings, strict=True)}
         runs.append((prefill, logits, held, session))
     (loads, a, held_a, session), (chunked, b, held_b, _) = runs
-    assert [len(group) for group in session.staged["prefill_t256"]] == [6, 3, 3]
+    assert [len(group) for group in session.staged["prefill_t256", False]] == [6, 3, 3]
     functions = ["sb00.prefill_t256", "sb01.prefill_t256"]
     assert loads == [(f, {f}) for f in functions] and [f for f, _ in chunked] == functions * 3, (loads, chunked)
     assert np.array_equal(a, b) and held_a.keys() == held_b.keys()
@@ -386,6 +386,26 @@ class FakeRuntime:
     def hold(self, keys):
         for key in [k for k in self.models if k not in keys]:
             del self.models[key]
+
+
+def test_a_run_needs_the_steps_that_make_what_it_keeps():
+    """The first call makes a cache's columns; the second reads the cache and makes hidden rows alone, from token rows
+    that only it reads. Keeping the cache needs neither those rows nor the call; keeping its rows needs every step, as
+    does a draw from the sampler that reads them."""
+    program = [{"op": "host.embedding_lookup", "in": "tokens", "out": "h"},
+               {"op": "host.embedding_lookup", "in": "tokens", "out": "r1"},
+               {"op": "predict", "function": "a.f", "in": {"x": "h", "k": "kv[0]"}, "out": {"y": "h1", "n": "new0"}},
+               {"op": "predict", "function": "b.f", "in": {"x": "h1", "r": "r1", "k": "kv[0]"}, "out": {"y": "h_out"}},
+               {"op": "host.kv_store", "in": ["kv[0]", "new0", "position"]}]
+
+    def needed(*kept):
+        return [program.index(s) for s in prototype.needed(program, kept)]
+
+    assert needed("kv[0]") == [0, 2, 4]
+    assert needed("kv[0]", "h_out") == [0, 1, 2, 3, 4]
+    assert needed() == []
+    program.append({"op": "host.sample", "in": "h_out", "out": "t"})
+    assert needed("kv[0]") == [0, 1, 2, 3, 4, 5]
 
 
 class FakeSession(prototype.Session):
@@ -502,7 +522,7 @@ def test_a_staged_run_ends_as_the_program_run_chunk_by_chunk(monkeypatch):
             else:
                 assert not any(got), program
             assert session.runtime.most <= 1, program
-        stages = session.staged["p"]
+        stages = prototype.stages(program, persistent)
         staged += len(stages) > 1
         shared += any(len({n for n, group in enumerate(stages) for s in group if b in prototype._footprint(s)[0]}) > 1
                       and any(s["op"] == "host.kv_store" and s["in"][0] == b for s in program)
@@ -791,16 +811,17 @@ def test_the_runtime_takes_two_part_decay_and_refuses_the_others(two_part, tmp_p
 def test_shared_and_windowed_kv_give_mlxs_logits_when_the_interpreter_runs_each_call(gemma4):
     """The gemma4 bundle's step programs, host ops and session, in float32: 79 tokens in two chunks, both past the
     window of 12, then six decode steps, each step's logits within 2e-3 of MLX's and its argmax MLX's; the same tokens
-    by decode steps alone. A prefill runs in a stage per call, though two calls read the caches of the call before
-    them."""
+    by decode steps alone. A prefill runs in a stage per call, and only the calls of the two segments that own KV
+    caches: no step reads what the two after them make."""
     path, work, model = gemma4
     runtime = prototype.Runtime(path, "cpu_only")
     session = InterpretedSession(runtime, work)
     tokens, logits = session.generate(PROMPT, 6)
     errs, agree, _ = errors(model, PROMPT, tokens, logits)
     assert max(errs) < 2e-3 and all(agree), (errs, agree)
-    assert [[s["function"] for s in group if s["op"] == "predict"] for group in session.staged["prefill_t128"]] == [
-        [], *([f"sb0{k}.prefill_t128"] for k in range(4))]
+    staged = session.staged["prefill_t128", False]
+    assert [[s["function"] for s in group if s["op"] == "predict"] for group in staged] == [
+        [], ["sb00.prefill_t128"], ["sb01.prefill_t128"]]
     session = InterpretedSession(runtime, work)
     session.programs = {k: v for k, v in session.programs.items() if not k.startswith("prefill")}
     assert session.generate(PROMPT, 6)[0] == tokens
