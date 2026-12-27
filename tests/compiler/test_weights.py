@@ -48,6 +48,23 @@ def test_parameters_and_their_formats(checkpoint):
         store.load("model.layers.1.input_layernorm.weight")
 
 
+def test_a_range_of_a_parameter_s_rows_is_a_weight_of_its_own(checkpoint):
+    """`<path>[lo:hi]` holds those rows alone: of a dense tensor, and of an affine weight's codes, scales and biases."""
+    directory, tensors = checkpoint
+    store = ir.WeightStore(directory)
+    dense, affine = "model.layers.0.linear_attn.conv1d.weight", "model.layers.0.linear_attn.in_proj.weight"
+    ref = store.ref(f"{affine}[8:24]", "part")
+    assert ref.shape == (16, 8) and ref.source_format == store.source_format(affine)
+    whole, part = store.load(affine), store.load(ref.path)
+    assert all(np.array_equal(p, w[8:24]) for p, w in zip(part, whole, strict=True)) and len(part) == 3
+    np.testing.assert_array_equal(store.load(f"{dense}[3:5]"), np.array(tensors[dense].astype(mx.float32))[3:5])
+    hashes = {store.content_hash(p) for p in (affine, f"{affine}[8:24]", f"{affine}[24:40]")}
+    assert len(hashes) == 3 and store.content_hash(f"{affine}[0:104]") == store.content_hash(affine)
+    for rows in ("[8:200]", "[8:8]"):
+        with pytest.raises(ir.WeightError, match="which has shape"):
+            store.ref(affine + rows, "part")
+
+
 def test_the_author_stage_s_settings_override_config_json(checkpoint):
     """The spec's quantization (mlx-lm's per-layer settings, inferred from the tensors) names the layers config.json
     leaves to its defaults."""

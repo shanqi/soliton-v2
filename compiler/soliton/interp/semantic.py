@@ -69,8 +69,8 @@ def rope(args, attrs):
     """x (…, L, D) rotated at positions offset, offset + 1, …; attrs as mlx.RoPE (`dims` may be a part of D)."""
     x, offset = args
     positions = int(np.asarray(offset).reshape(-1)[0]) + np.arange(x.shape[-2])
-    return [rotate(x, positions, attrs["dims"], attrs["base"], attrs.get("scale", 1.0),
-                   attrs.get("traditional", False))]
+    return [rotate(x, positions, attrs["dims"], attrs.get("base"), attrs.get("scale", 1.0),
+                   attrs.get("traditional", False), inverse=attrs.get("inverse_frequencies"))]
 
 
 @reference("soliton.rotate")

@@ -4,8 +4,9 @@ repeated), KV states on the full-attention layers, conv-window and recurrent sta
 (06-state.md). Dimensions are mlx-lm's own (TextModelArgs with its defaults and derivations); state dtypes are
 Soliton's storage dtypes (fp16), not mlx-lm's (its recurrent state is float32)."""
 from soliton.authoring import HOST_STAGES, Component, EntryPoint, ModelSpec, Pipeline, StateSpec
+from soliton.models import loading
 
-from .guards import effective, quantized_layers
+from .guards import build, effective
 
 BUCKETS = [8192]           # KV capacity T for M1
 PREFILL = 64               # tokens per prefill chunk (ADR-020)
@@ -13,19 +14,9 @@ VERIFY = 8                 # rows per verify call: the last accepted token and u
 
 
 def quantization(config, checkpoint):
-    """The quantization mlx-lm's loader applies: the config's defaults, with an entry for every layer whose settings
-    differ from them (the config's own entries, and those inferred from the tensors)."""
-    q = config.get("quantization")
-    if not q:
-        return None
-    defaults = {"bits": q["bits"], "group_size": q["group_size"]}
-    entries = {k: v for k, v in q.items() if k not in ("mode", "bits", "group_size")}
-    entries |= {path: s for path, s in quantized_layers(config, checkpoint).items() if path not in entries}
-    overrides = {path: (False if s is False else {"bits": s["bits"], "group_size": s["group_size"]})
-                 for path, s in sorted(entries.items())
-                 if s is False or {"bits": s["bits"], "group_size": s["group_size"]} != defaults}
-    spec = {"mode": q.get("mode", "affine"), **defaults}
-    return {**spec, "overrides": overrides} if overrides else spec
+    """The quantization mlx-lm's loader applies, with an entry for every layer whose settings differ from its
+    defaults."""
+    return loading.quantization_spec(build, config, checkpoint)
 
 
 def build_spec(config, checkpoint):

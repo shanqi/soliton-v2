@@ -31,6 +31,20 @@ class Imported:
     histogram: Counter = field(default_factory=Counter)
 
 
+def affine_part(path):
+    """Whether a parameter path (or a range of its rows) names an MLX affine weight's scales or biases."""
+    return ir.row_range(path)[0].endswith(AFFINE)
+
+
+def affine_parts(path):
+    """The paths of the scales and biases beside affine weight `path`, at its range of rows; None for a path that names
+    no weight."""
+    base, _ = ir.row_range(path)
+    if not base.endswith(".weight"):
+        return None
+    return [base.removesuffix(".weight") + part + path[len(base):] for part in AFFINE]
+
+
 def dtype_of(dtype, where):
     if dtype not in DTYPES:
         raise TraceError(f"{where}: dtype {dtype} has no IR form")
@@ -78,7 +92,7 @@ class _Importer:
 
     def input(self, n, shape, dtype):
         path = self.keywords.get(n)
-        const = {"weight": self.weight_id(path)} if path is not None and not path.endswith(AFFINE) else None
+        const = {"weight": self.weight_id(path)} if path is not None and not affine_part(path) else None
         self.declare(n, shape, dtype, const)
         return path is None
 
@@ -111,8 +125,8 @@ class _Importer:
                          "version": marker.version}
         elif name == "QuantizedMatmul":
             x, w, scales, biases = operands
-            module = (self.keywords.get(w) or "").removesuffix(".weight")
-            if not module or [self.keywords.get(scales), self.keywords.get(biases)] != [f"{module}{s}" for s in AFFINE]:
+            parts = affine_parts(self.keywords.get(w) or "")
+            if parts is None or [self.keywords.get(scales), self.keywords.get(biases)] != parts:
                 raise TraceError(f"{where}: its weight, scales and biases are not one parameter's")
             operands = [x, w]
         self.histogram[kind if composite else name] += 1
@@ -136,7 +150,7 @@ class _Importer:
             raise TraceError(f"{self.where}: {len(inputs)} inputs and {len(outputs)} outputs, for {len(args)} "
                              f"argument and {len(results)} result ports")
         read = {o for op in self.ops for o in op.operands} | set(outputs)
-        stray = sorted(p for n, p in self.keywords.items() if p.endswith(AFFINE) and n in read)
+        stray = sorted(p for n, p in self.keywords.items() if affine_part(p) and n in read)
         if stray:
             raise TraceError(f"{self.where}: {', '.join(stray)} feed something besides their QuantizedMatmul")
         produced = [r for op in self.ops for r in op.results]
@@ -145,7 +159,7 @@ class _Importer:
                                [ir.Port(n, r, s) for n, (r, s) in zip(outputs, results, strict=True)],
                                sorted({s for _, s in (*args, *results) if s is not None}),
                                [self.values[n] for n in dict.fromkeys(kept)], self.ops)
-        weights = {self.values[n].weight: p for n, p in self.keywords.items() if n in read and not p.endswith(AFFINE)}
+        weights = {self.values[n].weight: p for n, p in self.keywords.items() if n in read and not affine_part(p)}
         return Imported(function, weights, self.histogram)
 
 

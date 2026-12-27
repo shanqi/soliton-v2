@@ -21,7 +21,7 @@ from soliton.authoring import author, resolve
 from soliton.authoring.registry import read_config
 
 from . import replay
-from .capture import capture, run
+from .capture import capture, run, settle
 from .importer import TraceError, import_capture
 from .templates import check_schedule, group, state_kind, structural_hash
 
@@ -51,14 +51,14 @@ class References:
 
 class Weights:
     """WeightRefs by parameter path, from the checkpoint's weight store; a parameter is named by its path, which is
-    mlx-lm's own (the checkpoint must be in mlx-lm's saved layout)."""
+    mlx-lm's own (the checkpoint must be in mlx-lm's saved layout), a range of its rows by `<path>[lo:hi]`."""
 
     def __init__(self, store):
         self.store, self.refs = store, {}
 
     def ref(self, path):
         if path not in self.refs:
-            if path not in self.store.tensors:
+            if ir.row_range(path)[0] not in self.store.tensors:
                 raise TraceError(f"the model's parameter {path} is not a tensor of the checkpoint: it is not in "
                                  "mlx-lm's saved layout (convert it with mlx_lm.convert)")
             self.refs[path] = self.store.ref(path, path)
@@ -70,38 +70,46 @@ class Weights:
         component's own checkpoint names that component."""
         out = {}
         for path, ref in sorted(self.refs.items()):
-            parts = [path] + [f"{path.removesuffix('.weight')}{s}" for s in (".scales", ".biases")
-                              if ref.source_format["kind"] == "affine"]
-            tensors = {}
-            for name in parts:
-                file, dtype, shape, start, end = self.store.tensors[name]
-                tensors[name] = {"file": file.name, "dtype": dtype, "shape": list(shape), "offsets": [start, end]}
+            tensors = {name: {"file": file.name, "dtype": dtype, "shape": list(shape), "offsets": [start, end]}
+                       for name, (file, dtype, shape, start, end) in self.store.parts(path)}
             prefix = self.store.component(path)
             out[path] = {"format": ref.source_format, "content_hash": ref.content_hash, "tensors": tensors,
                          **({"component": prefix.rstrip(".")} if prefix else {})}
         return out
 
 
-def _states(functions, spec_states):
-    """The module's StateDecls, one per state port, with the spec's capacity and update rules."""
-    rules = {s.kind: s for s in spec_states}
+def state_rule(name, spec_states, kinds):
+    """The spec's StateSpec for state `name` (`kv_k[13]`): the one of its kind whose layers, listed or named by block
+    kind (`kinds`, each block's), hold its layer. TraceError when the spec has none."""
+    kind, layer = state_kind(name).split("_")[0], int(name.partition("[")[2].rstrip("]"))
+    for s in spec_states:
+        if s.kind == kind and (layer in s.layers if isinstance(s.layers, list) else s.layers in ("all", kinds[layer])):
+            return s
+    raise TraceError(f"state {name}: the spec declares no {kind} state for layer {layer}")
+
+
+def kinds_of(schedule):
+    """Each block's kind, from the spec's schedule."""
+    return list(schedule["pattern"]) * schedule["repeat"]
+
+
+def _states(functions, spec_states, kinds):
+    """The module's StateDecls, one per state port, with the spec's capacity and update rules and its window."""
     decls = {}
     for f in functions:
         values = f.value_map()
         for p in f.args:
             if p.state is not None:
-                kind = state_kind(p.state).split("_")[0]
-                v = values[p.value]
-                decls[p.state] = ir.StateDecl(p.state, kind, tuple(v.shape), v.dtype, rules[kind].capacity,
-                                              rules[kind].update)
+                rule, v = state_rule(p.state, spec_states, kinds), values[p.value]
+                decls[p.state] = ir.StateDecl(p.state, rule.kind, tuple(v.shape), v.dtype, rule.capacity, rule.update,
+                                              window=rule.window)
     return [decls[k] for k in sorted(decls)]
 
 
-def check_states(decls, spec_states, T):
+def check_states(decls, spec_states, T, kinds):
     """Each traced state against the spec's shape for it, with capacity T for the bucketed dimension."""
-    rules = {s.kind: s for s in spec_states}
     for d in decls:
-        expected = tuple(T if dim == "T" else dim for dim in rules[d.kind].shape_per_layer)
+        expected = tuple(T if dim == "T" else dim for dim in state_rule(d.name, spec_states, kinds).shape_per_layer)
         if d.shape != expected:
             raise TraceError(f"state {d.name} traces as {list(d.shape)}; the spec declares {list(expected)}")
 
@@ -147,6 +155,13 @@ def capture_step(step, device, record, where):
         raise TraceError(f"{where}: {e}") from None
 
 
+def slot(path, block):
+    """The slot a block's parameter fills in its template: its path within the block, or the whole path of a parameter
+    outside it, and for a range of rows, which each block has its own of, the parameter's with `[rows]`."""
+    path, rows = ir.row_range(path)
+    return path.removeprefix(block.prefix) + ("[rows]" if rows else "")
+
+
 def trace_stack(model, family, spec, S, T, weights, types, device="gpu", record=True, entry=None,
                 component=COMPONENT):
     """The block stack of `component` at S new tokens and capacity T: a module of block templates (each function
@@ -156,27 +171,29 @@ def trace_stack(model, family, spec, S, T, weights, types, device="gpu", record=
     plan, refs, traced = plan_of(family, component), References(device), []
     entry = entry or default_entry(spec, component, S)
     named = family.name if component == COMPONENT else f"{family.name} {component}"
+    settle(model)
     for block in plan.blocks(model):
         where = f"{named} block {block.index} ({block.prefix.rstrip('.')})"
         step = plan.block_step(block, S, T, types, entry=entry)
         imported = import_capture(capture_step(step, device, record, where), f"layer{block.index}", "block",
                                   [(r, s) for r, s, _ in step.args], step.results, markers=family.markers,
                                   reference=refs, where=where)
-        traced.append((block, imported, {w: p.removeprefix(block.prefix) for w, p in imported.weights.items()}))
+        traced.append((block, imported, {w: slot(p, block) for w, p in imported.weights.items()}))
     references = ir.Module("traced", {}, refs.functions)
-    templates, functions, schedule = group([(block, imp.function, structural_hash(references, imp.function,
-                                                                                  slots.__getitem__), slots)
-                                            for block, imp, slots in traced])
+    hashes = [structural_hash(references, imp.function, slots.__getitem__, block.index) for block, imp, slots in traced]
+    templates, functions, schedule = group([(block, imp.function, digest, slots)
+                                            for (block, imp, slots), digest in zip(traced, hashes, strict=True)])
     histograms = {}
     for block, imp, _ in traced:
         histograms.setdefault(schedule[block.index], dict(sorted(imp.histogram.items())))
     declared = spec.component(component)
     check_schedule(declared.block_schedule, [block for block, _, _ in traced], schedule)
+    kinds = kinds_of(declared.block_schedule)
     used = sorted({w for t in templates for inst in t.instances for w in inst.bindings.values()})
     module = ir.Module("traced", metadata(spec, device, entry, S, T, component),
                        [*functions, *refs.functions], [weights.ref(w) for w in used],
-                       _states([imp.function for _, imp, _ in traced], declared.states), templates)
-    check_states(module.states, declared.states, T)
+                       _states([imp.function for _, imp, _ in traced], declared.states, kinds), templates)
+    check_states(module.states, declared.states, T, kinds)
     ir.check(module)
     return module, histograms
 
@@ -184,6 +201,7 @@ def trace_stack(model, family, spec, S, T, weights, types, device="gpu", record=
 def trace_head(model, family, spec, S, weights, types, device="gpu", component=COMPONENT):
     """The head of `component` at S positions: one function, its weights."""
     named = family.name if component == COMPONENT else f"{family.name} {component}"
+    settle(model)
     step, where = plan_of(family, component).head_step(model, S, types), f"{named} head"
     imported = import_capture(capture_step(step, device, True, where), "head", "head",
                               [(r, s) for r, s, _ in step.args], step.results, markers=family.markers, where=where)
@@ -198,6 +216,7 @@ def trace_whole(model, family, spec, S, T, weights, types, device="gpu", compone
     check; a large model is never traced whole). The entry point defaults to decode or prefill for the main component,
     and to the component's own entry point of S rows for another (the drafter's `draft` at one row)."""
     entry = entry or default_entry(spec, component, S)
+    settle(model)
     step = plan_of(family, component).stack_step(model, S, T, types, entry=entry)
     refs, where = References(device), f"{family.name} stack"
     imported = import_capture(capture_step(step, device, True, where), "stack", entry,
@@ -205,7 +224,8 @@ def trace_whole(model, family, spec, S, T, weights, types, device="gpu", compone
                               reference=refs, where=where)
     module = ir.Module("traced", metadata(spec, device, entry, S, T, component), [imported.function, *refs.functions],
                        [weights.ref(w) for w in sorted(imported.weights)],
-                       _states([imported.function], spec.component(component).states))
+                       _states([imported.function], spec.component(component).states,
+                               kinds_of(spec.component(component).block_schedule)))
     ir.check(module)
     return module, step
 
@@ -329,11 +349,12 @@ def model_weights(model, module):
     params = dict(tree_flatten(model.parameters()))
     out = {}
     for w in module.weights:
+        path, rows = ir.row_range(w.path)
+        names = [path]
         if w.source_format["kind"] == "affine":
-            base = w.path.removesuffix(".weight")
-            out[w.id] = (params[w.path], params[f"{base}.scales"], params[f"{base}.biases"])
-        else:
-            out[w.id] = params[w.path]
+            names += [f"{path.removesuffix('.weight')}{s}" for s in (".scales", ".biases")]
+        arrays = [params[n] if rows is None else params[n][slice(*rows)] for n in names]
+        out[w.id] = tuple(arrays) if len(arrays) > 1 else arrays[0]
     return out
 
 

@@ -24,7 +24,7 @@ from soliton.trace import (
     structural_hash,
 )
 from soliton.trace.argschemas import MLX_0_32_4, decode
-from soliton.trace.capture import run
+from soliton.trace.capture import run, settle
 
 V = "0.32.4"
 rng = np.random.default_rng(0)
@@ -180,7 +180,7 @@ def test_the_shims_keep_their_inputs():
     kv = StaticKV(mx.zeros((1, 1, 8, 2)), mx.zeros((1, 1, 8, 2)), mx.array(3, mx.int32), "mask")
     keys, _ = kv.update_and_fetch(mx.ones((1, 1, 1, 2)), mx.ones((1, 1, 1, 2)))
     assert keys[0, 0, :, 0].tolist() == [0, 0, 0, 1, 0, 0, 0, 0] and kv.make_mask(1) == "mask"
-    with pytest.raises(ShimError, match="sliding-window"):
+    with pytest.raises(ShimError, match="a mask with window 4; the KV shim's host mask is built with window None"):
         kv.make_mask(1, window_size=4)
 
 
@@ -214,6 +214,36 @@ def test_structural_hashes_see_structure_not_weights():
         check_schedule({"pattern": ["dense"], "repeat": 3}, blocks, schedule)
     with pytest.raises(ScheduleError, match="declares 2 blocks"):
         check_schedule({"pattern": ["dense"], "repeat": 2}, blocks, schedule)
+
+
+def test_a_block_that_reads_another_block_s_state_is_hashed_with_its_name():
+    """Its own states count by kind alone, whichever block it is; another block's by name."""
+    holder = ir.Module("traced", {}, [])
+
+    def reader(state):
+        cap = capture(lambda h, kv: [h + kv], [x(4), x(4)], {}, "gpu")
+        return import_capture(cap, "f", "block", [("hidden", None), ("kv_k", state)], [("hidden_out", None)]).function
+    own = [structural_hash(holder, reader(f"kv_k[{i}]"), block=i) for i in (3, 4)]
+    shared = [structural_hash(holder, reader("kv_k[3]"), block=i) for i in (5, 6)]
+    other = structural_hash(holder, reader("kv_k[4]"), block=6)
+    assert own[0] == own[1] and shared[0] == shared[1] and len({own[0], shared[0], other}) == 3
+
+
+def test_an_array_a_module_computes_when_it_is_built_traces_as_a_constant():
+    """MLX builds such an array lazily; unevaluated, the ops that make it would trace in its place."""
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._wavelengths = mx.exp(mx.arange(4, dtype=mx.float32))
+
+        def __call__(self, h):
+            return h * self._wavelengths
+    layer = Layer()
+    names = [e["name"] for e in capture(layer, [x(4)], {}, "gpu").events if e["type"] == "primitive"]
+    assert "Exp" in names
+    settle(layer)
+    names = [e["name"] for e in capture(layer, [x(4)], {}, "gpu").events if e["type"] == "primitive"]
+    assert names == ["Multiply"]
 
 
 def test_a_kind_with_an_underscore_names_its_templates_apart():

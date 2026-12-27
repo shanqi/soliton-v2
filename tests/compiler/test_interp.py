@@ -112,6 +112,25 @@ def test_rope_matches_mlx(dims, traditional, offset):
         close(OPS[kind]([x, np.array(offset, np.int32)], attrs)[0], expected)
 
 
+def test_rope_with_frequencies_matches_mlx():
+    """mlx.RoPE with an operand of its wavelengths, inf where a pair does not turn; soliton.rope and
+    host.rope_tables take their inverses as an attr, 0 there."""
+    x, offset = normal(1, 3, 5, 16), 37
+    wavelengths = np.array([1.0, 7.5, 90.0, np.inf, np.inf, np.inf, np.inf, np.inf], np.float32)
+    expected = mlx_cpu(lambda a, f: mx.fast.rope(a, 16, traditional=False, base=None, scale=1.0, offset=offset,
+                                                 freqs=f), x, wavelengths)
+    at = np.array(offset, np.int32)
+    close(OPS["mlx.RoPE"]([x, at, wavelengths], {"dims": 16, "traditional": False, "base": 1.0, "scale": 1.0})[0],
+          expected)
+    inverse = [float(1 / w) for w in wavelengths]
+    close(OPS["soliton.rope"]([x, at], {"dims": 16, "inverse_frequencies": inverse, "scale": 1.0})[0], expected)
+    cos, sin = OPS["host.rope_tables"]([at], {"dims": 16, "inverse_frequencies": inverse, "chunk": 5,
+                                              "dtype": "fp32"})
+    rows = x.transpose(0, 1, 3, 2)                                           # per head (1, heads, head_dim, S)
+    half = np.concatenate([-rows[:, :, 8:], rows[:, :, :8]], axis=2)
+    close((rows * cos + half * sin).transpose(0, 1, 3, 2), expected)
+
+
 @pytest.mark.parametrize("mask", ["causal", "bool", "additive", None])
 def test_attention_matches_mlx(mask):
     q, k, v = normal(1, 4, 3, 8), normal(1, 2, 5, 8), normal(1, 2, 5, 8)
@@ -407,6 +426,28 @@ def test_host_masks_give_the_attention_over_the_written_cache(pattern):
         else (kw, vw)
     got = OPS["soliton.attention"]([q, keys, values, mask[0, :, 0, :].T[None, None]], {"scale": 0.3, "mask": "array"})
     close(got[0][:, :, :n], expected[:, :, :n])                              # padded queries' outputs are unused
+
+
+@pytest.mark.parametrize("offset, rows", [(0, 3), (2, 2), (4, 3), (5, 1), (9, 3)])
+def test_a_window_s_columns_and_mask_give_the_attention_over_the_whole_cache(offset, rows):
+    """Attention that reads only the W positions up to its own: over host.kv_window's W columns and the new rows with
+    host.make_mask's window, as over the whole cache with the window in its mask."""
+    T, S, W, H, D = 16, 3, 4, 2, 8
+    q, kc, vc, kn, vn = normal(1, H, S, D), *(normal(1, H, n, D) for n in (T, T, S, S))
+    at = np.array(offset, np.int32)
+    kw, vw = (OPS["soliton.kv_write"]([c, n, at], {})[0] for c, n in ((kc, kn), (vc, vn)))
+    query, key = offset + np.arange(S)[:, None], np.arange(T)[None]
+    exact = (key <= query) & (key > query - W) & (key < offset + rows)
+    expected = OPS["soliton.attention"]([q, kw, vw, exact[None, None]], {"scale": 0.3, "mask": "array"})[0]
+
+    def columns(x):
+        return x.transpose(0, 1, 3, 2).reshape(1, H * D, 1, -1)
+    keys, values = (np.concatenate([OPS["host.kv_window"]([columns(c), at], {"window": W})[0], columns(n)], -1)
+                    .reshape(1, H, D, W + S).transpose(0, 1, 3, 2) for c, n in ((kc, kn), (vc, vn)))
+    mask = OPS["host.make_mask"]([at, np.array(rows)], {"pattern": "readonly_io", "capacity": W, "window": W,
+                                                       "chunk": S, "dtype": "fp32"})[0]
+    got = OPS["soliton.attention"]([q, keys, values, mask[0, :, 0, :].T[None, None]], {"scale": 0.3, "mask": "array"})
+    close(got[0][:, :, :rows], expected[:, :, :rows])
 
 
 def test_rope_tables_rotate_as_rope():

@@ -1,0 +1,113 @@
+"""The gemma4 guards: the real and tiny configs pass every guard, and for each guard configs that fail it, which the
+author stage refuses with the guard's name. Each failing config is one mlx-lm would build into another model, one it
+refuses only after authoring, or one that needs a part this package does not have."""
+import copy
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+from mlx.utils import tree_flatten
+
+from soliton import authoring
+from soliton.authoring import Checkpoint
+from soliton.models.gemma4 import FAMILY
+from soliton.models.gemma4.guards import build
+
+from .configs import REAL, real, tiny
+
+
+def text(c):
+    return c["text_config"]
+
+
+def rope(c, kind):
+    return text(c)["rope_parameters"][kind]
+
+
+FAILING = {
+    "resolves-to-gemma4": [lambda c: c.update(model_type="gemma4_unified_other"),
+                           lambda c: text(c).update(model_type="gemma3_text")],
+    "layer-types-known": [lambda c: text(c)["layer_types"].__setitem__(3, "linear_attention"),
+                          lambda c: text(c)["layer_types"].pop()],
+    "shared-kv-has-a-source": [lambda c: text(c).update(num_kv_shared_layers=10),     # no full layer owns a cache
+                               lambda c: text(c).update(num_kv_shared_layers=12)],
+    "per-layer-embeddings": [lambda c: text(c).update(hidden_size_per_layer_input=0),
+                             lambda c: text(c).update(vocab_size_per_layer_input=512)],
+    "hidden-activation-gelu": [lambda c: text(c).update(hidden_activation="gelu")],
+    "causal-attention": [lambda c: text(c).update(use_bidirectional_attention="all")],
+    "no-attention-bias": [lambda c: text(c).update(attention_bias=True)],
+    "dense-mlp": [lambda c: text(c).update(enable_moe_block=True, num_experts=8, top_k_experts=2,
+                                           moe_intermediate_size=64)],
+    "one-kv-head-count": [lambda c: text(c).update(attention_k_eq_v=True),
+                          lambda c: text(c).update(num_global_key_value_heads=2)],
+    "rope-supported": [lambda c: rope(c, "full_attention").update(rope_type="yarn", factor=4.0),
+                       lambda c: rope(c, "sliding_attention").update(rope_type="proportional"),
+                       lambda c: rope(c, "sliding_attention").update(partial_rotary_factor=0.5),
+                       lambda c: text(c).update(rope_traditional=True)],
+    "quantization-understood": [lambda c: c["quantization"].update(bits=3),
+                                lambda c: c["quantization"].update(mode="mxfp4"),
+                                lambda c: c.pop("quantization") and c.update(quantization_config={"bits": 4})],
+    "tied-embeddings": [lambda c: [x.update(tie_word_embeddings=False) for x in (c, text(c))]],
+    "components-match-config": [lambda c: c.update(depth_config={"hidden_size": 128}),
+                                lambda c: c.pop("text_config")],
+    "outer-copies-agree": [lambda c: c.pop("vocab_size"),                  # mlx-lm then builds 262144 tokens
+                           lambda c: c.update(tie_word_embeddings=False)],
+    "config-keys-accounted": [lambda c: text(c).update(altup_num_heads=2), lambda c: c.update(sliding_window=4096)],
+}
+
+
+def model_tensors(config):
+    """The tensors' headers of a checkpoint of `config` as mlx-lm saves it: its model, quantized as the config says,
+    built lazily (nothing is evaluated)."""
+    model = build(copy.deepcopy(config))
+    if q := config.get("quantization"):
+        nn.quantize(model, group_size=q["group_size"], bits=q["bits"])
+    return {k: ("U32" if v.dtype == mx.uint32 else "BF16", tuple(v.shape)) for k, v in tree_flatten(model.parameters())}
+
+
+def passed(config, checkpoint=None):
+    return authoring.check_guards(FAMILY.name, FAMILY.all_guards(), config, checkpoint)
+
+
+def refused(config, checkpoint=None):
+    with pytest.raises(authoring.GuardError) as err:
+        passed(config, checkpoint)
+    return [name for name, _ in err.value.problems]
+
+
+@pytest.mark.parametrize("config", [tiny(), *map(real, REAL)], ids=["tiny", *REAL])
+def test_known_configs_pass_every_guard(config):
+    assert passed(config) == [g.name for g in FAMILY.all_guards()]
+
+
+def test_every_guard_has_a_failing_config():
+    assert set(FAILING) == {g.name for g in FAMILY.all_guards()}
+
+
+@pytest.mark.parametrize("guard, change", [(name, change) for name, changes in FAILING.items() for change in changes])
+def test_a_failing_config_is_refused_by_its_guard(guard, change):
+    config = tiny()
+    change(config)
+    assert guard in refused(config)
+
+
+@pytest.mark.parametrize("hub", [False, True], ids=["mlx-names", "hub-names"])
+def test_the_tiny_model_s_own_tensors_pass_every_guard(hub):
+    """Under MLX's names, and under the hub's (model.language_model.…), which mlx-lm's sanitize renames; the hub's
+    checkpoints also hold projections that sharing blocks never read, and the vision tower."""
+    tensors = model_tensors(tiny())
+    if hub:
+        tensors = {k.replace("language_model.model.", "model.language_model."): v for k, v in tensors.items()}
+        tensors["model.language_model.layers.7.self_attn.k_proj.weight"] = ("BF16", (64, 256))
+        tensors["model.vision_tower.patch_embedder.weight"] = ("BF16", (64, 256))
+    checkpoint = Checkpoint(frozenset({"config.json", "model.safetensors"}), tensors)
+    assert passed(tiny(), checkpoint) == [g.name for g in FAMILY.all_guards()]
+
+
+@pytest.mark.parametrize("edit", [
+    lambda t: t.update({"language_model.lm_head.weight": ("BF16", (1024, 256))}),
+    lambda t: [t.pop(k) for k in list(t) if ".embed_tokens." in k]], ids=["a-head-too", "no-table"])
+def test_tied_embeddings_are_checked_against_the_tensors(edit):
+    tensors = model_tensors(tiny())
+    edit(tensors)
+    assert refused(tiny(), Checkpoint(frozenset({"config.json", "model.safetensors"}), tensors)) == ["tied-embeddings"]

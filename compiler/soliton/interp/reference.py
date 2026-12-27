@@ -77,15 +77,17 @@ def softmax(x, axis):
     return e / e.sum(axis=axis, keepdims=True)
 
 
-def rope_angles(positions, dims, base, scale=1.0):
-    """position · scale · base^(-2i / dims) for i < dims / 2, in float64: (len(positions), dims / 2)."""
-    return (np.asarray(positions, np.float64)[:, None] * scale) * base ** (-np.arange(0, dims, 2) / dims)
+def rope_angles(positions, dims, base, scale=1.0, inverse=None):
+    """position · scale · base^(-2i / dims) for i < dims / 2, in float64: (len(positions), dims / 2); with `inverse`,
+    its numbers in place of the powers of the base."""
+    powers = base ** (-np.arange(0, dims, 2) / dims) if inverse is None else np.asarray(inverse, np.float64)
+    return (np.asarray(positions, np.float64)[:, None] * scale) * powers
 
 
-def rotate(x, positions, dims, base, scale=1.0, traditional=False, forward=True):
+def rotate(x, positions, dims, base, scale=1.0, traditional=False, forward=True, inverse=None):
     """MLX's RoPE: the first `dims` features of x's last axis rotate by their position's angles; x's second-to-last
     axis runs over `positions`. Rotate-half pairs (i, i + dims / 2), or adjacent pairs if `traditional`."""
-    theta = rope_angles(positions, dims, base, scale)
+    theta = rope_angles(positions, dims, base, scale, inverse)
     cos, sin = np.cos(theta).astype(np.float32), np.sin(theta).astype(np.float32) * (1 if forward else -1)
     rot, rest = x[..., :dims], x[..., dims:]
     if traditional:
@@ -272,10 +274,10 @@ def rms_norm(args, attrs):
 
 @reference("mlx.RoPE")
 def rope(args, attrs):
-    x, offset = args
+    x, offset, *freqs = args
     positions = int(np.asarray(offset).reshape(-1)[0]) + np.arange(x.shape[-2])
     return [rotate(x, positions, attrs["dims"], attrs["base"], attrs.get("scale", 1.0), attrs.get("traditional", False),
-                   attrs.get("forward", True))]
+                   attrs.get("forward", True), 1 / np.asarray(freqs[0], np.float64) if freqs else None)]
 
 
 @reference("mlx.ScaledDotProductAttention")

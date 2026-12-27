@@ -6,23 +6,18 @@ from its tensors. These guards refuse a checkpoint that would silently convert i
 the settings as mlx-lm derives them (effective())."""
 import copy
 import dataclasses
-import functools
-import json
 
-import mlx.core as mx
-from mlx_lm import utils
 from mlx_lm.models import qwen3_5
 
 from soliton.authoring import ConfigKeys, Guard
+from soliton.models import loading
 
 FAMILY_MODULE = "qwen3_5"
-BITS, GROUPS = (4, 8), (32, 64, 128)
 ROPE_TYPES = ("default", "linear")
 ROPE_KEYS = ("rope_theta", "partial_rotary_factor", "rope_scaling")
 COMPONENT_KEYS = ("text_config", "vision_config")
 SETTINGS_KEYS = ("quantization_config", "generation_config")
 TEXT_FIELDS = frozenset(f.name for f in dataclasses.fields(qwen3_5.TextModelArgs))
-SAFETENSORS_DTYPES = {"U8": mx.uint8, "U32": mx.uint32, "F16": mx.float16, "BF16": mx.bfloat16, "F32": mx.float32}
 
 HOST = {"bos_token_id": "a tokenizer setting (host stage)", "eos_token_id": "a tokenizer setting (host stage)",
         "pad_token_id": "a tokenizer setting (host stage)"}
@@ -87,17 +82,15 @@ def config_levels(config):
     return [("", config, FLAT)]
 
 
+def build(config):
+    """mlx-lm's model for the config."""
+    return qwen3_5.Model(qwen3_5.ModelArgs.from_dict(config))
+
+
 def resolves(config, checkpoint):
     """mlx-lm picks its module by model_type, remapped by architecture or by name; it must be qwen3_5."""
-    model_type = config.get("model_type")
-    archs = config.get("architectures") or ()
-    for arch in (archs,) if isinstance(archs, str) else archs:
-        if (remapped := utils.MODEL_ARCHITECTURE_REMAPPING.get((model_type, arch))) is not None:
-            model_type = remapped
-            break
-    else:
-        model_type = utils.MODEL_REMAPPING.get(model_type, model_type)
-    return None if model_type == FAMILY_MODULE else f"mlx-lm builds this config with mlx_lm.models.{model_type}"
+    module = loading.module_of(config)
+    return None if module == FAMILY_MODULE else f"mlx-lm builds this config with mlx_lm.models.{module}"
 
 
 def layer_types(config, checkpoint):
@@ -150,7 +143,7 @@ def head_weights(config, checkpoint):
     tensors (a config alone)."""
     if not checkpoint.tensors:
         return None
-    _, tensors = _sanitized(*_key(config, checkpoint))
+    _, tensors = loading.sanitized(build, config, checkpoint)
     tied = effective(config).tie_word_embeddings
     if TABLE not in tensors:
         return f"no {TABLE} in the checkpoint"
@@ -194,102 +187,8 @@ def rope(config, checkpoint):
     return None
 
 
-def _quantization_problem(q, where):
-    if q.get("mode", "affine") != "affine":
-        return f"{where} mode {q.get('mode')!r} is not MLX affine"
-    if q.get("bits") not in BITS or q.get("group_size") not in GROUPS:
-        return f"{where} has bits {q.get('bits')} and group size {q.get('group_size')} (Soliton reads {BITS} bits, " \
-               f"groups {GROUPS})"
-    return None
-
-
 def quantization(config, checkpoint):
-    """What mlx-lm's loader quantizes with: `quantization` (with per-layer entries); without it, quantization_config
-    (at either level) or hf_quant_config.json, formats Soliton does not read; and each quantized layer's settings as
-    mlx-lm infers them from the tensors, which must be affine as well."""
-    q = config.get("quantization")
-    copies = [c for c in (config.get("quantization_config"), text(config).get("quantization_config")) if c]
-    if not q:
-        if copies:
-            return ("quantization_config without quantization: mlx-lm quantizes from it in a format Soliton does not "
-                    "read")
-        if "hf_quant_config.json" in checkpoint.files:
-            return ("hf_quant_config.json without quantization: mlx-lm quantizes from it in a format Soliton does not "
-                    "read")
-        if any(name.endswith(".scales") for name in checkpoint.tensors):
-            return "quantized tensors without quantization settings"
-        return None
-    if any(c != q for c in copies):
-        return "quantization and quantization_config disagree"
-    for key, value in q.items():
-        if isinstance(value, dict) and (problem := _quantization_problem(value, f"the entry for {key}")):
-            return problem
-        if key not in ("mode", "bits", "group_size") and not isinstance(value, dict) and value is not False:
-            return f"quantization entry {key} = {value!r} is neither settings nor false"
-    if problem := _quantization_problem(q, "quantization"):
-        return problem
-    for path, settings in quantized_layers(config, checkpoint).items():
-        if settings and (problem := _quantization_problem(settings, f"layer {path}, as its tensors are packed,")):
-            return problem
-    return None
-
-
-class TensorHeader:
-    """A tensor known by its header alone: enough for mlx-lm's sanitize (renaming, moving the conv axis, shifting
-    norms) and for its quantization inference."""
-
-    def __init__(self, shape, dtype):
-        self.shape, self.dtype = tuple(shape), dtype
-
-    @property
-    def ndim(self):
-        return len(self.shape)
-
-    def moveaxis(self, source, destination):
-        dims = list(self.shape)
-        dims.insert(destination, dims.pop(source))
-        return TensorHeader(dims, self.dtype)
-
-    def __add__(self, other):
-        return self
-
-
-def quantized_layers(config, checkpoint):
-    """{module path: its quantization settings, or False} as mlx-lm's loader decides them, over the tensor names its
-    sanitize gives: the config's entry for the path; else, where the checkpoint has the layer's scales, the settings
-    mlx-lm infers from its tensors; else False for a quantizable layer stored unquantized. Empty without tensors."""
-    if not checkpoint.tensors:
-        return {}
-    return dict(_quantized_layers(*_key(config, checkpoint)))
-
-
-def _key(config, checkpoint):
-    return json.dumps(config, sort_keys=True), tuple(sorted((k, v[0], tuple(v[1])) for k, v in
-                                                            checkpoint.tensors.items()))
-
-
-@functools.lru_cache(maxsize=4)
-def _sanitized(config_json, shapes):
-    """mlx-lm's model for the config, built lazily (no weights are made), and the checkpoint's tensors as its sanitize
-    names them: the names mlx-lm's loader loads and quantizes by."""
-    model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(json.loads(config_json)))
-    headers = {name: TensorHeader(shape, SAFETENSORS_DTYPES.get(dtype)) for name, dtype, shape in shapes}
-    return model, model.sanitize(headers)
-
-
-@functools.lru_cache(maxsize=4)
-def _quantized_layers(config_json, shapes):
-    q = json.loads(config_json).get("quantization") or {}
-    model, tensors = _sanitized(config_json, shapes)
-    found = []
-    for path, module in model.named_modules():
-        if path in q:
-            found.append((path, q[path]))
-        elif hasattr(module, "to_quantized") and f"{path}.scales" in tensors:
-            found.append((path, utils.infer_quant_config(path, module, tensors)))
-        elif hasattr(module, "to_quantized") and f"{path}.weight" in tensors:
-            found.append((path, False))
-    return tuple(found)
+    return loading.quantization_problem(build, config, text(config), checkpoint)
 
 
 def components(config, checkpoint):

@@ -1,6 +1,7 @@
 """Block templates and the schedule (04-tracing.md): a block's graph hashed structurally (primitives, attributes,
-shapes and dtypes, with values numbered by definition, states by kind and weights by slot), blocks with equal hashes
-sharing one template, and the discovered schedule checked against the spec's."""
+shapes and dtypes, with values numbered by definition, states by kind and weights by slot; a state of another block,
+such as a KV cache several blocks read, by its own name), blocks with equal hashes sharing one template, and the
+discovered schedule checked against the spec's."""
 import hashlib
 import json
 import re
@@ -18,9 +19,14 @@ def state_kind(state):
     return None if state is None else INDEX.sub("", state)
 
 
-def structural_hash(module, f, slot_of=lambda weight: weight):
+def structural_hash(module, f, slot_of=lambda weight: weight, block=None):
     """sha256 over f's structure; `slot_of(weight id)` names the slot a weight constant stands for, and a composite
-    counts by its reference function's own hash."""
+    counts by its reference function's own hash. For block number `block`, its own states count by kind and another
+    block's by name: blocks that read different blocks' states do not share a template."""
+    def state_of(state):
+        kind = state_kind(state)
+        return kind if state is None or block is None or state == f"{kind}[{block}]" else state
+
     number = {}
     for p in f.args:
         number.setdefault(p.value, len(number))
@@ -38,13 +44,13 @@ def structural_hash(module, f, slot_of=lambda weight: weight):
 
     doc = {
         "entry": f.entry,
-        "args": [[*typed(p.value), p.role, state_kind(p.state)] for p in f.args],
+        "args": [[*typed(p.value), p.role, state_of(p.state)] for p in f.args],
         "constants": [[*typed(v.id), {"slot": slot_of(v.weight)} if v.weight is not None else v.const]
                       for v in f.values if v.const is not None],
         "ops": [[op.kind, op.attrs, [number[o] for o in op.operands], [typed(r) for r in op.results],
                  structural_hash(module, module.function(op.composite["reference"])) if op.composite else None]
                 for op in f.ops],
-        "results": [[number[p.value], p.role, state_kind(p.state)] for p in f.results],
+        "results": [[number[p.value], p.role, state_of(p.state)] for p in f.results],
     }
     return "sha256:" + hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
 

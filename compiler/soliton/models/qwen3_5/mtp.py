@@ -35,11 +35,12 @@ from mlx_lm.models.base import create_attention_mask
 from mlx_lm.models.cache import KVCache
 
 from soliton.authoring import Component, ConfigKeys, EntryPoint, Guard, StateSpec
+from soliton.models.loading import BITS, GROUPS
 from soliton.trace.capture import parameters, with_parameters
 from soliton.trace.plan import Block, Step
 from soliton.trace.shims import StaticKV
 
-from .guards import BITS, GROUPS, GUARDED, TEXT, as_read, effective, text
+from .guards import GUARDED, TEXT, as_read, effective, text
 from .spec import BUCKETS, PREFILL, VERIFY
 from .trace import PREFIX as MAIN
 

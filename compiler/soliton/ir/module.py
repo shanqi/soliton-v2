@@ -82,7 +82,9 @@ class Function:
 @dataclass
 class StateDecl:
     """A persistent tensor (06-state.md). Its buffer holds `scale` times the model's state (P4's v-scale, ADR-026),
-    so a host that reads or writes it, as MLX holds it, divides or multiplies by it; zeros are zeros either way."""
+    so a host that reads or writes it, as MLX holds it, divides or multiplies by it; zeros are zeros either way. A KV
+    cache whose layers attend over a sliding window declares it (`window`): a query at position p reads the keys of
+    positions p − window + 1 … p, and the buffer still holds every position up to its capacity."""
     name: str
     kind: str
     shape: tuple
@@ -90,6 +92,7 @@ class StateDecl:
     capacity: str
     update: str
     scale: float = 1.0
+    window: int | None = None
 
 
 @dataclass

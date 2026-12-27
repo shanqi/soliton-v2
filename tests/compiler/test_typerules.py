@@ -111,6 +111,7 @@ SAMPLES = {
     "host.embedding_lookup": ([S((10, 8)), S((3,), "int32", 10)], {}),
     "host.rope_tables": ([S((3,), "int32", 50)], {"dims": 8, "base": 1e4}),
     "host.make_mask": ([S((), "int32", 6), S((), "int32", 3)], {"pattern": "readonly_io", "capacity": 6, "chunk": 3}),
+    "host.kv_window": ([S((1, 8, 1, 6)), S((), "int32", 5)], {"window": 4}),
     "host.kv_onehot": ([S((), "int32", 4), S((), "int32", 3)], {"capacity": 6, "chunk": 2}),
     "host.row_mask": ([S((), "int32", 4)], {"chunk": 4}),
     "host.conv_select": ([S((), "int32", 5)], {"window": 3, "chunk": 4}),
@@ -193,6 +194,13 @@ def test_the_reference_agrees_with_the_rule(kind):
     ("soliton.causal_conv1d", [S((1, 5, 6)), S((1, 3, 6)), S((6, 4, 3))], {}, "depthwise weight's last axis"),
     ("soliton.causal_conv1d", [S((1, 5, 6)), S((2, 3, 6)), S((6, 4, 1))], {}, "batch of the window"),
     ("soliton.linear", [S((2, 8)), S((16, 8)), S((1, 16))], {}, "needs rank 1"),
+    ("soliton.rope", [S((1, 2, 3, 8)), S((), "int32")], {"dims": 4, "base": 1e4, "inverse_frequencies": [1.0, 0.0]},
+     "a base and inverse frequencies"),
+    ("soliton.rope", [S((1, 2, 3, 8)), S((), "int32")], {"dims": 4, "inverse_frequencies": [1.0]},
+     "1 inverse frequencies for 4 dims"),
+    ("host.make_mask", [S((), "int32")], {"pattern": "readonly_io", "capacity": 8, "chunk": 1, "window": 4},
+     "window"),
+    ("host.kv_window", [S((1, 8, 1, 6)), S((), "int32")], {"window": 7}, "a window of 7 over 6 columns"),
     ("host.make_mask", [S((), "int32")], {"pattern": "paged", "capacity": 8, "chunk": 1}, "KV pattern 'paged'"),
 ])
 def test_rules_refuse_operands_that_do_not_fit(kind, specs, attrs, expected):

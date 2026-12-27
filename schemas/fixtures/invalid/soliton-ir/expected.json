@@ -27,6 +27,10 @@
     "path": "/states/1/scale",
     "keyword": "exclusiveMinimum"
   },
+  "state-window-not-positive.json": {
+    "path": "/states/0/window",
+    "keyword": "minimum"
+  },
   "trace-component-not-a-name.json": {
     "path": "/metadata/trace/component",
     "keyword": "pattern"

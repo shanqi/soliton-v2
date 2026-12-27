@@ -115,6 +115,10 @@
         "scale": {
           "description": "The buffer holds scale times the model's state (P4's v-scale, ADR-026); absent, 1.",
           "type": "number", "exclusiveMinimum": 0
+        },
+        "window": {
+          "description": "The sliding window a KV cache's layers attend over: a query at position p reads the keys of positions p - window + 1 to p. Absent, every position.",
+          "type": "integer", "minimum": 1
         }
       }
     },

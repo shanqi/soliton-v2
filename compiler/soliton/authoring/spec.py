@@ -20,7 +20,9 @@ class EntryPoint:
 
 @dataclass
 class StateSpec:
-    """A persistent tensor kind on a set of layers (06-state.md); `layers` lists indices or names a block kind."""
+    """A persistent tensor kind on a set of layers (06-state.md); `layers` lists indices or names a block kind. A kind
+    may have several entries, whose layers differ (KV caches of two head dimensions, say). `window` is the sliding
+    window a KV cache's layers attend over; None for every position."""
     kind: str
     layers: list | str
     tensors: list
@@ -28,6 +30,19 @@ class StateSpec:
     dtype: str
     capacity: str
     update: str
+    window: int | None = None
+
+
+@dataclass
+class HostTable:
+    """A table of token rows that the host looks up and hands to the stack: checkpoint parameter `parameter`, each value
+    times `scale`, as the program's argument of role `rows` (`hidden`, `embeddings`), or, when `columns` is set, as
+    block L's own argument of that role: its columns [L · columns, (L + 1) · columns)."""
+    name: str
+    parameter: str
+    rows: str
+    scale: float = 1.0
+    columns: int | None = None
 
 
 @dataclass
@@ -70,6 +85,7 @@ class ModelSpec:
     markers: list = field(default_factory=list)
     guards: list = field(default_factory=list)
     config_keys: dict | None = None
+    host_tables: list = field(default_factory=list)
 
     def component(self, name):
         return next(c for c in self.components if c.name == name)
@@ -80,13 +96,22 @@ class ModelSpec:
             for e in c["entry_points"]:
                 if e["buckets"] is None:
                     del e["buckets"]
+            for s in c["states"]:
+                if s["window"] is None:
+                    del s["window"]
             if c["source"] is None:
                 for key in OWN_CHECKPOINT:
                     del c[key]
         if d["config_keys"] is None:
             del d["config_keys"]
+        for t in d["host_tables"]:
+            if t["columns"] is None:
+                del t["columns"]
+        if not d["host_tables"]:
+            del d["host_tables"]
         order = ["format", "format_version", "family", "source", "toolchain", "quantization", "fidelity_modes",
-                 "components", "host_stages", "pipelines", "overrides", "markers", "guards", "config_keys"]
+                 "components", "host_stages", "host_tables", "pipelines", "overrides", "markers", "guards",
+                 "config_keys"]
         return {k: d[k] for k in order if k in d}
 
     def dumps(self):

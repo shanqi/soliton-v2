@@ -1,0 +1,20 @@
+"""The gemma4 model package: mlx-lm's Gemma 4 text model with per-layer token embeddings and shared KV caches (the
+layout of E2B), the text component: sliding-window and full attention, the last blocks reading the KV caches of
+earlier ones."""
+from soliton.authoring import Family, register
+
+from . import trace
+from .guards import GUARDS, config_levels
+from .host import EMBEDDING, host_files
+from .overrides import MARKERS, OVERRIDES
+from .spec import build_spec
+
+# The support matrix: checkpoint, entry points, fidelity modes, status.
+SUPPORT = [
+    ("tiny random config (12 layers, 256 hidden)", "decode, prefill, head", "exact, fp16", "authoring tests"),
+]
+
+FAMILY = register(Family("gemma4", ("gemma4",), "mlx_lm.models.gemma4", build_spec, GUARDS, config_levels, OVERRIDES,
+                         MARKERS, host_files, SUPPORT, trace, embedding=EMBEDDING))
+
+__all__ = ["FAMILY", "SUPPORT", "build_spec", "host_files"]

@@ -51,6 +51,14 @@ def run(fn, args, params, device="gpu"):
     return out
 
 
+def settle(model):
+    """Evaluate the arrays the model's modules hold besides their parameters, such as rotary frequencies computed when
+    a layer is built: MLX builds them lazily, and one not yet evaluated would trace as the ops that make it instead of
+    the constant it is."""
+    mx.eval([value for module in model.modules() for key, value in module.items()
+             if isinstance(value, mx.array) and not module.valid_parameter_filter(module, key, value)])
+
+
 def with_parameters(module, prefix, fn):
     """fn, taking `module`'s parameters as keyword arguments named by their paths (`prefix` + the module's own dotted
     path): they are installed for the call and the module's own arrays restored after it."""

@@ -1,0 +1,2832 @@
+{
+  "format": "soliton-ir",
+  "format_version": 1,
+  "stage": "traced",
+  "metadata": {
+    "family": "gemma4",
+    "model_package": "gemma4",
+    "source": {
+      "repo": "tests/fixtures/gemma4-tiny-4bit",
+      "revision": null
+    },
+    "mlx": "0.32.4",
+    "mlx_lm": "0.32.2",
+    "device_profile": null,
+    "trace": {
+      "device": "gpu",
+      "entry": "decode",
+      "seq_len": 1,
+      "capacity": 32
+    }
+  },
+  "weights": [
+    {
+      "id": "language_model.model.layers.6.input_layernorm.weight",
+      "path": "language_model.model.layers.6.input_layernorm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:32fb9a5f4497f12930431d77e634eda8db9760a44d84de7a7dfe05ee49abb308"
+    },
+    {
+      "id": "language_model.model.layers.6.layer_scalar",
+      "path": "language_model.model.layers.6.layer_scalar",
+      "shape": [
+        1
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:9e7599adbc608d1c7b2983954cb75c69aef341274097ae0354edea06cd530278"
+    },
+    {
+      "id": "language_model.model.layers.6.mlp.down_proj.weight",
+      "path": "language_model.model.layers.6.mlp.down_proj.weight",
+      "shape": [
+        256,
+        128
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:eb84909e512a27732eef8c5fa464d00440182c48b4bfb0850a727fd856669532"
+    },
+    {
+      "id": "language_model.model.layers.6.mlp.gate_proj.weight",
+      "path": "language_model.model.layers.6.mlp.gate_proj.weight",
+      "shape": [
+        1024,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:b8961268a46a93cfb6737f0c97eb07e196b9bb6fe1ccd52e3cc4b7fb7ff152ef"
+    },
+    {
+      "id": "language_model.model.layers.6.mlp.up_proj.weight",
+      "path": "language_model.model.layers.6.mlp.up_proj.weight",
+      "shape": [
+        1024,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:df3384ca0ffd0899495dd76be2b35ef3eb0334a38390279ad61ee0a9a9349fa1"
+    },
+    {
+      "id": "language_model.model.layers.6.per_layer_input_gate.weight",
+      "path": "language_model.model.layers.6.per_layer_input_gate.weight",
+      "shape": [
+        64,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:74d8c5c2851669a42155fb0640c3ff80f728397efd8d81f12a55d28d5f122f71"
+    },
+    {
+      "id": "language_model.model.layers.6.per_layer_projection.weight",
+      "path": "language_model.model.layers.6.per_layer_projection.weight",
+      "shape": [
+        256,
+        8
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:423ca956bab4f03d0ce64d4c4b0d186e5133c44d071758d98798372046d19781"
+    },
+    {
+      "id": "language_model.model.layers.6.post_attention_layernorm.weight",
+      "path": "language_model.model.layers.6.post_attention_layernorm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:3e9e4c780a03e31e23ce59d1762c0d40b3140c10a36d0247ebe446e273212138"
+    },
+    {
+      "id": "language_model.model.layers.6.post_feedforward_layernorm.weight",
+      "path": "language_model.model.layers.6.post_feedforward_layernorm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:813b6aa28b7d5251b0028e6bb249403283f6569d790380c85c6b73e3ee5dca01"
+    },
+    {
+      "id": "language_model.model.layers.6.post_per_layer_input_norm.weight",
+      "path": "language_model.model.layers.6.post_per_layer_input_norm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:66bbe3336add9f7bc188226ad8785093d6eb4a887941a2964e373a01cb014252"
+    },
+    {
+      "id": "language_model.model.layers.6.pre_feedforward_layernorm.weight",
+      "path": "language_model.model.layers.6.pre_feedforward_layernorm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:c832d36c28433bbb996d2086871cd206eb3e48565367432bb87520f7853007fb"
+    },
+    {
+      "id": "language_model.model.layers.6.self_attn.o_proj.weight",
+      "path": "language_model.model.layers.6.self_attn.o_proj.weight",
+      "shape": [
+        256,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:8a34ef59e22b4688b492f45bebf37aaf6a798b51b7241d1e6d74e30c3aaf455d"
+    },
+    {
+      "id": "language_model.model.layers.6.self_attn.q_norm.weight",
+      "path": "language_model.model.layers.6.self_attn.q_norm.weight",
+      "shape": [
+        64
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:2f101d19a382486f4e2cc8c3706784fe5f4def6f53df06f6f5a7ac055eaf2595"
+    },
+    {
+      "id": "language_model.model.layers.6.self_attn.q_proj.weight",
+      "path": "language_model.model.layers.6.self_attn.q_proj.weight",
+      "shape": [
+        256,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:126340a30faa38fdec5f671cf57ecf6e9e34852660086aed9080d26d4ee7810a"
+    },
+    {
+      "id": "language_model.model.layers.7.input_layernorm.weight",
+      "path": "language_model.model.layers.7.input_layernorm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:6f9582b64e25442595123fe93f81cb70ce71f7d7d391e5b9958ad62e9a0924b9"
+    },
+    {
+      "id": "language_model.model.layers.7.layer_scalar",
+      "path": "language_model.model.layers.7.layer_scalar",
+      "shape": [
+        1
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:83981de525c9e8f0bfe81364d8a24b5175423046b29eef372226e5fdd14bbc15"
+    },
+    {
+      "id": "language_model.model.layers.7.mlp.down_proj.weight",
+      "path": "language_model.model.layers.7.mlp.down_proj.weight",
+      "shape": [
+        256,
+        128
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:c2d6987bd73d4b5b2a5cb217b44b498799fff3c97e044781bec9f9e2900bdedd"
+    },
+    {
+      "id": "language_model.model.layers.7.mlp.gate_proj.weight",
+      "path": "language_model.model.layers.7.mlp.gate_proj.weight",
+      "shape": [
+        1024,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:96b1e921c340e4bc00ade3c978c789e837b00ff402dbf104dcff1190d394c468"
+    },
+    {
+      "id": "language_model.model.layers.7.mlp.up_proj.weight",
+      "path": "language_model.model.layers.7.mlp.up_proj.weight",
+      "shape": [
+        1024,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:5f59b54803bbbb9fa901f232602c71af6572cfc7167a8930fd3247ffd008fdee"
+    },
+    {
+      "id": "language_model.model.layers.7.per_layer_input_gate.weight",
+      "path": "language_model.model.layers.7.per_layer_input_gate.weight",
+      "shape": [
+        64,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:1bd45a8bcec97a291b87d34e9ce1612ba7053d41ed952d58a607ab8219dc20cb"
+    },
+    {
+      "id": "language_model.model.layers.7.per_layer_projection.weight",
+      "path": "language_model.model.layers.7.per_layer_projection.weight",
+      "shape": [
+        256,
+        8
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:cee75f52d535f818c54d40a29acfe6be980cb8b071ee811f0622d06e26fee84b"
+    },
+    {
+      "id": "language_model.model.layers.7.post_attention_layernorm.weight",
+      "path": "language_model.model.layers.7.post_attention_layernorm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:98c8eb17f7346c75f9652c2f7f733fcf4d1727bf8dca6a9cf1bd6ed797dd4c9d"
+    },
+    {
+      "id": "language_model.model.layers.7.post_feedforward_layernorm.weight",
+      "path": "language_model.model.layers.7.post_feedforward_layernorm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:a0bc235c212824cf90a90342f8b2564abf1e697d738218ea82572675f4a38345"
+    },
+    {
+      "id": "language_model.model.layers.7.post_per_layer_input_norm.weight",
+      "path": "language_model.model.layers.7.post_per_layer_input_norm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:186a3b5c004e00e37b8bec4ed254ecbd757803197fe42986d5a8ec6e4e22aa45"
+    },
+    {
+      "id": "language_model.model.layers.7.pre_feedforward_layernorm.weight",
+      "path": "language_model.model.layers.7.pre_feedforward_layernorm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:c126a560747339770fb0c06edce93fbcb79cb54e834a881fd999cdbcdf1484ca"
+    },
+    {
+      "id": "language_model.model.layers.7.self_attn.o_proj.weight",
+      "path": "language_model.model.layers.7.self_attn.o_proj.weight",
+      "shape": [
+        256,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:b25d294e9b328b0539e47daa7e813d2f0a4e71f99448078e39ec26a603f06078"
+    },
+    {
+      "id": "language_model.model.layers.7.self_attn.q_norm.weight",
+      "path": "language_model.model.layers.7.self_attn.q_norm.weight",
+      "shape": [
+        64
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:20c12a7bfad7f1ed45e63e875e4aaa8adace6f7223330603817dace583042c76"
+    },
+    {
+      "id": "language_model.model.layers.7.self_attn.q_proj.weight",
+      "path": "language_model.model.layers.7.self_attn.q_proj.weight",
+      "shape": [
+        256,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:067e1fae5a6050be9ebefd72d2dfafdf71fc174dce44fb367cc7784e966cc1eb"
+    },
+    {
+      "id": "language_model.model.per_layer_model_projection.weight[384:448]",
+      "path": "language_model.model.per_layer_model_projection.weight[384:448]",
+      "shape": [
+        64,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:daac27c9e831894a2b4273bf127d8393cbc44c7fe1a8d3f9b1918f135d2834ef"
+    },
+    {
+      "id": "language_model.model.per_layer_model_projection.weight[448:512]",
+      "path": "language_model.model.per_layer_model_projection.weight[448:512]",
+      "shape": [
+        64,
+        32
+      ],
+      "source_format": {
+        "kind": "affine",
+        "bits": 4,
+        "group_size": 64
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:a10367909450fca1e21fc4b605c8b00485e02f57ee69311cf44674c14333721c"
+    },
+    {
+      "id": "language_model.model.per_layer_projection_norm.weight",
+      "path": "language_model.model.per_layer_projection_norm.weight",
+      "shape": [
+        64
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:eeaa7d3a1374e8e766385e92314940467481b25d13c86da3a4e67516b31e4bf3"
+    }
+  ],
+  "states": [
+    {
+      "name": "kv_k[4]",
+      "kind": "kv",
+      "shape": [
+        1,
+        1,
+        32,
+        64
+      ],
+      "dtype": "fp32",
+      "capacity": "bucketed",
+      "update": "positional",
+      "window": 12
+    },
+    {
+      "name": "kv_v[4]",
+      "kind": "kv",
+      "shape": [
+        1,
+        1,
+        32,
+        64
+      ],
+      "dtype": "fp32",
+      "capacity": "bucketed",
+      "update": "positional",
+      "window": 12
+    }
+  ],
+  "templates": [
+    {
+      "name": "sliding_shared",
+      "structural_hash": "sha256:733890469dcbadadbd26d10bb083aac0b10279978c5a7a1cc7f1e10c439fe3bc",
+      "function": "block_sliding_shared",
+      "weight_slots": [
+        "input_layernorm.weight",
+        "language_model.model.per_layer_model_projection.weight[rows]",
+        "language_model.model.per_layer_projection_norm.weight",
+        "layer_scalar",
+        "mlp.down_proj.weight",
+        "mlp.gate_proj.weight",
+        "mlp.up_proj.weight",
+        "per_layer_input_gate.weight",
+        "per_layer_projection.weight",
+        "post_attention_layernorm.weight",
+        "post_feedforward_layernorm.weight",
+        "post_per_layer_input_norm.weight",
+        "pre_feedforward_layernorm.weight",
+        "self_attn.o_proj.weight",
+        "self_attn.q_norm.weight",
+        "self_attn.q_proj.weight"
+      ],
+      "instances": [
+        {
+          "name": "layer6",
+          "bindings": {
+            "input_layernorm.weight": "language_model.model.layers.6.input_layernorm.weight",
+            "layer_scalar": "language_model.model.layers.6.layer_scalar",
+            "mlp.down_proj.weight": "language_model.model.layers.6.mlp.down_proj.weight",
+            "mlp.gate_proj.weight": "language_model.model.layers.6.mlp.gate_proj.weight",
+            "mlp.up_proj.weight": "language_model.model.layers.6.mlp.up_proj.weight",
+            "per_layer_input_gate.weight": "language_model.model.layers.6.per_layer_input_gate.weight",
+            "per_layer_projection.weight": "language_model.model.layers.6.per_layer_projection.weight",
+            "post_attention_layernorm.weight": "language_model.model.layers.6.post_attention_layernorm.weight",
+            "post_feedforward_layernorm.weight": "language_model.model.layers.6.post_feedforward_layernorm.weight",
+            "post_per_layer_input_norm.weight": "language_model.model.layers.6.post_per_layer_input_norm.weight",
+            "pre_feedforward_layernorm.weight": "language_model.model.layers.6.pre_feedforward_layernorm.weight",
+            "self_attn.o_proj.weight": "language_model.model.layers.6.self_attn.o_proj.weight",
+            "self_attn.q_norm.weight": "language_model.model.layers.6.self_attn.q_norm.weight",
+            "self_attn.q_proj.weight": "language_model.model.layers.6.self_attn.q_proj.weight",
+            "language_model.model.per_layer_model_projection.weight[rows]": "language_model.model.per_layer_model_projection.weight[384:448]",
+            "language_model.model.per_layer_projection_norm.weight": "language_model.model.per_layer_projection_norm.weight"
+          }
+        },
+        {
+          "name": "layer7",
+          "bindings": {
+            "input_layernorm.weight": "language_model.model.layers.7.input_layernorm.weight",
+            "layer_scalar": "language_model.model.layers.7.layer_scalar",
+            "mlp.down_proj.weight": "language_model.model.layers.7.mlp.down_proj.weight",
+            "mlp.gate_proj.weight": "language_model.model.layers.7.mlp.gate_proj.weight",
+            "mlp.up_proj.weight": "language_model.model.layers.7.mlp.up_proj.weight",
+            "per_layer_input_gate.weight": "language_model.model.layers.7.per_layer_input_gate.weight",
+            "per_layer_projection.weight": "language_model.model.layers.7.per_layer_projection.weight",
+            "post_attention_layernorm.weight": "language_model.model.layers.7.post_attention_layernorm.weight",
+            "post_feedforward_layernorm.weight": "language_model.model.layers.7.post_feedforward_layernorm.weight",
+            "post_per_layer_input_norm.weight": "language_model.model.layers.7.post_per_layer_input_norm.weight",
+            "pre_feedforward_layernorm.weight": "language_model.model.layers.7.pre_feedforward_layernorm.weight",
+            "self_attn.o_proj.weight": "language_model.model.layers.7.self_attn.o_proj.weight",
+            "self_attn.q_norm.weight": "language_model.model.layers.7.self_attn.q_norm.weight",
+            "self_attn.q_proj.weight": "language_model.model.layers.7.self_attn.q_proj.weight",
+            "language_model.model.per_layer_model_projection.weight[rows]": "language_model.model.per_layer_model_projection.weight[448:512]",
+            "language_model.model.per_layer_projection_norm.weight": "language_model.model.per_layer_projection_norm.weight"
+          }
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "block_sliding_shared",
+      "entry": "block",
+      "args": [
+        {
+          "value": "A",
+          "role": "hidden"
+        },
+        {
+          "value": "B",
+          "role": "embeddings"
+        },
+        {
+          "value": "C",
+          "role": "layer_embeddings"
+        },
+        {
+          "value": "D",
+          "role": "position"
+        },
+        {
+          "value": "E",
+          "role": "mask"
+        },
+        {
+          "value": "F",
+          "role": "kv_k",
+          "state": "kv_k[4]"
+        },
+        {
+          "value": "G",
+          "role": "kv_v",
+          "state": "kv_v[4]"
+        },
+        {
+          "value": "H",
+          "role": "kv_k_new"
+        },
+        {
+          "value": "I",
+          "role": "kv_v_new"
+        }
+      ],
+      "results": [
+        {
+          "value": "AP",
+          "role": "hidden_out"
+        }
+      ],
+      "states": [
+        "kv_k[4]",
+        "kv_v[4]"
+      ],
+      "values": [
+        {
+          "id": "A",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "B",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "C",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "D",
+          "shape": [],
+          "dtype": "int32",
+          "layout": "std"
+        },
+        {
+          "id": "E",
+          "shape": [
+            1,
+            1,
+            1,
+            32
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "F",
+          "shape": [
+            1,
+            1,
+            32,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "G",
+          "shape": [
+            1,
+            1,
+            32,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "H",
+          "shape": [
+            1,
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "I",
+          "shape": [
+            1,
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "J",
+          "shape": [
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.input_layernorm.weight"
+          }
+        },
+        {
+          "id": "K",
+          "shape": [
+            1
+          ],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.layer_scalar"
+          }
+        },
+        {
+          "id": "N",
+          "shape": [
+            256,
+            128
+          ],
+          "dtype": "uint32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.mlp.down_proj.weight"
+          }
+        },
+        {
+          "id": "Q",
+          "shape": [
+            1024,
+            32
+          ],
+          "dtype": "uint32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.mlp.gate_proj.weight"
+          }
+        },
+        {
+          "id": "T",
+          "shape": [
+            1024,
+            32
+          ],
+          "dtype": "uint32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.mlp.up_proj.weight"
+          }
+        },
+        {
+          "id": "W",
+          "shape": [
+            64,
+            32
+          ],
+          "dtype": "uint32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.per_layer_input_gate.weight"
+          }
+        },
+        {
+          "id": "Z",
+          "shape": [
+            256,
+            8
+          ],
+          "dtype": "uint32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.per_layer_projection.weight"
+          }
+        },
+        {
+          "id": "AA",
+          "shape": [
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.post_attention_layernorm.weight"
+          }
+        },
+        {
+          "id": "AB",
+          "shape": [
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.post_feedforward_layernorm.weight"
+          }
+        },
+        {
+          "id": "AC",
+          "shape": [
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.post_per_layer_input_norm.weight"
+          }
+        },
+        {
+          "id": "AD",
+          "shape": [
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.pre_feedforward_layernorm.weight"
+          }
+        },
+        {
+          "id": "AG",
+          "shape": [
+            256,
+            32
+          ],
+          "dtype": "uint32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.self_attn.o_proj.weight"
+          }
+        },
+        {
+          "id": "AH",
+          "shape": [
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.self_attn.q_norm.weight"
+          }
+        },
+        {
+          "id": "AK",
+          "shape": [
+            256,
+            32
+          ],
+          "dtype": "uint32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.layers.6.self_attn.q_proj.weight"
+          }
+        },
+        {
+          "id": "AN",
+          "shape": [
+            64,
+            32
+          ],
+          "dtype": "uint32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.per_layer_model_projection.weight[384:448]"
+          }
+        },
+        {
+          "id": "AO",
+          "shape": [
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "weight": "language_model.model.per_layer_projection_norm.weight"
+          }
+        },
+        {
+          "id": "AQ",
+          "shape": [],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "inline": 0.5
+          }
+        },
+        {
+          "id": "AR",
+          "shape": [],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "inline": 3.0
+          }
+        },
+        {
+          "id": "AS",
+          "shape": [],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "inline": 0.044714998453855515
+          }
+        },
+        {
+          "id": "AT",
+          "shape": [],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "inline": 0.7978845834732056
+          }
+        },
+        {
+          "id": "AU",
+          "shape": [],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "inline": 1.0
+          }
+        },
+        {
+          "id": "AV",
+          "shape": [],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "inline": 0.0625
+          }
+        },
+        {
+          "id": "AW",
+          "shape": [],
+          "dtype": "fp32",
+          "layout": "std",
+          "const": {
+            "inline": 0.7071067690849304
+          }
+        },
+        {
+          "id": "AX",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "AY",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "AZ",
+          "shape": [
+            1,
+            1,
+            4,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BA",
+          "shape": [
+            1,
+            1,
+            4,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BB",
+          "shape": [
+            1,
+            4,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BC",
+          "shape": [
+            1,
+            4,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BD",
+          "shape": [
+            1,
+            1,
+            32,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BE",
+          "shape": [
+            1,
+            1,
+            32,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BF",
+          "shape": [
+            1,
+            4,
+            1,
+            32
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BG",
+          "shape": [
+            1,
+            4,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BH",
+          "shape": [
+            1,
+            1,
+            4,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BI",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BJ",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BK",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BL",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BM",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BN",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BO",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BP",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BQ",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BR",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BS",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BT",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BU",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BV",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BW",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BX",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BY",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "BZ",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CA",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CB",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CC",
+          "shape": [
+            1,
+            1,
+            1024
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CD",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CE",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CF",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CG",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CH",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CI",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CJ",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CK",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CL",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CM",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CN",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CO",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CP",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CQ",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CR",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CS",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CT",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CU",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CV",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CW",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CX",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CY",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "CZ",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "DA",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "DB",
+          "shape": [
+            1,
+            1,
+            64
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "DC",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "DD",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "DE",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "DF",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "AP",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        }
+      ],
+      "ops": [
+        {
+          "id": "op0",
+          "kind": "mlx.RMSNorm",
+          "operands": [
+            "A",
+            "J"
+          ],
+          "results": [
+            "AX"
+          ],
+          "attrs": {
+            "eps": 9.999999974752427e-07
+          },
+          "provenance": {
+            "primitive": "RMSNorm",
+            "params": [
+              "language_model.model.layers.6.input_layernorm.weight"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op1",
+          "kind": "mlx.QuantizedMatmul",
+          "operands": [
+            "AX",
+            "AK"
+          ],
+          "results": [
+            "AY"
+          ],
+          "attrs": {
+            "group_size": 64,
+            "bits": 4,
+            "transpose": true
+          },
+          "provenance": {
+            "primitive": "QuantizedMatmul",
+            "params": [
+              "language_model.model.layers.6.self_attn.q_proj.weight",
+              "language_model.model.layers.6.self_attn.q_proj.scales",
+              "language_model.model.layers.6.self_attn.q_proj.biases"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op2",
+          "kind": "mlx.Reshape",
+          "operands": [
+            "AY"
+          ],
+          "results": [
+            "AZ"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              4,
+              64
+            ]
+          },
+          "provenance": {
+            "primitive": "Reshape",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op3",
+          "kind": "mlx.RMSNorm",
+          "operands": [
+            "AZ",
+            "AH"
+          ],
+          "results": [
+            "BA"
+          ],
+          "attrs": {
+            "eps": 9.999999974752427e-07
+          },
+          "provenance": {
+            "primitive": "RMSNorm",
+            "params": [
+              "language_model.model.layers.6.self_attn.q_norm.weight"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op4",
+          "kind": "mlx.Transpose",
+          "operands": [
+            "BA"
+          ],
+          "results": [
+            "BB"
+          ],
+          "attrs": {
+            "axes": [
+              0,
+              2,
+              1,
+              3
+            ]
+          },
+          "provenance": {
+            "primitive": "Transpose",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op5",
+          "kind": "mlx.RoPE",
+          "operands": [
+            "BB",
+            "D"
+          ],
+          "results": [
+            "BC"
+          ],
+          "attrs": {
+            "dims": 64,
+            "traditional": false,
+            "base": 10000.0,
+            "scale": 1.0,
+            "forward": true
+          },
+          "provenance": {
+            "primitive": "RoPE",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op6",
+          "kind": "mlx.DynamicSliceUpdate",
+          "operands": [
+            "F",
+            "H",
+            "D"
+          ],
+          "results": [
+            "BD"
+          ],
+          "attrs": {
+            "axes": [
+              2
+            ]
+          },
+          "provenance": {
+            "primitive": "DynamicSliceUpdate",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op7",
+          "kind": "mlx.DynamicSliceUpdate",
+          "operands": [
+            "G",
+            "I",
+            "D"
+          ],
+          "results": [
+            "BE"
+          ],
+          "attrs": {
+            "axes": [
+              2
+            ]
+          },
+          "provenance": {
+            "primitive": "DynamicSliceUpdate",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op8",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "E"
+          ],
+          "results": [
+            "BF"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              4,
+              1,
+              32
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op9",
+          "kind": "mlx.ScaledDotProductAttention",
+          "operands": [
+            "BC",
+            "BD",
+            "BE",
+            "BF"
+          ],
+          "results": [
+            "BG"
+          ],
+          "attrs": {
+            "scale": 1.0,
+            "do_causal": false,
+            "force_fused": false
+          },
+          "provenance": {
+            "primitive": "ScaledDotProductAttention",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op10",
+          "kind": "mlx.Transpose",
+          "operands": [
+            "BG"
+          ],
+          "results": [
+            "BH"
+          ],
+          "attrs": {
+            "axes": [
+              0,
+              2,
+              1,
+              3
+            ]
+          },
+          "provenance": {
+            "primitive": "Transpose",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op11",
+          "kind": "mlx.Reshape",
+          "operands": [
+            "BH"
+          ],
+          "results": [
+            "BI"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              -1
+            ]
+          },
+          "provenance": {
+            "primitive": "Reshape",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op12",
+          "kind": "mlx.QuantizedMatmul",
+          "operands": [
+            "BI",
+            "AG"
+          ],
+          "results": [
+            "BJ"
+          ],
+          "attrs": {
+            "group_size": 64,
+            "bits": 4,
+            "transpose": true
+          },
+          "provenance": {
+            "primitive": "QuantizedMatmul",
+            "params": [
+              "language_model.model.layers.6.self_attn.o_proj.weight",
+              "language_model.model.layers.6.self_attn.o_proj.scales",
+              "language_model.model.layers.6.self_attn.o_proj.biases"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op13",
+          "kind": "mlx.RMSNorm",
+          "operands": [
+            "BJ",
+            "AA"
+          ],
+          "results": [
+            "BK"
+          ],
+          "attrs": {
+            "eps": 9.999999974752427e-07
+          },
+          "provenance": {
+            "primitive": "RMSNorm",
+            "params": [
+              "language_model.model.layers.6.post_attention_layernorm.weight"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op14",
+          "kind": "mlx.Add",
+          "operands": [
+            "A",
+            "BK"
+          ],
+          "results": [
+            "BL"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Add",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op15",
+          "kind": "mlx.RMSNorm",
+          "operands": [
+            "BL",
+            "AD"
+          ],
+          "results": [
+            "BM"
+          ],
+          "attrs": {
+            "eps": 9.999999974752427e-07
+          },
+          "provenance": {
+            "primitive": "RMSNorm",
+            "params": [
+              "language_model.model.layers.6.pre_feedforward_layernorm.weight"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op16",
+          "kind": "mlx.QuantizedMatmul",
+          "operands": [
+            "BM",
+            "Q"
+          ],
+          "results": [
+            "BN"
+          ],
+          "attrs": {
+            "group_size": 64,
+            "bits": 4,
+            "transpose": true
+          },
+          "provenance": {
+            "primitive": "QuantizedMatmul",
+            "params": [
+              "language_model.model.layers.6.mlp.gate_proj.weight",
+              "language_model.model.layers.6.mlp.gate_proj.scales",
+              "language_model.model.layers.6.mlp.gate_proj.biases"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op17",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AQ"
+          ],
+          "results": [
+            "BO"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              1024
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op18",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "BN",
+            "BO"
+          ],
+          "results": [
+            "BP"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op19",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AR"
+          ],
+          "results": [
+            "BQ"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              1024
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op20",
+          "kind": "mlx.Power",
+          "operands": [
+            "BN",
+            "BQ"
+          ],
+          "results": [
+            "BR"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Power",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op21",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AS"
+          ],
+          "results": [
+            "BS"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              1024
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op22",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "BR",
+            "BS"
+          ],
+          "results": [
+            "BT"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op23",
+          "kind": "mlx.Add",
+          "operands": [
+            "BN",
+            "BT"
+          ],
+          "results": [
+            "BU"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Add",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op24",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AT"
+          ],
+          "results": [
+            "BV"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              1024
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op25",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "BU",
+            "BV"
+          ],
+          "results": [
+            "BW"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op26",
+          "kind": "mlx.Tanh",
+          "operands": [
+            "BW"
+          ],
+          "results": [
+            "BX"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Tanh",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op27",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AU"
+          ],
+          "results": [
+            "BY"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              1024
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op28",
+          "kind": "mlx.Add",
+          "operands": [
+            "BX",
+            "BY"
+          ],
+          "results": [
+            "BZ"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Add",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op29",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "BP",
+            "BZ"
+          ],
+          "results": [
+            "CA"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op30",
+          "kind": "mlx.QuantizedMatmul",
+          "operands": [
+            "BM",
+            "T"
+          ],
+          "results": [
+            "CB"
+          ],
+          "attrs": {
+            "group_size": 64,
+            "bits": 4,
+            "transpose": true
+          },
+          "provenance": {
+            "primitive": "QuantizedMatmul",
+            "params": [
+              "language_model.model.layers.6.mlp.up_proj.weight",
+              "language_model.model.layers.6.mlp.up_proj.scales",
+              "language_model.model.layers.6.mlp.up_proj.biases"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op31",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "CA",
+            "CB"
+          ],
+          "results": [
+            "CC"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op32",
+          "kind": "mlx.QuantizedMatmul",
+          "operands": [
+            "CC",
+            "N"
+          ],
+          "results": [
+            "CD"
+          ],
+          "attrs": {
+            "group_size": 64,
+            "bits": 4,
+            "transpose": true
+          },
+          "provenance": {
+            "primitive": "QuantizedMatmul",
+            "params": [
+              "language_model.model.layers.6.mlp.down_proj.weight",
+              "language_model.model.layers.6.mlp.down_proj.scales",
+              "language_model.model.layers.6.mlp.down_proj.biases"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op33",
+          "kind": "mlx.RMSNorm",
+          "operands": [
+            "CD",
+            "AB"
+          ],
+          "results": [
+            "CE"
+          ],
+          "attrs": {
+            "eps": 9.999999974752427e-07
+          },
+          "provenance": {
+            "primitive": "RMSNorm",
+            "params": [
+              "language_model.model.layers.6.post_feedforward_layernorm.weight"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op34",
+          "kind": "mlx.Add",
+          "operands": [
+            "BL",
+            "CE"
+          ],
+          "results": [
+            "CF"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Add",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op35",
+          "kind": "mlx.QuantizedMatmul",
+          "operands": [
+            "CF",
+            "W"
+          ],
+          "results": [
+            "CG"
+          ],
+          "attrs": {
+            "group_size": 64,
+            "bits": 4,
+            "transpose": true
+          },
+          "provenance": {
+            "primitive": "QuantizedMatmul",
+            "params": [
+              "language_model.model.layers.6.per_layer_input_gate.weight",
+              "language_model.model.layers.6.per_layer_input_gate.scales",
+              "language_model.model.layers.6.per_layer_input_gate.biases"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op36",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AQ"
+          ],
+          "results": [
+            "CH"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              64
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op37",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "CG",
+            "CH"
+          ],
+          "results": [
+            "CI"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op38",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AR"
+          ],
+          "results": [
+            "CJ"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              64
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op39",
+          "kind": "mlx.Power",
+          "operands": [
+            "CG",
+            "CJ"
+          ],
+          "results": [
+            "CK"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Power",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op40",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AS"
+          ],
+          "results": [
+            "CL"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              64
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op41",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "CK",
+            "CL"
+          ],
+          "results": [
+            "CM"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op42",
+          "kind": "mlx.Add",
+          "operands": [
+            "CG",
+            "CM"
+          ],
+          "results": [
+            "CN"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Add",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op43",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AT"
+          ],
+          "results": [
+            "CO"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              64
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op44",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "CN",
+            "CO"
+          ],
+          "results": [
+            "CP"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op45",
+          "kind": "mlx.Tanh",
+          "operands": [
+            "CP"
+          ],
+          "results": [
+            "CQ"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Tanh",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op46",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AU"
+          ],
+          "results": [
+            "CR"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              64
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op47",
+          "kind": "mlx.Add",
+          "operands": [
+            "CQ",
+            "CR"
+          ],
+          "results": [
+            "CS"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Add",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op48",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "CI",
+            "CS"
+          ],
+          "results": [
+            "CT"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op49",
+          "kind": "mlx.QuantizedMatmul",
+          "operands": [
+            "B",
+            "AN"
+          ],
+          "results": [
+            "CU"
+          ],
+          "attrs": {
+            "group_size": 64,
+            "bits": 4,
+            "transpose": true
+          },
+          "provenance": {
+            "primitive": "QuantizedMatmul",
+            "params": [
+              "language_model.model.per_layer_model_projection.weight[384:448]",
+              "language_model.model.per_layer_model_projection.scales[384:448]",
+              "language_model.model.per_layer_model_projection.biases[384:448]"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op50",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AV"
+          ],
+          "results": [
+            "CV"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              64
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op51",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "CU",
+            "CV"
+          ],
+          "results": [
+            "CW"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op52",
+          "kind": "mlx.RMSNorm",
+          "operands": [
+            "CW",
+            "AO"
+          ],
+          "results": [
+            "CX"
+          ],
+          "attrs": {
+            "eps": 9.999999974752427e-07
+          },
+          "provenance": {
+            "primitive": "RMSNorm",
+            "params": [
+              "language_model.model.per_layer_projection_norm.weight"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op53",
+          "kind": "mlx.Add",
+          "operands": [
+            "CX",
+            "C"
+          ],
+          "results": [
+            "CY"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Add",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op54",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "AW"
+          ],
+          "results": [
+            "CZ"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              64
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op55",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "CY",
+            "CZ"
+          ],
+          "results": [
+            "DA"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op56",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "CT",
+            "DA"
+          ],
+          "results": [
+            "DB"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op57",
+          "kind": "mlx.QuantizedMatmul",
+          "operands": [
+            "DB",
+            "Z"
+          ],
+          "results": [
+            "DC"
+          ],
+          "attrs": {
+            "group_size": 64,
+            "bits": 4,
+            "transpose": true
+          },
+          "provenance": {
+            "primitive": "QuantizedMatmul",
+            "params": [
+              "language_model.model.layers.6.per_layer_projection.weight",
+              "language_model.model.layers.6.per_layer_projection.scales",
+              "language_model.model.layers.6.per_layer_projection.biases"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op58",
+          "kind": "mlx.RMSNorm",
+          "operands": [
+            "DC",
+            "AC"
+          ],
+          "results": [
+            "DD"
+          ],
+          "attrs": {
+            "eps": 9.999999974752427e-07
+          },
+          "provenance": {
+            "primitive": "RMSNorm",
+            "params": [
+              "language_model.model.layers.6.post_per_layer_input_norm.weight"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op59",
+          "kind": "mlx.Add",
+          "operands": [
+            "CF",
+            "DD"
+          ],
+          "results": [
+            "DE"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Add",
+            "params": [],
+            "passes": []
+          }
+        },
+        {
+          "id": "op60",
+          "kind": "mlx.Broadcast",
+          "operands": [
+            "K"
+          ],
+          "results": [
+            "DF"
+          ],
+          "attrs": {
+            "shape": [
+              1,
+              1,
+              256
+            ]
+          },
+          "provenance": {
+            "primitive": "Broadcast",
+            "params": [
+              "language_model.model.layers.6.layer_scalar"
+            ],
+            "passes": []
+          }
+        },
+        {
+          "id": "op61",
+          "kind": "mlx.Multiply",
+          "operands": [
+            "DE",
+            "DF"
+          ],
+          "results": [
+            "AP"
+          ],
+          "attrs": {},
+          "provenance": {
+            "primitive": "Multiply",
+            "params": [],
+            "passes": []
+          }
+        }
+      ]
+    }
+  ]
+}

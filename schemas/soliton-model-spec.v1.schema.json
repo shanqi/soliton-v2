@@ -30,6 +30,7 @@
       "uniqueItems": true,
       "items": {"enum": ["embedding_lookup", "tokenizer", "chat_template", "sampling"]}
     },
+    "host_tables": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/host_table"}},
     "pipelines": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/pipeline"}},
     "overrides": {"type": "array", "items": {"$ref": "#/$defs/override"}},
     "markers": {"type": "array", "items": {"$ref": "#/$defs/marker"}},
@@ -140,7 +141,24 @@
         "shape_per_layer": {"$ref": "#/$defs/shape"},
         "dtype": {"$ref": "#/$defs/dtype"},
         "capacity": {"enum": ["bucketed", "fixed"]},
-        "update": {"enum": ["positional", "overwrite"]}
+        "update": {"enum": ["positional", "overwrite"]},
+        "window": {
+          "description": "The sliding window a KV cache's layers attend over: a query at position p reads the keys of positions p - window + 1 to p. Absent, every position.",
+          "type": "integer", "minimum": 1
+        }
+      }
+    },
+    "host_table": {
+      "description": "A table of token rows the host looks up for the stack: checkpoint parameter `parameter`, each value times `scale`, as the step programs' argument of role `rows`, or, with `columns`, as block L's own argument of that role, the table's columns [L * columns, (L + 1) * columns). Absent, a bundle's one table is the family's embedding, unscaled.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "parameter", "rows", "scale"],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "parameter": {"type": "string", "minLength": 1},
+        "rows": {"$ref": "#/$defs/name"},
+        "scale": {"type": "number", "exclusiveMinimum": 0},
+        "columns": {"type": "integer", "minimum": 1}
       }
     },
     "pipeline": {

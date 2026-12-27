@@ -21,9 +21,9 @@ from .module import (
 from .serialize import FormatError, dumps, from_dict, loads, to_dict
 from .typerules import RULES, TypeRuleError, infer
 from .verify import TRANSPOSES, VerifyError, check, transposes, verify
-from .weights import WeightError, WeightStore
+from .weights import WeightError, WeightStore, row_range
 
 __all__ = ["DTYPES", "ENTRIES", "FORMAT", "FORMAT_VERSION", "RULES", "STAGES", "TRANSPOSES", "FormatError", "Function",
            "Instance", "Module", "Op", "Port", "Region", "StateDecl", "Template", "TypeRuleError", "Value",
            "VerifyError", "WeightError", "WeightRef", "WeightStore", "check", "dumps", "from_dict", "infer", "loads",
-           "to_dict", "transposes", "verify"]
+           "row_range", "to_dict", "transposes", "verify"]

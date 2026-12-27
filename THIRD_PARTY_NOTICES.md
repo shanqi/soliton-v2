@@ -49,6 +49,15 @@ contributors; each repository's model card gives its license as Apache-2.0, the 
 | `qwen3.8-27b-4bit.json` | <https://huggingface.co/mlx-community/Qwen3.8-27B-4bit> |
 | `drafters/qwen3.8-27b-mtp-4bit.json` | <https://huggingface.co/mlx-community/Qwen3.8-27B-MTP-4bit> |
 
+## Gemma model configuration (Apache-2.0)
+
+One `config.json` file is copied, unmodified, from a Gemma 4 model by Google, whose model card gives the
+repository's license as Apache-2.0, the text of which is in `LICENSE`.
+
+| File under `compiler/soliton/models/gemma4/tests/configs/` | Copied from |
+|---|---|
+| `gemma-4-e2b-it.json` | <https://huggingface.co/google/gemma-4-E2B-it> |
+
 ## Python documentation and standard library (PSF-2.0)
 
 The document sets of `soliton eval` (`harness/soliton_harness/document_data/parity-v1.json` and `long-v1.json`)

@@ -3,9 +3,17 @@
     "path": "/components/1",
     "keyword": "dependentRequired"
   },
+  "host-table-without-columns.json": {
+    "path": "/host_tables/1/columns",
+    "keyword": "minimum"
+  },
   "missing-entry-points.json": {
     "path": "/components/0",
     "keyword": "required"
+  },
+  "state-window-not-positive.json": {
+    "path": "/components/0/states/0/window",
+    "keyword": "minimum"
   },
   "unknown-fidelity-mode.json": {
     "path": "/fidelity_modes/0",

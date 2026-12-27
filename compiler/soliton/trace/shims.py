@@ -12,10 +12,12 @@ class ShimError(RuntimeError):
 class StaticKV:
     """mlx-lm's KVCache protocol over fixed-capacity buffers (B, heads, T, head_dim): `offset` is an int32 array,
     update_and_fetch writes the new rows there and returns the whole buffers, and make_mask returns the host-built
-    additive mask (B, 1, S, T), which hides the rows not yet written."""
+    additive mask (B, 1, S, T), which hides the rows not yet written and, for a layer that attends over a sliding
+    `window`, those that have left it. (mlx-lm's RotatingKVCache drops such rows instead; the attention is the
+    same.)"""
 
-    def __init__(self, keys, values, offset, mask):
-        self.keys, self.values, self.offset, self.mask = keys, values, offset, mask
+    def __init__(self, keys, values, offset, mask, window=None):
+        self.keys, self.values, self.offset, self.mask, self.window = keys, values, offset, mask, window
 
     def update_and_fetch(self, keys, values):
         self.keys = mx.slice_update(self.keys, keys, self.offset, axes=(2,))
@@ -23,9 +25,9 @@ class StaticKV:
         return self.keys, self.values
 
     def make_mask(self, n, return_array=False, window_size=None):
-        if window_size is not None:
-            raise ShimError(f"a sliding-window mask (window {window_size}) needs a host mask built with the window, "
-                            "which the KV shim does not have yet")
+        if window_size != self.window:
+            raise ShimError(f"the model asks for a mask with window {window_size}; the KV shim's host mask is built "
+                            f"with window {self.window}")
         return self.mask
 
 

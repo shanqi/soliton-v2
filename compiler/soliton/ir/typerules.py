@@ -417,11 +417,33 @@ def rms_norm(xs, attrs):
     return [(x.shape, x.dtype)]
 
 
-@rule("mlx.RoPE", "soliton.rope")
+def frequencies(attrs):
+    """A rotary embedding's angles per position: `base`, for base^(-2i / dims), or `inverse_frequencies`, one number for
+    each of the dims / 2 pairs (0 for a pair that does not rotate)."""
+    given = attrs.get("inverse_frequencies")
+    if given is None:
+        required(attrs, "base")
+    else:
+        need("base" not in attrs, "has a base and inverse frequencies: one of the two gives the angles")
+        need(len(given) * 2 == attrs["dims"], f"{len(given)} inverse frequencies for {attrs['dims']} dims")
+
+
+@rule("mlx.RoPE")
+def mlx_rope(xs, attrs):
+    """MLX's op: with a third operand, the pairs' wavelengths over 2π (`freqs`) in place of the base."""
+    x, offset, *freqs = arity(xs, 2, 3)
+    required(attrs, "base")
+    if freqs:
+        need(matches(freqs[0].shape, (attrs["dims"] // 2,)), f"frequencies {list(freqs[0].shape)} for {attrs['dims']} "
+                                                             "dims")
+    return rope([x, offset], {"dims": attrs["dims"], "base": attrs["base"]})
+
+
+@rule("soliton.rope")
 def rope(xs, attrs):
     x, offset = arity(xs, 2)
     scalar(offset, "the offset")
-    required(attrs, "base")
+    frequencies(attrs)
     need(attrs["dims"] % 2 == 0 and (not known(x.shape[-1]) or attrs["dims"] <= x.shape[-1]),
          f"rotates {attrs['dims']} of {x.shape[-1]} features")
     return [(x.shape, x.dtype)]
@@ -696,7 +718,7 @@ def rope_tables(xs, attrs):
     """cos and sin (1, 1, dims, S) for positions (S,), or for the S = attrs chunk positions from an offset on, halves
     repeated for the rotate-half form."""
     (positions,) = arity(xs, 1)
-    required(attrs, "base")
+    frequencies(attrs)
     need(not is_float(positions) and attrs["dims"] % 2 == 0, "integer positions and an even number of dims")
     if "chunk" in attrs:
         scalar(positions, "the offset")
@@ -710,10 +732,14 @@ def rope_tables(xs, attrs):
 @rule("host.make_mask")
 def make_mask(xs, attrs):
     """The additive attention mask (1, keys, 1, S): keys are the T cache columns then the S new rows (`readonly_io`), or
-    the T cache columns after the write (`state_blend`)."""
+    the T cache columns after the write (`state_blend`). With a `window`, attention spans that many positions, and the
+    cache columns are host.kv_window's: as many as the window."""
     offset, *length = arity(xs, 1, 2)
     scalar(offset, "the offset")
     t, s = attrs["capacity"], attrs["chunk"]
+    if attrs.get("window") is not None:
+        need(attrs["pattern"] == "readonly_io" and t == attrs["window"],
+             f"a window of {attrs['window']} masks host.kv_window's columns, as many (readonly_io), not {t}")
     need(attrs.get("pattern") in ("readonly_io", "state_blend"), f"KV pattern {attrs.get('pattern')!r}")
     keys = {"readonly_io": t + s if known(t, s) else None, "state_blend": t}[attrs["pattern"]]
     return [((1, keys, 1, s), attrs.get("dtype", "fp16"))]
@@ -754,6 +780,16 @@ def kv_store(xs, attrs):
     need(matches(new.shape, (b, c, 1, new.shape[3])), f"new columns {list(new.shape)} against the cache")
     scalar(offset, "the offset")
     return [(cache.shape, cache.dtype)]
+
+
+@rule("host.kv_window")
+def kv_window(xs, attrs):
+    """The `window` cache columns before the offset, (1, C, 1, window), from the cache (1, C, 1, T) by position."""
+    cache, offset = arity(xs, 2)
+    b, c, _, t = bc1s(cache)
+    scalar(offset, "the offset")
+    need(not known(t) or attrs["window"] <= t, f"a window of {attrs['window']} over {t} columns")
+    return [((b, c, 1, attrs["window"]), cache.dtype)]
 
 
 @rule("host.logits_merge")

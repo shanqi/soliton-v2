@@ -107,7 +107,8 @@ def rope_tables(args, attrs):
     """cos and sin (1, 1, dims, S) at positions (S,), or at offset + 0 … chunk − 1, each half repeated for the
     rotate-half form, from float64."""
     positions = _int(args[0]) + np.arange(attrs["chunk"]) if "chunk" in attrs else np.asarray(args[0])
-    theta = rope_angles(positions, attrs["dims"], attrs["base"], attrs.get("scale", 1.0))
+    theta = rope_angles(positions, attrs["dims"], attrs.get("base"), attrs.get("scale", 1.0),
+                        attrs.get("inverse_frequencies"))
     theta = np.concatenate([theta, theta], axis=-1).T[None, None]
     return [_out(np.cos(theta), attrs), _out(np.sin(theta), attrs)]
 
@@ -116,17 +117,29 @@ def rope_tables(args, attrs):
 def make_mask(args, attrs):
     """Query i (position offset + i) may read cache columns before the offset and new rows up to i that are real
     (below the length): `readonly_io` keys are [T cache columns ; S new rows], `state_blend` keys the T columns
-    after the write."""
+    after the write. With a `window` W the cache columns are host.kv_window's, positions offset − W …, and query i also
+    reads no position W or more before its own."""
     offset, t, s = _int(args[0]), attrs["capacity"], attrs["chunk"]
     length = _int(args[1]) if len(args) > 1 else s
     i = np.arange(s)[None]
     if attrs["pattern"] == "readonly_io":
         j = np.arange(t + s)[:, None]
         keep = np.where(j < t, j < offset, (j - t <= i) & (j - t < length))
+        if attrs.get("window") is not None:
+            keep = np.where(j < t, j >= t - offset, keep) & (j > i)          # key j is position offset - W + j
     else:
         j = np.arange(t)[:, None]
         keep = (j < offset + i + 1) & (j < offset + length)
     return [_out(np.where(keep, 0.0, MASKED)[None, :, None, :], attrs)]
+
+
+@reference("host.kv_window")
+def kv_window(args, attrs):
+    """The cache columns of positions offset − W … offset − 1, for `window` W; zeros before position 0."""
+    cache, offset, w = np.asarray(args[0]), _int(args[1]), attrs["window"]
+    first = max(0, offset - w)
+    rows = cache[..., first:offset]
+    return [np.concatenate([np.zeros((*cache.shape[:3], w - rows.shape[3]), cache.dtype), rows], -1)]
 
 
 @reference("host.kv_onehot")
