@@ -267,8 +267,9 @@ def _lookups(program, tables):
         scale = table.get("scale", 1.0)
         attrs = {"table": table["path"], "format": table["format"], "shape": list(v.shape), "layout": v.layout,
                  "dtype": v.dtype, **({"scale": scale} if scale != 1.0 else {}),
-                 **({"columns": columns} if columns else {})}
-        plain = table["path"] == EMBEDDING and "scale" not in attrs and not columns
+                 **({"columns": columns} if columns else {}),
+                 **({"placeholders": table["placeholders"]} if table.get("placeholders") else {})}
+        plain = table["path"] == EMBEDDING and not {"scale", "columns", "placeholders"} & set(attrs)
         steps.append({"op": "host.embedding_lookup", "in": "tokens", "out": out,
                       **({} if plain else {"table": table["path"]}), "attrs": attrs})
 

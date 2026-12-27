@@ -15,7 +15,7 @@ import pathlib
 
 import numpy as np
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 STATUS = {1: "SOLITON_E_INVALID", 2: "SOLITON_E_IO", 3: "SOLITON_E_FORMAT", 4: "SOLITON_E_UNSUPPORTED_OS",
           5: "SOLITON_E_RESIDENCY", 6: "SOLITON_E_RUNTIME", 7: "SOLITON_E_CAPACITY", 8: "SOLITON_E_MEMORY"}
 UNITS = {"cpu_and_ne": 0, "cpu_only": 1}
@@ -101,6 +101,8 @@ def library(path=None):
         "soliton_session_destroy": (None, [handle]),
         "soliton_prepare": (status, [handle]),
         "soliton_prefill": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t]),
+        "soliton_prefill_rows": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
+                                          ctypes.c_size_t, ctypes.c_size_t]),
         "soliton_decode": (status, [handle, i32]),
         "soliton_speculate": (status, [handle, i32, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(i32),
                                        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]),
@@ -174,10 +176,18 @@ class Session:
     def prepare(self):
         _check(self.lib, self.lib.soliton_prepare(self.handle))
 
-    def prefill(self, ids):
+    def prefill(self, ids, rows=None):
+        """The tokens `ids` into the states; `rows` (n, D) are the rows of its placeholder tokens, in order (ABI 4)."""
         ids = np.ascontiguousarray(ids, np.int32)
-        _check(self.lib, self.lib.soliton_prefill(self.handle, ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                                                  len(ids)))
+        tokens = ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        if rows is None:
+            _check(self.lib, self.lib.soliton_prefill(self.handle, tokens, len(ids)))
+            return
+        rows = np.ascontiguousarray(rows, np.float32)
+        if rows.ndim != 2:
+            raise ValueError(f"rows of shape {rows.shape}, not (n, D)")
+        given = rows.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        _check(self.lib, self.lib.soliton_prefill_rows(self.handle, tokens, len(ids), given, *rows.shape))
 
     def decode(self, token):
         """One decode step of `token`: (logits (V,) float32, a copy; the next token)."""

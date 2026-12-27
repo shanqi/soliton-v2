@@ -15,6 +15,8 @@
 public enum Stages {
     /// The session's sampler, as a binding: each `host.sample` draw changes its state.
     public static let sampler = "<sampler>"
+    /// The rows a caller gives for a chunk's placeholder tokens, as a binding.
+    public static let given = "<given rows>"
 
     /// The steps of a program that a run must make when only the bindings in `kept` outlive it, as indices into
     /// `steps`: those that write one, or draw from the sampler, and those that write what such a step reads. A prefill

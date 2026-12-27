@@ -347,18 +347,20 @@ public final class Session {
     /// Every token of `ids` into the states, by the session's route: the prefill program over the prompt's chunks,
     /// stage by stage, or decode steps (always where the bundle has no prefill program). It draws nothing from the
     /// sampler. A prefill that fails after it changed a state leaves the states part-way through the prompt, and the
-    /// session refuses every call until a reset (`partWay`).
-    public func prefill(_ ids: [Int32]) throws {
+    /// session refuses every call until a reset (`partWay`). `rows` (n, D) are the rows of the prompt's placeholder
+    /// tokens, in order, as the program takes them; a prompt with rows goes through the prefill program.
+    public func prefill(_ ids: [Int32], rows: Tensor? = nil) throws {
         runtime.lock.lock()
         defer { runtime.lock.unlock() }
         try room(ids.count)
         let name = programName("prefill")
+        if let rows { try check(rows, for: ids, of: name) }
         let start = Clock.now()
         defer { stats.lastPrefillNanos = Clock.now() - start }
         logits = nil
         nextToken = nil
         stagedPrefill = nil
-        guard let program = bundle.programs[name], !byDecodeSteps(ids.count) else {
+        guard let program = bundle.programs[name], rows != nil || !byDecodeSteps(ids.count) else {
             let stream = sampler.stream
             defer {                                      // the decode program's draws and logits are not the session's,
                 sampler.stream = stream                  // even when a step fails
@@ -372,8 +374,27 @@ public final class Session {
             }
             return
         }
-        let chunks = try byProgram(name, program, ids)
+        let chunks = try byProgram(name, program, ids, given: rows)
         if chunks.count == 1 { stagedPrefill = Clock.now() - start }
+    }
+
+    /// The tokens whose rows step program `name` takes from the caller.
+    func placeholders(of name: String) -> Set<Int> {
+        (bundle.programs[name] ?? []).reduce(into: []) { $0.formUnion($1.placeholders) }
+    }
+
+    /// Refuses `rows` unless they are one row, of the program's width, for each placeholder token of `ids`.
+    func check(_ rows: Tensor, for ids: [Int32], of name: String) throws {
+        let tokens = placeholders(of: name)
+        guard let lookup = bundle.programs[name]?.first(where: { !$0.placeholders.isEmpty }),
+              let shape = lookup.attrs["shape"]?.array, shape.count == 4, let width = shape[1].int else {
+            throw SolitonError.invalid("\(name) takes no rows from the caller: the bundle has no such program, or none "
+                                       + "of its lookups has a placeholder token")
+        }
+        let n = ids.count { tokens.contains(Int($0)) }
+        guard rows.dtype == .float32, rows.shape == [n, width] else {
+            throw SolitonError.invalid("rows of shape \(rows.shape) for \(n) placeholder tokens of width \(width)")
+        }
     }
 
     /// The rows of a program over chunks of `rows` tokens, its first step's shape (1, D, 1, S) giving S.
@@ -386,18 +407,29 @@ public final class Session {
     /// advances; returns each chunk's start, its tokens and the bindings it kept of `keeping` (a speculative driver's
     /// hidden rows, `h_out`).
     @discardableResult
-    func byProgram(_ name: String, _ program: [Step], _ ids: [Int32], keeping: Set<String> = [])
+    func byProgram(_ name: String, _ program: [Step], _ ids: [Int32], keeping: Set<String> = [], given: Tensor? = nil)
         throws -> [(start: Int, tokens: ArraySlice<Int32>, values: [String: Tensor])] {
         guard let chunk = Session.rows(program) else {
             throw SolitonError.format("\(name): its first step gives no chunk shape")
         }
         var chunks: [[String: Tensor]] = [], parts: [(Int, ArraySlice<Int32>)] = []
+        let tokens = given == nil ? [] : placeholders(of: name)
+        var taken = 0                                       // the given rows earlier chunks took
         for start in stride(from: 0, to: ids.count, by: chunk) {
             let part = ids[start..<min(start + chunk, ids.count)]
-            let tokens = try Tensor(.int32, [chunk])
-            for (i, t) in part.enumerated() { tokens.ints()[i] = t }
-            chunks.append(["tokens": tokens, "position": try scalar(position + start),
+            let row = try Tensor(.int32, [chunk])
+            for (i, t) in part.enumerated() { row.ints()[i] = t }
+            chunks.append(["tokens": row, "position": try scalar(position + start),
                            "lengths": try Tensor(.int32, [1]).filled(Int32(part.count))])
+            if let given {
+                let n = part.count { tokens.contains(Int($0)) }, width = given.shape[1]
+                if n > 0 {
+                    let rows = try Tensor(.float32, [n, width])
+                    for i in 0..<n * width { rows.floats()[i] = given.floats()[taken * width + i] }
+                    chunks[chunks.count - 1][Stages.given] = rows
+                }
+                taken += n
+            }
             parts.append((position + start, part))
         }
         let out = chunks.isEmpty ? [] : try run(name, chunks, keep: false, keeping: keeping)
@@ -707,7 +739,7 @@ public final class Session {
         }
         let outputs = try zip(step.outputs + Array(repeating: "", count: max(0, shapes.count - step.outputs.count)),
                               shapes).map { try output($0, $1.0, $1.1, local, besides: args) }
-        let env = HostOps.Environment(table: table) { [sampler] in sampler.draw($0) }
+        let env = HostOps.Environment(table: table, given: local[Stages.given]) { [sampler] in sampler.draw($0) }
         let results = try HostOps.run(step.op, args, step.attrs, into: outputs, env)
         if step.namesOutputs && results.count != step.outputs.count {
             throw SolitonError.format("\(step.op) gives \(results.count) results; the step binds \(step.outputs.count)")

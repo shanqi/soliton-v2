@@ -194,6 +194,37 @@ public func soliton_prefill(_ s: OpaquePointer?, _ tokens: UnsafePointer<Int32>?
 }
 
 @c @implementation
+public func soliton_prefill_rows(_ s: OpaquePointer?, _ tokens: UnsafePointer<Int32>?, _ n: Int,
+                                 _ rows: UnsafePointer<Float>?, _ n_rows: Int, _ width: Int) -> soliton_status {
+    call {
+        let h = try handle(s)
+        guard n >= 0, tokens != nil || n == 0 else { throw SolitonError.invalid("soliton_prefill_rows: no tokens") }
+        guard n_rows >= 0, width >= 0, rows != nil || n_rows == 0 else {
+            throw SolitonError.invalid("soliton_prefill_rows: no rows")
+        }
+        let ids = n == 0 ? [] : Array(UnsafeBufferPointer(start: tokens, count: n))
+        let (count, overflow) = n_rows.multipliedReportingOverflow(by: width)
+        guard !overflow, n_rows <= n else {
+            throw SolitonError.invalid("soliton_prefill_rows: \(n_rows) rows of width \(width) for \(n) tokens")
+        }
+        var given: Tensor?
+        if let rows, n_rows > 0 {
+            let copy = try Tensor(.float32, [n_rows, width])
+            copy.pointer.copyMemory(from: rows, byteCount: 4 * count)
+            given = copy
+        }
+        if let given {
+            if let speculation = h.speculation { try speculation.prefill(ids, rows: given) }
+            else { try h.session.prefill(ids, rows: given) }
+        } else if let speculation = h.speculation {
+            try speculation.prefill(ids)
+        } else {
+            try h.session.prefill(ids)
+        }
+    }
+}
+
+@c @implementation
 public func soliton_decode(_ s: OpaquePointer?, _ token: Int32) -> soliton_status {
     call {
         let h = try handle(s)

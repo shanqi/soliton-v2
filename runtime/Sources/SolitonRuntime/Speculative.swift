@@ -411,14 +411,15 @@ public final class Speculation {
     /// resident, the target's and the drafter's released, as ADR-035 asks), or by verify calls where the component has
     /// none; the drafter takes their hidden rows. The next step takes a prompt's last token. A prefill refused for the
     /// KV capacity changes nothing; one that fails otherwise leaves the session part-way, and every step and prefill
-    /// is refused until a reset.
-    public func prefill(_ ids: [Int32]) throws {
+    /// is refused until a reset. `rows` are the rows of the prompt's placeholder tokens (`Session.prefill`).
+    public func prefill(_ ids: [Int32], rows: Tensor? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
         try session.intact()
         try session.room(ids.count)
+        if let rows { try session.check(rows, for: ids, of: session.programName("prefill")) }
         do {
-            try fill(ids)
+            try fill(ids, given: rows)
         } catch {
             session.leavePartWay(error)
             throw error
@@ -426,7 +427,7 @@ public final class Speculation {
     }
 
     /// A prefill past its checks.
-    private func fill(_ ids: [Int32]) throws {
+    private func fill(_ ids: [Int32], given: Tensor? = nil) throws {
         try settle()
         logits = nil
         lastToken = nil
@@ -439,7 +440,8 @@ public final class Speculation {
             try drafter?.release()
             session.holding = []
             defer { session.holding = resident }
-            let chunks = try session.byProgram(name, program, ids, keeping: drafter == nil ? [] : [ProgramDrafter.hiddenOut])
+            let chunks = try session.byProgram(name, program, ids, keeping: drafter == nil ? [] : [ProgramDrafter.hiddenOut],
+                                               given: given)
             guard let drafter else { return }
             var hidden: [(tensor: Tensor, column: Int)] = []
             for chunk in chunks {

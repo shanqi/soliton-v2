@@ -37,12 +37,15 @@ class StateSpec:
 class HostTable:
     """A table of token rows that the host looks up and hands to the stack: checkpoint parameter `parameter`, each value
     times `scale`, as the program's argument of role `rows` (`hidden`, `embeddings`), or, when `columns` is set, as
-    block L's own argument of that role: its columns [L · columns, (L + 1) · columns)."""
+    block L's own argument of that role: its columns [L · columns, (L + 1) · columns). `placeholders` lists the tokens
+    that stand for something other than text (a part of a picture, say), each {"token": id}, whose row the caller gives
+    as the program takes it, or {"token": id, "reads": other}, whose row is token `other`'s."""
     name: str
     parameter: str
     rows: str
     scale: float = 1.0
     columns: int | None = None
+    placeholders: list = field(default_factory=list)
 
 
 @dataclass
@@ -107,6 +110,8 @@ class ModelSpec:
         for t in d["host_tables"]:
             if t["columns"] is None:
                 del t["columns"]
+            if not t["placeholders"]:
+                del t["placeholders"]
         if not d["host_tables"]:
             del d["host_tables"]
         order = ["format", "format_version", "family", "source", "toolchain", "quantization", "fidelity_modes",

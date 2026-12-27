@@ -336,7 +336,14 @@ public struct Step: Sendable {
             reads.insert(Stages.sampler)
             writes.insert(Stages.sampler)
         }
+        if !placeholders.isEmpty { reads.insert(Stages.given) }
         return (reads, writes)
+    }
+
+    /// The tokens whose rows a lookup takes from the caller.
+    var placeholders: Set<Int> {
+        guard op == "host.embedding_lookup", let listed = attrs["placeholders"]?.array else { return [] }
+        return Set(listed.filter { $0["reads"] == nil }.compactMap { $0["token"]?.int })
     }
 }
 

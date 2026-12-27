@@ -41,7 +41,7 @@ var greedy: HostOps.Environment { HostOps.Environment(table: nil) { Sampler.argm
         let attrs = e["attrs"]!.object!
         let outputs = try HostOps.outputs("host.embedding_lookup", [tokens], attrs, table: table)
             .map { try Tensor($0.0, $0.1) }
-        let env = HostOps.Environment(table: table) { Sampler.argmax($0) }
+        let env = HostOps.Environment(table: table, given: try e["given"].map(Fixtures.tensor)) { Sampler.argmax($0) }
         let got = try HostOps.run("host.embedding_lookup", [tokens], attrs, into: outputs, env)[0]
         #expect(got.shape == e["rows"]!["shape"]!.array!.map { $0.int! })
         #expect(Fixtures.bits(got) == e["rows"]!["bits"]!.array!.map { $0.int! })

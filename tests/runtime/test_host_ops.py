@@ -4,12 +4,13 @@ what it reads of a bundle on disk: nothing through a symbolic link, and no manif
 import json
 import pathlib
 import struct
+import types
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from swift_fixtures import LOOKUPS, WINDOWS
+from swift_fixtures import LOOKUPS, PLACEHOLDERS, WINDOWS
 
 from soliton.interp import lowered
 from soliton_runtime import bundle, prototype
@@ -132,6 +133,22 @@ def test_embedding_lookup_dequantizes_the_tables_rows(tmp_path, change):
     same(got, want)
     scale, rows = change.get("scale", 1.0), np.asarray(q(mx.array(ids)).astype(mx.float32))
     np.testing.assert_allclose(got[0][0, :, 0, :].T, rows[:, begin:end] * scale, atol=1e-2 * max(scale, 1))
+
+
+@pytest.mark.parametrize("rows", [None, 2])
+def test_a_lookup_takes_a_placeholders_row_from_the_caller_or_from_another_token(rows):
+    """Token 3's rows are the caller's, in order and unscaled; a third 3 past the given rows (a chunk's padding) keeps
+    its own row, as every one does when none are given. Token 39 reads token 0's row. As the interpreter's lookup."""
+    rng = np.random.default_rng(0)
+    table, given = rng.standard_normal((40, 24)).astype(np.float32), rng.standard_normal((2, 24)).astype(np.float32)
+    ids, attrs = np.array([7, 3, 39, 3, 3], np.int32), {"dtype": "fp32", "scale": 2.0, "placeholders": PLACEHOLDERS}
+    session = FakeSession(types.SimpleNamespace(rows=lambda i: table[i]))
+    got = prototype.embedding_lookup(session, [ids], attrs, **({} if rows is None else {"given": given}))
+    want = 2 * table[[7, 3, 0, 3, 3]]
+    if rows is not None:
+        want[[1, 3]] = given
+    np.testing.assert_array_equal(got[0][0, :, 0, :].T, want)
+    same(got, lowered.embedding_lookup([table, ids, *([] if rows is None else [given])], attrs))
 
 
 def manifest(**change):

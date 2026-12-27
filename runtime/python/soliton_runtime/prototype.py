@@ -19,7 +19,9 @@ tokens and parity runs.
   Before a function is released, every session on the runtime reads out the states in the MLStates it made; the next
   function to use them writes them into a new MLState of its own.
 - A session's position never passes its KV capacity: a prefill or decode step that would is refused before it runs.
-- The embedding table is memory-mapped and dequantized one row at a time."""
+- The embedding table is memory-mapped and dequantized one row at a time.
+- A prompt may hold placeholder tokens, which a lookup's `placeholders` names: their rows are the caller's (a
+  picture's, say), given to `Session.prefill` in the prompt's order, or another token's."""
 import collections
 import json
 import pathlib
@@ -92,15 +94,22 @@ class EmbeddingTable:
 # Each takes (session, args, attrs) and returns its outputs, as the interpreter's reference (soliton.interp.lowered); a
 # lookup also takes the table its step names.
 
-def embedding_lookup(session, args, attrs, table=None):
+def embedding_lookup(session, args, attrs, table=None, given=None):
     """The token rows (S,), or their `columns` [begin, end), as a BC1S input (1, D, 1, S), each value times `scale` in
-    float32."""
-    runtime = session.runtime
-    rows = (runtime.tables[table] if table else runtime.table).rows(np.asarray(args[0]).reshape(-1))
+    float32. A placeholder that `reads` another token has that one's row; the others take the rows of `given` (n, D)
+    in order, as they are, or without it their own."""
+    runtime, ids = session.runtime, np.asarray(args[0]).reshape(-1)
+    stands = {p["token"]: p.get("reads") for p in attrs.get("placeholders", [])}
+    read = np.array([i if stands.get(i) is None else stands[i] for i in ids.tolist()], np.int64)
+    rows = (runtime.tables[table] if table else runtime.table).rows(read)
     if attrs.get("columns") is not None:
         rows = rows[:, slice(*attrs["columns"])]
     if attrs.get("scale", 1.0) != 1.0:
         rows = rows * np.float32(attrs["scale"])
+    if given is not None:
+        at = [j for j, i in enumerate(ids.tolist()) if i in stands and stands[i] is None][:len(given)]
+        rows = np.array(rows, np.float32)
+        rows[at] = given
     return [cast(rows.T[None, :, None, :], attrs.get("dtype", "fp16"))]
 
 
@@ -283,6 +292,14 @@ def _bindings(value):
 
 
 SAMPLER = "<sampler>"                           # the session's sampler, whose state each `host.sample` draw changes
+GIVEN = "<given rows>"                          # the rows a caller gives for a chunk's placeholder tokens
+
+
+def placeholders(step):
+    """The tokens whose rows a step takes from the caller."""
+    if step["op"] != "host.embedding_lookup":
+        return set()
+    return {p["token"] for p in step.get("attrs", {}).get("placeholders", []) if p.get("reads") is None}
 
 
 def _footprint(step):
@@ -297,6 +314,8 @@ def _footprint(step):
     if step["op"] == "host.sample":
         reads.add(SAMPLER)
         writes.add(SAMPLER)
+    if placeholders(step):
+        reads.add(GIVEN)
     return reads, writes
 
 
@@ -447,6 +466,8 @@ class Session:
                     self.runtime.hold(set(self.runtime.models) - {step["function"]})
             else:
                 named = {"table": step["table"]} if "table" in step else {}
+                if GIVEN in local[c] and placeholders(step):
+                    named["given"] = local[c][GIVEN]
                 results = zip(_bindings(step.get("out")),                           # a KV store may name none
                               HOST[step["op"]](self, [bindings[b] for b in _bindings(step.get("in"))],
                                                step.get("attrs", {}), **named), strict="out" in step)
@@ -466,12 +487,28 @@ class Session:
             model.predict(feed)
         return {b: out[n] for n, b in step["out"].items()}
 
-    def prefill(self, ids):
+    def _given(self, name, ids, rows):
+        """Which of `ids` take the caller's `rows` (n, D): one row for each placeholder token, in order."""
+        tokens = set().union(*(placeholders(s) for s in self.programs.get(name, [])))
+        if not tokens:
+            raise BundleError(f"{name} takes no rows from the caller: the bundle has no such program, or none of its "
+                              "lookups has a placeholder token")
+        taken = np.isin(np.asarray(ids), sorted(tokens))
+        width = next(s["attrs"]["shape"][1] for s in self.programs[name] if placeholders(s))
+        if rows.ndim != 2 or rows.shape != (int(taken.sum()), width):
+            raise BundleError(f"rows of shape {rows.shape} for {int(taken.sum())} placeholder tokens of width {width}")
+        return taken
+
+    def prefill(self, ids, rows=None):
         """Every token of `ids` into the states: the prefill program over the prompt's chunks, stage by stage (by
-        decode steps without one). A call that fails leaves the states part-way through the prompt, and the session
-        cannot go on."""
+        decode steps without one). `rows` (n, D) are the rows of the prompt's placeholder tokens, in order, as the
+        program takes them; a prompt with rows needs the prefill program. A call that fails leaves the states
+        part-way through the prompt, and the session cannot go on."""
         self._room(len(ids))
         name = f"prefill_t{self.capacity}"
+        if rows is not None:
+            rows = np.asarray(rows, np.float32)
+            before = np.concatenate([[0], np.cumsum(self._given(name, ids, rows))])
         if name not in self.programs:
             for token in ids:
                 self.decode(token)
@@ -483,6 +520,8 @@ class Session:
             tokens[:len(part)] = part
             chunks.append({"tokens": tokens, "position": np.array(self.position + start, np.int32),
                            "lengths": np.array([len(part)], np.int32)})
+            if rows is not None:
+                chunks[-1][GIVEN] = rows[before[start]:before[start + len(part)]]
         if chunks:
             self._run(name, chunks, keep=False)
         self.position += len(ids)

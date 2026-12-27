@@ -43,6 +43,9 @@ def test_the_e2b_spec():
     tokens, layers = spec.host_tables
     assert (tokens.rows, tokens.columns, tokens.scale) == ("hidden", None, 1536 ** 0.5)
     assert (layers.rows, layers.columns, layers.scale) == ("layer_embeddings", 256, 16.0)
+    assert tokens.placeholders == [{"token": 258880}] and layers.placeholders == [{"token": 258880, "reads": 0}]
+    outside = {**real("gemma-4-e2b-it"), "image_token_id": 262144}        # no row of the tables: not a token they read
+    assert all(t.placeholders == [] for t in build_spec(outside, Checkpoint()).host_tables)
 
 
 def test_the_spec_declares_what_mlx_lm_builds():

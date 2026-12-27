@@ -17,7 +17,10 @@
  *
  * ABI 3 keeps every call of ABI 2 as it was and adds soliton_stop_tokens, the tokens a speculative session's steps
  * end at. It also refuses, with SOLITON_E_INVALID, every prefill and step of a session that an earlier call left
- * part-way, until soliton_reset: ABI 2 ran them on states its position did not describe. */
+ * part-way, until soliton_reset: ABI 2 ran them on states its position did not describe.
+ *
+ * ABI 4 keeps every call of ABI 3 as it was and adds soliton_prefill_rows, a prompt that holds something other than
+ * text (a picture, say) as rows the caller gives. */
 #ifndef SOLITON_H
 #define SOLITON_H
 
@@ -28,7 +31,7 @@
 extern "C" {
 #endif
 
-#define SOLITON_ABI_VERSION 3u
+#define SOLITON_ABI_VERSION 4u
 
 typedef enum {
     SOLITON_OK = 0,
@@ -190,6 +193,16 @@ soliton_status soliton_prepare(soliton_session* s);
  * call's tokens, which its position does not count, and every later soliton_prefill, soliton_decode and
  * soliton_speculate is refused with SOLITON_E_INVALID until soliton_reset. */
 soliton_status soliton_prefill(soliton_session* s, const int32_t* tokens, size_t n);
+
+/* ABI 4. As soliton_prefill, for a prompt some of whose tokens are placeholders, the tokens the bundle's embedding
+ * lookups name as standing for something other than text: `rows` holds `n_rows` rows of `width` floats, one after
+ * another, the row of each placeholder in the prompt's order, as the bundle's encoder for them gives it and in place
+ * of an embedding. The rows are copied. Refused with SOLITON_E_INVALID, changing nothing, when the bundle names no
+ * placeholder or has no prefill program, when `n_rows` is not the number of placeholders in `tokens`, or when `width`
+ * is not the program's. A prompt with rows goes through the prefill program whatever the session's route. Without
+ * rows (`n_rows` 0) it is soliton_prefill, where a placeholder has its own row of the embedding table. */
+soliton_status soliton_prefill_rows(soliton_session* s, const int32_t* tokens, size_t n, const float* rows,
+                                    size_t n_rows, size_t width);
 
 /* One decode step of `token` at the session's position: its logits, and the token the program samples. Refused on a
  * speculative session. A step that fails may leave the session part-way (soliton_prefill). */

@@ -6,6 +6,7 @@ import argparse
 import collections
 import json
 import shutil
+import types
 
 import mlx.core as mx
 import numpy as np
@@ -386,6 +387,46 @@ class FakeRuntime:
     def hold(self, keys):
         for key in [k for k in self.models if k not in keys]:
             del self.models[key]
+
+
+def picture_session():
+    """A session whose prefill, in chunks of 4, stores its token rows as its KV cache: token t's row is t everywhere,
+    token 3 stands for a row the caller gives."""
+    attrs = {"shape": [1, 2, 1, 4], "dtype": "fp32", "placeholders": [{"token": 3}]}
+    program = [{"op": "host.embedding_lookup", "in": "tokens", "out": "h", "attrs": attrs},
+               {"op": "host.kv_store", "in": ["kv[0]", "h", "position", "lengths"], "out": ["kv[0]"]}]
+    component = {"states": [{"kind": "kv", "buckets": [16], "shape_per_layer": [1, 2, 1, "T"], "names": ["kv"],
+                             "layers": [0]}], "step_programs": {"prefill_t16": program}}
+    table = types.SimpleNamespace(rows=lambda ids: np.repeat(np.float32(ids)[:, None], 2, axis=1))
+    return prototype.Session(types.SimpleNamespace(component=component, table=table, sessions=set(), functions={},
+                                                   hold=lambda keys: None))
+
+
+def test_a_prompts_placeholders_take_the_callers_rows_across_its_chunks():
+    """Rows go to the placeholders in the prompt's order, whichever chunk holds each; a chunk without one takes none,
+    and the next prompt without rows reads the table for every token."""
+    ids = [1, 3, 3, 2, 5, 6, 7, 8, 3, 9, 3]
+    session, rows = picture_session(), np.float32([[10, 11], [20, 21], [30, 31], [40, 41]])
+    session.prefill(ids, rows=rows)
+    want = np.repeat(np.float32(ids)[:, None], 2, axis=1)
+    want[[1, 2, 8, 10]] = rows
+    np.testing.assert_array_equal(session.persistent["kv[0]"][0, :, 0, :11].T, want)
+    session.prefill([3, 4])
+    np.testing.assert_array_equal(session.persistent["kv[0]"][0, 0, 0, 11:13], [3, 4])
+    assert session.position == 13
+
+
+@pytest.mark.parametrize("shape, message", [((3, 2), "for 2 placeholder tokens of width 2"),
+                                            ((2, 3), "for 2 placeholder tokens of width 2"),
+                                            ((4,), "for 2 placeholder tokens of width 2")])
+def test_rows_that_are_not_the_placeholders_are_refused(shape, message):
+    session = picture_session()
+    with pytest.raises(BundleError, match=message):
+        session.prefill([3, 1, 3], rows=np.zeros(shape, np.float32))
+    assert session.position == 0 and not session.persistent["kv[0]"].any()
+    del session.programs["prefill_t16"][0]["attrs"]["placeholders"]
+    with pytest.raises(BundleError, match="takes no rows from the caller"):
+        session.prefill([1], rows=np.zeros((0, 2), np.float32))
 
 
 def test_a_run_needs_the_steps_that_make_what_it_keeps():

@@ -108,6 +108,7 @@ def host_ops():
 
 WINDOWS = ((0, 1, None), (4, 1, None), (9, 1, None), (0, 8, 8), (3, 8, 5), (12, 8, 8))   # offset, chunk, real rows
 LOOKUPS = ({}, {"scale": 39.25}, {"columns": [64, 128]}, {"columns": [70, 90], "scale": 16.0}, {"scale": 0.1})
+PLACEHOLDERS = [{"token": 3}, {"token": 39, "reads": 0}]     # a row the caller gives; another token's
 
 
 def embedding_cases():
@@ -135,6 +136,11 @@ def embedding_cases():
         out.append({"parts": safetensors({"e.weight": (table, "F16")}),
                     "described": {"parameter": "e.weight", "format": {"kind": "fp16"}, "tensors": ["e.weight"]},
                     "ids": [int(i) for i in ids], "attrs": attrs, "rows": tensor(want[0], "fp16")})
+    ids, attrs = np.array([7, 3, 39, 3, 3], np.int32), {"dtype": "fp16", "scale": 2.0, "placeholders": PLACEHOLDERS}
+    for given in ([], [rng.standard_normal((2, 24)).astype(np.float32)]):      # the last 3 is a chunk's padding
+        out.append({**out[-1], "ids": [int(i) for i in ids], "attrs": attrs,
+                    **({"given": tensor(given[0], "fp32")} if given else {}),
+                    "rows": tensor(lowered.embedding_lookup([table, ids, *given], attrs)[0], "fp16")})
     return out
 
 

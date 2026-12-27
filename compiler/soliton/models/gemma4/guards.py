@@ -36,7 +36,8 @@ TEXT = ConfigKeys(consumed=TEXT_FIELDS, ignored={
     "attention_bias": "checked by guard no-attention-bias",
     "expert_intermediate_size": "a mixture-of-experts setting; guard dense-mlp refuses mixture of experts",
     "use_cache": "a run-time flag of other implementations"})
-OUTER = ConfigKeys(consumed=frozenset({"model_type", "text_config", "quantization", "architectures", "vocab_size"}),
+OUTER = ConfigKeys(consumed=frozenset({"model_type", "text_config", "quantization", "architectures", "vocab_size",
+                                       "image_token_id"}),
                    ignored={
     **HOST, **TRAINING, **STORAGE, **QUANTIZATION,
     "tie_word_embeddings": "a copy of the text_config value; guard outer-copies-agree compares them",
@@ -45,7 +46,7 @@ OUTER = ConfigKeys(consumed=frozenset({"model_type", "text_config", "quantizatio
     "temperature": "a sampling default (host stage)", "top_k": "a sampling default (host stage)",
     "top_p": "a sampling default (host stage)", "generation_config": "sampling defaults (host stage)",
     **dict.fromkeys(("vision_config", "audio_config", "audio_token_id", "boa_token_id", "boi_token_id",
-                     "eoa_token_id", "eoa_token_index", "eoi_token_id", "image_token_id", "video_token_id",
+                     "eoa_token_id", "eoa_token_index", "eoi_token_id", "video_token_id",
                      "vision_soft_tokens_per_image"), OTHER)})
 
 

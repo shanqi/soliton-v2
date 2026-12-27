@@ -98,12 +98,20 @@ def blend_state(args, attrs):
 @reference("host.embedding_lookup")
 def embedding_lookup(args, attrs):
     """The rows of ids (S,), or their `columns` [begin, end), as a BC1S input (1, D, 1, S), each value times `scale`
-    in float32."""
-    rows = embedding(args, {**attrs, "dtype": None})[0]
+    in float32. A token of `placeholders` that `reads` another has that one's row; the others' rows are the caller's,
+    the optional third argument (n, D), in order, as they are; without it they have their own."""
+    table, ids, *given = args
+    ids, stands = np.asarray(ids).reshape(-1), {p["token"]: p.get("reads") for p in attrs.get("placeholders", [])}
+    read = np.array([i if stands.get(i) is None else stands[i] for i in ids.tolist()], ids.dtype)
+    rows = embedding([table, read], {**attrs, "dtype": None})[0]
     if attrs.get("columns") is not None:
         rows = rows[:, slice(*attrs["columns"])]
     if attrs.get("scale", 1.0) != 1.0:
         rows = rows * np.float32(attrs["scale"])
+    if given:
+        at = [j for j, i in enumerate(ids.tolist()) if i in stands and stands[i] is None][:len(given[0])]
+        rows = np.array(rows, np.float32)
+        rows[at] = given[0]
     return [_out(rows.T[None, :, None, :], attrs)]
 
 

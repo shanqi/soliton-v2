@@ -134,14 +134,25 @@
       "name": "tokens",
       "parameter": "language_model.model.embed_tokens.weight",
       "rows": "hidden",
-      "scale": 16.0
+      "scale": 16.0,
+      "placeholders": [
+        {
+          "token": 900
+        }
+      ]
     },
     {
       "name": "layer_tokens",
       "parameter": "language_model.model.embed_tokens_per_layer.weight",
       "rows": "layer_embeddings",
       "scale": 8.0,
-      "columns": 64
+      "columns": 64,
+      "placeholders": [
+        {
+          "token": 900,
+          "reads": 0
+        }
+      ]
     }
   ],
   "pipelines": [

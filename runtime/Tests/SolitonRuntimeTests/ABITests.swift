@@ -139,6 +139,12 @@ func open(_ url: URL, _ opts: soliton_open_opts? = nil) -> (soliton_status, Opaq
     #expect(lastError() == "the KV cache holds 16 positions; 17 more at position 0 would overflow it")
     #expect(soliton_prefill(session, nil, 3) == SOLITON_E_INVALID)
     #expect(soliton_prefill(nil, tokens, 1) == SOLITON_E_INVALID && lastError().contains("NULL"))
+    let rows = [Float](repeating: 0, count: 24)
+    #expect(soliton_prefill_rows(session, tokens, 1, rows, 1, 24) == SOLITON_E_INVALID)
+    #expect(lastError().contains("takes no rows from the caller"), "\(lastError())")
+    #expect(soliton_prefill_rows(session, tokens, 1, nil, 1, 24) == SOLITON_E_INVALID && lastError().contains("no rows"))
+    #expect(soliton_prefill_rows(session, tokens, 1, rows, 2, 12) == SOLITON_E_INVALID)     // more rows than tokens
+    #expect(soliton_prefill_rows(session, tokens, 17, nil, 0, 0) == SOLITON_E_CAPACITY)      // none: soliton_prefill
     var logits: UnsafePointer<Float>?, n = 0, token: Int32 = 0
     #expect(soliton_logits(session, &logits, &n) == SOLITON_E_INVALID && lastError().contains("no decode step yet"))
     #expect(soliton_sample(session, nil, &token) == SOLITON_E_INVALID)

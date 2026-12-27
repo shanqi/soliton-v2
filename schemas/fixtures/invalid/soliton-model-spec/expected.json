@@ -11,6 +11,10 @@
     "path": "/components/0",
     "keyword": "required"
   },
+  "placeholder-without-token.json": {
+    "path": "/host_tables/0/placeholders/0",
+    "keyword": "required"
+  },
   "state-window-not-positive.json": {
     "path": "/components/0/states/0/window",
     "keyword": "minimum"

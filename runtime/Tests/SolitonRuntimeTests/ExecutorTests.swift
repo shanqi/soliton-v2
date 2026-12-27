@@ -670,6 +670,55 @@ func aSessionHoldsOneEntryPointsFunctionsAtATimeAndReleasesTheirModels(_ policy:
     #expect(session.persistent.values.allSatisfy { t in t.halves().allSatisfy { $0 == 0 } })
 }
 
+/// The two-segment bundle whose prefill takes token 3's rows from the caller.
+func pictureRuntime(_ scratch: Scratch, _ loader: FakeLoader) throws -> Runtime {
+    let url = try twoSegments(scratch), manifest = url.appendingPathComponent("manifest.json")
+    let shape = "\"shape\": [1, 24, 1, 4], \"dtype\": \"fp16\"}}", text = try String(contentsOf: manifest, encoding: .utf8)
+    #expect(text.contains(shape))
+    try text.replacingOccurrences(of: shape, with: "\(shape.dropLast(2)), \"placeholders\": [{\"token\": 3}]}}")
+        .write(to: manifest, atomically: true, encoding: .utf8)
+    return try Runtime(url: url, loader: loader)
+}
+
+@Test(.opensABundle) func aPromptsPlaceholdersTakeTheCallersRowsAcrossItsChunks() throws {
+    let scratch = try Scratch()
+    let runtime = try pictureRuntime(scratch, FakeLoader())
+    let session = try runtime.session(), name = "prefill_t16", program = session.bundle.programs[name]!
+    let ids: [Int32] = [1, 3, 3, 2, 5, 6, 7, 8, 3, 9, 3]
+    let rows = try Tensor(.float32, [4, 24])
+    for i in 0..<rows.count { rows.floats()[i] = Float(100 * (i / 24) + i % 24) }
+    try session.check(rows, for: ids, of: name)
+    let plain = try runtime.session().byProgram(name, program, ids, keeping: ["h"])
+    let given = try session.byProgram(name, program, ids, keeping: ["h"], given: rows)
+    var next = 0
+    for (c, (a, b)) in zip(plain, given).enumerated() {
+        let table = a.values["h"]!, got = b.values["h"]!
+        for j in 0..<4 {
+            let index = 4 * c + j, taken = index < ids.count && ids[index] == 3
+            for d in 0..<24 {
+                #expect(got.float(at: 4 * d + j) == (taken ? rows.floats()[24 * next + d] : table.float(at: 4 * d + j)))
+            }
+            next += taken ? 1 : 0
+        }
+    }
+    #expect(next == 4 && session.position == 11)
+}
+
+@Test(.opensABundle) func rowsThatAreNotThePlaceholdersAreRefused() throws {
+    let scratch = try Scratch(), loader = FakeLoader()
+    let session = try pictureRuntime(scratch, loader).session()
+    for shape in [[3, 24], [2, 23]] {
+        #expect(throws: SolitonError(.invalid, "rows of shape \(shape) for 2 placeholder tokens of width 24")) {
+            try session.prefill([3, 1, 3], rows: Tensor(.float32, shape))
+        }
+    }
+    #expect(session.position == 0 && loader.loads.isEmpty)
+    try session.prefill([3, 1, 3], rows: Tensor(.float32, [2, 24]))
+    #expect(session.position == 3)
+    let other = try Scratch(), plain = try Runtime(url: try twoSegments(other), loader: FakeLoader()).session()
+    #expect(throws: SolitonError.self) { try plain.prefill([3], rows: Tensor(.float32, [1, 24])) }
+}
+
 @Test(.opensABundle) func theKVCapacityBoundsASessionBeforeAnyCall() throws {
     let scratch = try Scratch()
     let loader = FakeLoader()

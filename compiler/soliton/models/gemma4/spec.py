@@ -2,8 +2,9 @@
 headers. One `text` decoder component. Its first blocks own a KV cache each, of the head dimension of their kind
 (full attention's is its own) and, for sliding attention, with a window; the others share the last of those, so only
 the owners have states. The host looks up two tables of token rows: the embeddings, and the per-layer embeddings, of
-which each block reads its own columns. Dimensions are mlx-lm's own (its text ModelArgs, with its defaults); state
-dtypes are Soliton's storage dtypes (fp16)."""
+which each block reads its own columns. A picture's tokens, all `image_token_id`, have rows the caller gives in place
+of embeddings, and token 0's per-layer embeddings, as the stock multimodal model has them. Dimensions are mlx-lm's own
+(its text ModelArgs, with its defaults); state dtypes are Soliton's storage dtypes (fp16)."""
 import mlx.core as mx
 
 from soliton.authoring import HOST_STAGES, Component, EntryPoint, HostTable, ModelSpec, Pipeline, StateSpec
@@ -37,10 +38,13 @@ def build_spec(config, checkpoint):
               for kind, dim, window in (("sliding", a.head_dim, a.sliding_window),
                                         ("full", dims["full_head_dim"], None))
               if (layers := [i for i, k in enumerate(kinds) if k == kind])]
-    tables = [HostTable("tokens", EMBEDDING, "hidden", in_dtype_of(a.hidden_size ** 0.5, EMBEDDING, checkpoint)),
+    image = config.get("image_token_id")
+    picture = [] if image is None or image >= a.vocab_size else [{"token": image}]
+    tables = [HostTable("tokens", EMBEDDING, "hidden", in_dtype_of(a.hidden_size ** 0.5, EMBEDDING, checkpoint),
+                        placeholders=picture),
               HostTable("layer_tokens", LAYER_EMBEDDING, "layer_embeddings",
                         in_dtype_of(a.hidden_size_per_layer_input ** 0.5, LAYER_EMBEDDING, checkpoint),
-                        a.hidden_size_per_layer_input)]
+                        a.hidden_size_per_layer_input, [{**p, "reads": 0} for p in picture])]
     q = loading.quantization_spec(build, config, checkpoint)
     return ModelSpec(family="gemma4", quantization=q, fidelity_modes=["exact", "fp16"] if q else ["fp16"],
                      components=[Component("text", "decoder", "mlx_lm.models.gemma4_text", dims,

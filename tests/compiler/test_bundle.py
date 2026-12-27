@@ -368,6 +368,11 @@ def test_a_spec_whose_tables_the_programs_cannot_use_is_refused(lowered):
     program = ir.loads((work / "lowered" / "text" / "decode@S1,T128.ir.json").read_text()).functions[0]
     with pytest.raises(bundle.BundleError, match="takes no layer_embeddings, which the spec's host table a makes"):
         bundle._lookups(program, [{**t, "format": {"kind": "fp16"}} for t in tables])
+    picture = [{"token": 5}]                # a lookup that takes rows from the caller names its table, as a scaled one
+    (step,), _ = bundle._lookups(program, [{**tables[0], "format": {"kind": "fp16"}, "placeholders": picture}])
+    assert step["table"] == "host/embedding" and step["attrs"]["placeholders"] == picture
+    (step,), _ = bundle._lookups(program, [{**tables[0], "format": {"kind": "fp16"}}])
+    assert "table" not in step and "placeholders" not in step["attrs"]
 
 
 def test_the_harness_digests_a_package_as_the_bundle_writer_does(lowered):

@@ -13,7 +13,15 @@ enum HostOps {
     /// What host ops need from their session: the table a lookup reads and the sampler of `host.sample`.
     struct Environment {
         let table: EmbeddingTable?
+        /// The rows (n, D) a caller gives for the chunk's placeholder tokens, in order.
+        var given: Tensor?
         let sample: (UnsafeBufferPointer<Float>) throws -> Int32
+
+        init(table: EmbeddingTable?, given: Tensor? = nil, sample: @escaping (UnsafeBufferPointer<Float>) throws -> Int32) {
+            self.table = table
+            self.given = given
+            self.sample = sample
+        }
     }
 
     /// The dtype and shape of each output of `op` on `args`; a KV store's output is its cache, not a new tensor.
@@ -129,15 +137,45 @@ enum HostOps {
         return ends[0]..<ends[1]
     }
 
-    /// The token rows (S,), or their `columns`, as a BC1S input (1, D, 1, S), each value times `scale` in float32.
+    /// A lookup's `placeholders`: each token that stands for something other than text, and the token whose row it
+    /// has; nil where the caller gives its row.
+    static func placeholders(_ attrs: [String: JSON]) throws -> [Int: Int?] {
+        guard let given = attrs["placeholders"] else { return [:] }
+        var out: [Int: Int?] = [:]
+        for p in given.array ?? [given] {
+            guard let token = p["token"]?.int, p["reads"] == nil || p["reads"]?.int != nil else {
+                throw SolitonError.format("a lookup with placeholders \(given.pythonDumps())")
+            }
+            out.updateValue(p["reads"]?.int, forKey: token)
+        }
+        return out
+    }
+
+    /// The token rows (S,), or their `columns`, as a BC1S input (1, D, 1, S), each value times `scale` in float32. A
+    /// placeholder that `reads` another token has that one's row; the others take the caller's rows in order, as they
+    /// are, or their own where the caller gives none.
     static func embeddingLookup(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor, _ env: Environment) throws {
         guard let table = env.table else { throw SolitonError.runtime("no embedding table") }
         let ids = try arg(args, 0), s = ids.count, columns = try columns(attrs, of: table)
         let scale = Float(try attrs["scale"].map { try double($0, "scale") } ?? 1)
         let groups = table.groups(covering: columns), skipped = columns.lowerBound - groups.lowerBound * table.unit
         var row = [Float](repeating: 0, count: groups.count * table.unit)
+        let stands = try placeholders(attrs)
+        var next = 0
         for j in 0..<s {
-            let id = try ids.integer(at: j)
+            var id = try ids.integer(at: j)
+            if let stand = stands[id] {
+                if let other = stand {
+                    id = other
+                } else if let given = env.given, next < given.shape[0] {
+                    guard given.shape == [given.shape[0], columns.count] else {
+                        throw SolitonError.runtime("given rows \(given.shape) for a lookup of \(columns.count) columns")
+                    }
+                    for d in 0..<columns.count { store(out, d * s + j, given.float(at: next * columns.count + d)) }
+                    next += 1
+                    continue
+                }
+            }
             try row.withUnsafeMutableBufferPointer { try table.row(id, groups: groups, into: $0.baseAddress!) }
             for d in 0..<columns.count { store(out, d * s + j, row[skipped + d] * scale) }
         }
