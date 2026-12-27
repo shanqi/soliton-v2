@@ -14,6 +14,9 @@ SUPPORT = [
     ("tiny random config (12 layers, 256 hidden)", "decode, prefill, head", "exact, fp16",
      "authoring tests; its bundle compared with MLX on the prototype runtime, and the Swift runtime with "
      "the prototype"),
+    ("Gemma 4 E2B 4-bit (mlx-community/gemma-4-e2b-it-4bit)", "decode, prefill, head", "exact, int8-pc, lut4-g32",
+     "converted, every function planned on the Neural Engine at L1 (ne_planned); not traced there, and not evaluated "
+     "on a macOS its bundle supports"),
 ]
 
 FAMILY = register(Family("gemma4", ("gemma4",), "mlx_lm.models.gemma4", build_spec, GUARDS, config_levels, OVERRIDES,

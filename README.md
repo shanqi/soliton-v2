@@ -43,8 +43,9 @@ rungs. The rungs' state, as `compiler/soliton/models/qwen3_5/__init__.py` record
 
 Beside the contract's family, `compiler/soliton/models/gemma4/` holds Gemma 4's text decoder (E2B's shape:
 per-layer embeddings, sliding-window and full attention, KV caches that blocks share). Its tiny random config
-converts, and both runtimes run its bundle on Core ML's CPU within fp16's error of MLX; no real checkpoint of it has
-been evaluated yet. Its images, audio and drafter are not supported.
+converts, and both runtimes run its bundle on Core ML's CPU within fp16's error of MLX. The 4-bit E2B checkpoint
+converts with every function `ne_planned`; it has not been traced or evaluated on a macOS its bundle supports yet. Its
+images, audio and drafter are not supported.
 
 Three gates differ from the contract's first draft. Each change was the maintainer's, and the trust lock
 (`tools/trust-policy.lock`) records its approval:
