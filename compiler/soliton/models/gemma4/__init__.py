@@ -24,6 +24,9 @@ SUPPORT = [
      "checkpoint with its projections' limits", "decode, prefill, verify, head", "lut4-g16-pc",
      "as the 4-bit checkpoint, each weight in the 2, 4 or 8 bits it was trained with; `soliton` has no converter to "
      "that MLX checkpoint yet"),
+    ("the picture encoder of the mobile checkpoint, written as an MLX checkpoint, the vision component", "encode",
+     "lut4-g16-pc, with 8 or 4 bits a weight", "converted, its function planned on the GPU, the component's compute "
+     "policy, at L1; not evaluated on a macOS its bundle supports"),
     ("tiny random picture encoder (2 layers, 72 patches), the vision component", "encode", "exact, fp16, int8-pc, "
      "lut4-g16-pc", "authoring, parity with mlx-vlm and pass tests; its function run by Core ML on the CPU"),
 ]
