@@ -20,7 +20,8 @@
  * part-way, until soliton_reset: ABI 2 ran them on states its position did not describe.
  *
  * ABI 4 keeps every call of ABI 3 as it was and adds soliton_prefill_rows, a prompt that holds something other than
- * text (a picture, say) as rows the caller gives. */
+ * text (a picture, say) as rows the caller gives, and soliton_picture_rows and soliton_encode_picture, which make a
+ * picture's rows by the bundle's picture encoder. */
 #ifndef SOLITON_H
 #define SOLITON_H
 

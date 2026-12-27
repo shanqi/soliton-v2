@@ -18,10 +18,9 @@ func drawn(_ height: Int, _ width: Int, gap: Int = 0) -> [UInt8] {
 }
 
 /// A table of learned positions (2, `longest`, `width`) as `positions` of swift_fixtures.py, at `rel` of `scratch`.
-func positions(_ scratch: Scratch, _ rel: String, longest: Int, width: Int) throws {
-    let count = 2 * longest * width
-    var header = Data(("{\"p\": {\"dtype\": \"F16\", \"shape\": [2, \(longest), \(width)], \"data_offsets\": [0, \(2 * count)]}}")
-        .utf8)
+func positions(_ scratch: Scratch, _ rel: String, longest: Int, width: Int, axes: Int = 2) throws {
+    let count = axes * longest * width, shape = [axes, longest, width]
+    var header = Data("{\"p\": {\"dtype\": \"F16\", \"shape\": \(shape), \"data_offsets\": [0, \(2 * count)]}}".utf8)
     header.append(Data(repeating: 32, count: (8 - header.count % 8) % 8))
     var data = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) } + header
     for i in 0..<count {
@@ -192,6 +191,8 @@ func encoder(_ url: URL, _ loader: FunctionLoader) throws -> PictureEncoder {
     for (from, to, message) in [
         ("\"patches\": 27", "\"patches\": 18", "does not end in a call"),
         ("\"shape\": [1, 2, 1, 3]", "\"shape\": [1, 2, 3]", "does not end in a call"),
+        ("\"shape\": [1, 2, 1, 3]", "\"shape\": [1, 2, 1, 4611686018427387904]", "does not end in a call"),
+        ("\"shape\": [1, 2, 1, 3]", "\"shape\": [1, 4611686018427387904, 1, 3]", "does not end in a call"),
         ("\"dims\": 8, \"base\": 100.0", "\"dims\": 6, \"base\": 100.0", "6 rotary dims"),
         ("\"compute_policy\": \"gpu\"", "\"compute_policy\": \"tpu\"", "the compute policy tpu"),
         ("\"in\": \"picture\"", "\"in\": {\"p\": \"picture\"}", "named host-step bindings"),
@@ -202,6 +203,22 @@ func encoder(_ url: URL, _ loader: FunctionLoader) throws -> PictureEncoder {
     let scratch = try Scratch(), url = try pictureBundle(scratch)
     try positions(scratch, "b.soliton/host/vision_positions", longest: 5, width: 8)            // rows too few
     #expect("positions") { try encoder(url, CellLoader()) } throws: { "\($0)".contains("5 learned positions") }
+    for axes in [1, 4] {                       // rows enough, but not a table for the columns and one for the rows
+        try positions(scratch, "b.soliton/host/vision_positions", longest: 36 / axes, width: 8, axes: axes)
+        #expect("\(axes) axes") { try encoder(url, CellLoader()) } throws: { "\($0)".contains("of \(axes) axes") }
+    }
+}
+
+/// A session holds the runtime's lock for the length of each call; a picture's rows do not wait for it.
+@Test(.opensABundle) func aPictureDoesNotWaitForASessionsCall() throws {
+    let scratch = try Scratch(), runtime = try Runtime(url: try pictureBundle(scratch), loader: CellLoader())
+    let done = DispatchSemaphore(value: 0), shared = UnsafeSendable(runtime)
+    runtime.lock.lock()
+    defer { runtime.lock.unlock() }
+    Thread.detachNewThread {
+        if (try? shared.value.pictures().rows(width: 40, height: 30)) == 2 { done.signal() }
+    }
+    #expect(done.wait(timeout: .now() + 10) == .success)
 }
 
 @Test(.opensABundle) func aBundlesPicturesGoThroughItsEncoderAndAnEncoderHasNoSessions() throws {

@@ -320,13 +320,15 @@ public final class PictureEncoder: @unchecked Sendable {
             throw SolitonError.format("\(name): \(ImagePatches.op) names no table of positions, or not five outputs")
         }
         table = try EmbeddingTable(directory: directory, rank: 3)
-        guard table.rows % 2 == 0, table.rows / 2 * patches.cell * patches.cell >= patches.patches * patches.cell else {
-            throw SolitonError.format("\(name): \(table.rows / 2) learned positions for up to \(patches.patches) patches")
+        guard table.axes == 2, table.rows / 2 >= patches.patches / patches.cell else {
+            throw SolitonError.format("\(name): \(table.rows / table.axes) learned positions for each of \(table.axes) axes, "
+                                      + "for up to \(patches.patches) patches")
         }
         guard calls.allSatisfy(\.isPredict), let last = calls.last, last.namedOutputs.count == 1,
               let ports = last.function.flatMap({ bundle.functions[$0]?.outputs }),
               let shape = ports.first(where: { $0.name == last.namedOutputs[0].port })?.shape, shape.count == 4,
-              shape[0] == 1, shape[2] == 1, shape[1] > 0, shape[3] * patches.cell * patches.cell == patches.patches else {
+              shape[0] == 1, shape[2] == 1, (1...1 << 20).contains(shape[1]),
+              shape[3] == patches.patches / (patches.cell * patches.cell) else {
             throw SolitonError.format("\(name) does not end in a call that gives a row (1, D, 1, N) for each cell")
         }
         width = shape[1]

@@ -14,6 +14,8 @@ import subprocess
 import sys
 
 REVISION = re.compile(r"[0-9a-f]{40}")
+# the device a component's compute policy means: its name in a planned residency, and to people
+DEVICES = {"ne": ("neural_engine", "Neural Engine"), "gpu": ("gpu", "GPU"), "cpu": ("cpu", "CPU")}
 
 
 def hub_cache():
@@ -483,10 +485,11 @@ def summary(m):
         loads = {}
         for fn in c["functions"]:
             loads.setdefault(fn["load"], []).append(fn)
-        wholly = sum(fn["planned_residency"] == {"neural_engine": 1.0} for fn in c["functions"])
+        device, named = DEVICES[c["compute_policy"]]
+        wholly = sum(fn["planned_residency"] == {device: 1.0} for fn in c["functions"])
         counts = ", ".join(f"{len(v)} {k}" for k, v in loads.items())
         lines.append(f"component {c['name']}: {len(c['functions'])} functions ({counts}; {wholly} planned wholly on "
-                     "the Neural Engine)")
+                     f"the {named})")
         for s in c["states"]:
             lines.append(f"  state {s['kind']}: layers {s['layers']}, {s['shape_per_layer']} {s['dtype']}")
         for name, steps in c["step_programs"].items():

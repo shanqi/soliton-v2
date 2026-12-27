@@ -44,9 +44,10 @@ SOFTWARE.
 
 ## Pillow (MIT-CMU)
 
-`resized` in `compiler/soliton/interp/pictures.py` follows the arithmetic of Pillow's bicubic resize of 8-bit pictures
+`resized` in `compiler/soliton/interp/pictures.py`, `runtime/python/soliton_runtime/pictures.py` and
+`runtime/Sources/SolitonRuntime/Pictures.swift` follows the arithmetic of Pillow's bicubic resize of 8-bit pictures
 (`src/libImaging/Resample.c`): the filter, its weights in fixed point and the rounding of its two passes. The gemma4
-package's tests compare the two.
+package's tests compare the first with Pillow, and the runtime's tests the other two with the first.
 
 Source: <https://github.com/python-pillow/Pillow>
 

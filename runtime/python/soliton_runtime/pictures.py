@@ -117,7 +117,10 @@ class PictureEncoder:
             raise BundleError(f"{path}: an encoder's program is a picture's patches, then its functions' calls")
         table = EmbeddingTable(self.bundle.inside(self.host["table"], "a picture's positions"))
         name = table.names[0]
-        self.table = _float(table.tensors[name], table.dtypes[name])
+        self.table, attrs = _float(table.tensors[name], table.dtypes[name]), self.host["attrs"]
+        if self.table.ndim != 3 or len(self.table) != 2 or self.table.shape[1] < attrs["patches"] // attrs["cell"]:
+            raise BundleError(f"{path}: positions {self.table.shape}, not (2, P, D) for up to {attrs['patches']} "
+                              "patches")
         policy = self.component.get("compute_policy", "ne")
         self.units, self.models = POLICIES["cpu" if units == "cpu_only" else policy], {}
         self.functions = {f"{pathlib.PurePosixPath(f['package']).stem}.{f['name']}": f

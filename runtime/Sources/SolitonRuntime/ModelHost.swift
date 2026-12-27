@@ -79,8 +79,8 @@ public enum ComputeUnits: Sendable {
     }
 }
 
-/// Loads each function with `MLModelConfiguration`: its units (its component's compute policy's), its `functionName` and its manifest display name for
-/// placement attribution, from the package's compiled model at its stable path.
+/// Loads each function with `MLModelConfiguration`: its units (its component's compute policy's), its `functionName`
+/// and its manifest display name for placement attribution, from the package's compiled model at its stable path.
 public struct CoreMLLoader: FunctionLoader {
     public let units: ComputeUnits
 

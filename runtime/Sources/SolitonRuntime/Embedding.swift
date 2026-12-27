@@ -19,6 +19,8 @@ final class EmbeddingTable {
     /// The table's rows (the vocabulary) and their width.
     let rows: Int
     let width: Int
+    /// The tables of a rank 3, one for each axis: its first dimension. 1 for a table of rank 2.
+    let axes: Int
 
     /// The table in `directory`; one of `rank` 3 (a table for each of several axes) has the rows of its first two
     /// dimensions, one axis's after another's.
@@ -81,6 +83,7 @@ final class EmbeddingTable {
             throw SolitonError.format("\(directory.path): no \(rank)-dimensional table with rows")
         }
         rows = table.shape.dropLast().reduce(1, *)          // its bytes fit the file, so this does not overflow
+        axes = rank == 3 ? table.shape[0] : 1
         if kind == "affine" {
             guard names.count == 3, names.allSatisfy({ tensors[$0] != nil }), [2, 4, 8].contains(bits), groupSize > 0,
                   groupSize % (32 / bits) == 0, table.dtype == "U32",

@@ -492,6 +492,23 @@ def test_an_encoder_has_no_sessions_and_a_bundle_without_one_no_pictures(picture
         PictureEncoder(pictured[0], units="cpu_only").encode(np.zeros((4, 4), np.uint8))
 
 
+def test_a_table_of_positions_for_other_than_two_axes_is_refused(pictured, tmp_path):
+    """A table whose rows would be read for the wrong axis, as many as they are."""
+    from soliton_runtime.pictures import PictureEncoder
+
+    path = tmp_path / "b.soliton"
+    shutil.copytree(pictured[0], path)
+    stored = path / PictureEncoder(path, units="cpu_only").host["table"] / "embedding.safetensors"
+    data = stored.read_bytes()
+    size = int.from_bytes(data[:8], "little")
+    (name, table), = json.loads(data[8:8 + size]).items()
+    axes, longest, width = table["shape"]
+    header = json.dumps({name: {**table, "shape": [1, axes * longest, width]}}).encode()
+    stored.write_bytes(len(header).to_bytes(8, "little") + header + data[8 + size:])
+    with pytest.raises(BundleError, match=r"positions \(1, \d+, \d+\), not \(2, P, D\)"):
+        PictureEncoder(path, units="cpu_only")
+
+
 @pytest.mark.parametrize("shape, message", [((3, 2), "for 2 placeholder tokens of width 2"),
                                             ((2, 3), "for 2 placeholder tokens of width 2"),
                                             ((4,), "for 2 placeholder tokens of width 2")])

@@ -26,6 +26,8 @@ public final class Runtime {
     var drafterManifest: BundleManifest?
     private var drafterRuntime: Runtime?
     private var encoder: PictureEncoder?
+    /// Guards `encoder` alone: a session holds `lock` for the length of its calls, which a picture may overlap.
+    private let encoderLock = NSLock()
 
     /// Opens the bundle at `url` for `component`, its functions loaded as `loading` says; `loader` replaces Core ML
     /// (the step executor's tests).
@@ -113,8 +115,8 @@ public final class Runtime {
     /// The bundle's picture encoder, opened on first use: its first component of kind `encoder` whose programs begin
     /// with a picture. It loads its functions with this runtime's loader and keeps them apart from the sessions'.
     public func pictures() throws -> PictureEncoder {
-        lock.lock()
-        defer { lock.unlock() }
+        encoderLock.lock()
+        defer { encoderLock.unlock() }
         if let encoder { return encoder }
         guard let name = bundle.manifest["components"]?.array?.first(where: PictureEncoder.encodes)?["name"]?.string else {
             throw SolitonError.invalid("\(bundle.url.path) has no picture encoder")

@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from test_bundle import SCHEMA, defined_before_read, package, run
 
-from soliton import bundle, ir
+from soliton import bundle, cli, ir
 from soliton.models.gemma4 import vision
 from soliton.models.gemma4.tests.configs import write_pictures
 
@@ -108,3 +108,14 @@ def test_an_encoder_planned_elsewhere_makes_the_bundle_degraded(made, tmp_path, 
     work = made[0]
     assert package(work, tmp_path / "off.soliton", residency(work, "neural_engine")) == 1
     assert "vision_sb00.encode_s72 is planned {'neural_engine': 1.0}" in capsys.readouterr().err
+
+
+def test_a_bundles_summary_counts_an_encoders_functions_planned_on_the_gpu():
+    """Each component's functions are counted against the device its compute policy asks for, not the text's."""
+    fixture = pathlib.Path(__file__).resolve().parents[2] / "schemas/fixtures/valid/soliton-bundle/picture-encoder.json"
+    manifest = json.loads(fixture.read_text())
+    said = [line for line in cli.summary(manifest) if line.startswith("component ")]
+    assert said[1] == "component vision: 1 functions (1 eager; 1 planned wholly on the GPU)"
+    assert said[0].endswith("planned wholly on the Neural Engine)")
+    manifest["components"][1]["functions"][0]["planned_residency"] = {"neural_engine": 1.0}
+    assert "component vision: 1 functions (1 eager; 0 planned wholly on the GPU)" in cli.summary(manifest)
