@@ -139,13 +139,15 @@ func affineTable(_ scratch: Scratch, rows: Int, width: Int, bits: Int, groupSize
     }
 }
 
-/// A 4-bit table's pick among clusters is the token of the highest product, as computed one value at a time.
+/// A 4-bit table's pick among clusters, of a few or of enough to share between cores, is the token of the highest
+/// product, as computed one value at a time; of equal ones, the first cluster's first.
 @Test func aPickAmongClustersIsTheHighestProducts() throws {
     let scratch = try Scratch()
     let table = try affineTable(scratch, rows: 512, width: 128, bits: 4, groupSize: 64, clusters: true, seed: 4)
     var stream = Stream(8)
     for trial in 0..<20 {
-        let h = (0..<128).map { _ in Float(stream.uniform()) - 0.5 }, clusters = [3, 60, 17, 5 + trial]
+        let h = (0..<128).map { _ in Float(stream.uniform()) - 0.5 }
+        let clusters = trial % 2 == 0 ? [3, 60, 17, 5 + trial] : (0..<32).map { ($0 * 37 + trial) % 64 }
         let ids = try #require(table.ordering), size = 512 / 64
         let token = try table.likeliest(of: clusters, among: 64, given: h)
         var row = [Float](repeating: 0, count: 128)
@@ -161,6 +163,7 @@ func affineTable(_ scratch: Scratch, rows: Int, width: Int, bits: Int, groupSize
         let scores = try order.map { (try score($0), $0) }, best = scores.max { $0.0 < $1.0 }!
         #expect(order.contains(Int(token)))
         #expect(try score(Int(token)) > best.0 - 1e-4, "trial \(trial)")       // float32 sums, in another order
+        #expect(try table.likeliest(of: clusters, among: 64, given: [Float](repeating: 0, count: 128)) == order[0])
     }
     #expect(throws: SolitonError.self) { _ = try table.likeliest(of: [64], among: 64, given: [Float](repeating: 0, count: 128)) }
 }
@@ -411,5 +414,35 @@ func digest(_ tensors: [Tensor]) -> String {
     }
     #expect(throws: SolitonError.self) {
         _ = try HostOps.outputs("host.conv_select", [], ["window": .number("\(Int.max)"), "chunk": .number("1")], table: nil)
+    }
+}
+
+/// Work shared between cores: every index once, in at most four parts of the least size or more, the results in order; a
+/// part's error is the call's. The windows of many caches are then those of each alone.
+@Test func workInPartsIsTheWorkInOrder() throws {
+    for count in 0..<40 {
+        for least in 1...9 {
+            let parts = try HostOps.inParts(count, atLeast: least) { $0 }
+            #expect(parts.flatMap { Array($0) } == Array(0..<count) && parts.count <= 4)
+            #expect(parts.count == 1 || parts.allSatisfy { $0.count >= least })
+        }
+    }
+    #expect(throws: SolitonError.self) {
+        _ = try HostOps.inParts(40, atLeast: 1) { if $0.contains(39) { throw SolitonError.runtime("the last part") } }
+    }
+    let caches = try (0..<26).map { i in
+        let cache = try Tensor(.float16, [1, 2 + i % 3, 1, 16])
+        for k in 0..<cache.count { cache.halves()[k] = Float16(100 * i + k) }
+        return cache
+    }
+    let at = try Tensor(.int32, []), attrs: [String: JSON] = ["window": .number("6")]
+    func window(_ caches: [Tensor]) throws -> [Int] {
+        let args = caches + [at], outputs = try HostOps.outputs("host.kv_window", args, attrs, table: nil)
+        let made = try HostOps.run("host.kv_window", args, attrs, into: outputs.map { try Tensor($0.0, $0.1) }, greedy)
+        return Fixtures.bits(made[0])
+    }
+    for offset in [0, 4, 16] {
+        at.ints()[0] = Int32(offset)
+        #expect(try window(caches) == caches.flatMap { try window([$0]) })
     }
 }

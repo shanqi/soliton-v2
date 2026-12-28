@@ -319,15 +319,40 @@ enum HostOps {
             throw SolitonError.capacity("the KV cache holds \(t) positions; a window that ends at \(offset) is past it")
         }
         let size = out.dtype.size, n = min(w, offset)
-        var to = out.pointer
+        var starts = [out.pointer]
         for cache in args.dropLast() {
             try cache.ensureHostAccess()
-            for r in 0..<cache.count / t {
-                memset(to, 0, (w - n) * size)
-                (to + (w - n) * size).copyMemory(from: cache.pointer + (r * t + offset - n) * size, byteCount: n * size)
-                to += w * size
+            starts.append(starts.last! + cache.count / t * w * size)
+        }
+        nonisolated(unsafe) let caches = args.dropLast(), first = starts
+        _ = try inParts(caches.count, atLeast: 6) { part in
+            for (cache, start) in zip(caches[part], first[part]) {
+                for r in 0..<cache.count / t {
+                    let to = start + r * w * size
+                    memset(to, 0, (w - n) * size)
+                    (to + (w - n) * size).copyMemory(from: cache.pointer + (r * t + offset - n) * size,
+                                                     byteCount: n * size)
+                }
             }
         }
+    }
+
+    /// `body` over 0..<count in as many as four contiguous parts of `least` or more, each on a core of its own where one
+    /// is free; its results in the parts' order.
+    static func inParts<T>(_ count: Int, atLeast least: Int, _ body: (Range<Int>) throws -> T) throws -> [T] {
+        let parts = max(1, min(4, count / least))
+        guard parts > 1 else { return [try body(0..<count)] }
+        var results = [Result<T, Error>?](repeating: nil, count: parts)
+        withoutActuallyEscaping(body) { body in
+            nonisolated(unsafe) let body = body
+            results.withUnsafeMutableBufferPointer { results in
+                nonisolated(unsafe) let results = results
+                DispatchQueue.concurrentPerform(iterations: parts) { i in
+                    results[i] = Result { try body(i * count / parts..<(i + 1) * count / parts) }
+                }
+            }
+        }
+        return try results.map { try $0!.get() }
     }
 
     /// 1 for a chunk's real rows (below the length), 0 for its padding: (1, 1, 1, S).

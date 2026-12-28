@@ -263,9 +263,21 @@ final class EmbeddingTable {
         }
     }
 
-    /// `likeliest` over a 4-bit table. A cluster's tokens lie anywhere in the table, so their codes, scales and biases
-    /// are gathered first: the reads of many rows then wait for memory together, not one after another.
+    /// `likeliest` over a 4-bit table, on a few cores: each takes some of the clusters, whose bests are then compared in
+    /// the clusters' order.
     private func likeliest(of clusters: [Int], _ size: Int, _ ordering: Stored, by h: Nibbles) throws -> Int32 {
+        let bests = try HostOps.inParts(clusters.count, atLeast: 8) {
+            try self.best(of: clusters[$0], size, ordering, by: h)
+        }
+        guard var best = bests.first ?? nil else { throw SolitonError.format("no cluster to pick a token from") }
+        for case let other? in bests.dropFirst() where other.score > best.score { best = other }
+        return best.token
+    }
+
+    /// The best token of `clusters` and its product. A cluster's tokens lie anywhere in the table, so their codes, scales
+    /// and biases are gathered first: the reads of many rows then wait for memory together, not one after another.
+    private func best(of clusters: ArraySlice<Int>, _ size: Int, _ ordering: Stored,
+                      by h: Nibbles) throws -> (score: Float, token: Int32)? {
         let codes = tensors[names[0]]!, scales = tensors[names[1]]!, biases = tensors[names[2]]!
         let groups = h.sums.count, blocks = width / 32, perGroup = groupSize / 32
         var best: (score: Float, at: Int)?
@@ -305,8 +317,7 @@ final class EmbeddingTable {
                     }
                 }
             }
-            guard let best else { throw SolitonError.format("no cluster to pick a token from") }
-            return try token(ids, best.at)
+            return try best.map { ($0.score, try token(ids, $0.at)) }
         }
     }
 
