@@ -139,6 +139,10 @@ public final class Tensor {
     }
 
     var isSurface: Bool { surface != nil }
+    /// Whether it holds a conv or recurrent state, which calls take and return. No host step touches one, so a surface
+    /// stays with the device from call to call, and whatever does touch it (a snapshot, a reset) takes it back first
+    /// (`ensureHostAccess`); a KV cache is taken back after every call, for the host's store.
+    var isCarriedState = false
 
     /// Hands a surface tensor to the device for a call: the host lock released, so that the call sees the host's
     /// writes. A page-aligned tensor needs nothing. Returns whether it released the lock.

@@ -279,8 +279,9 @@ def test_a_reversed_slice_and_a_shape_the_ir_does_not_declare_are_refused():
 @pytest.mark.parametrize("case, message", [("states only", "needs an output"), ("twice", "more than one result"),
                                            ("fp32", "fp16 only"), ("kv", "only state_blend does")])
 def test_functions_core_ml_cannot_hold_are_refused(case, message):
-    """A Core ML state as the only output or written twice; Core ML states in a float32 build; a KV cache the device
-    writes (state_blend, ADR-029), which the emitter does not write as a Core ML state yet."""
+    """With states="mlstate": a Core ML state as the only output or written twice, and Core ML states in a float32
+    build. In the device build as it is made: a KV cache the device writes (state_blend, ADR-029), which has no
+    emitter yet."""
     state = "kv_k[0]" if case == "kv" else "conv[0]"
     states = [ir.StateDecl(state, state.split("[")[0].split("_")[0], (1, 4, 1, 1), "fp16", "fixed", "overwrite")]
     values = [ir.Value("h", (1, 4, 1, 1), "fp16", "bc1s"), ir.Value("st", (1, 4, 1, 1), "fp16", "bc1s"),
@@ -290,7 +291,8 @@ def test_functions_core_ml_cannot_hold_are_refused(case, message):
         ([] if case == "states only" else [ir.Port("n", "hidden_out")])
     module = _function(values, ops, [ir.Port("h", "hidden"), ir.Port("st", "state", state)], out, states)
     with pytest.raises(coreml.EmitError, match=message):
-        coreml.emit(module, "f", {}, precision="fp32" if case == "fp32" else "fp16")
+        coreml.emit(module, "f", {}, precision="fp32" if case == "fp32" else "fp16",
+                    states="io" if case == "kv" else "mlstate")
 
 
 def test_a_constant_fold_that_overflows_fp16_is_refused():

@@ -138,20 +138,19 @@ def test_a_lut_package_computes_what_its_calibrated_tables_hold(traced_work, tmp
             want = interp.run(module, desc["function"], args, weights, instance=desc["instance"], rounding="declared")
             model = ct.models.CompiledMLModel(str(out / info["compiled"]), ct.ComputeUnit.CPU_ONLY,
                                               function_name=fname)
-            state, feed = model.make_state() if desc["states"] else None, {}
-            for p, n in zip(f.args, desc["args"], strict=True):
-                if n in desc["states"]:         # write_state takes float32 and stores the state's fp16
-                    state.write_state(n, args[p.value].astype(np.float16).astype(np.float32))
-                else:
-                    feed[n] = args[p.value].astype(np.float16)
-            got = model.predict(feed, state=state) if state is not None else model.predict(feed)
-            for p, n in zip(f.results, desc["results"], strict=True):
-                if n in desc["outputs"]:
-                    a, mine = want[p.value], np.asarray(got[n], np.float32).reshape(want[p.value].shape)
-                    assert np.isfinite(a).all() and np.isfinite(mine).all(), (pkg, fname, n)
-                    np.testing.assert_allclose(mine, a, rtol=0, atol=2e-2 * float(np.abs(a).max()),
-                                               err_msg=f"{pkg} {fname} {n}")
-                    checked += 1
+            got = model.predict({n: args[p.value].astype(np.float16) for p, n in zip(f.args, desc["args"],
+                                                                                    strict=True)})
+            results = {p.state or n: (n, want[p.value], np.asarray(got[n], np.float32).reshape(want[p.value].shape))
+                       for p, n in zip(f.results, desc["results"], strict=True)}
+            for key, (n, a, mine) in results.items():
+                assert np.isfinite(a).all() and np.isfinite(mine).all(), (pkg, fname, n)
+                if "_lo[" in key:               # a rounding residual, compared as part of its pair: hi + lo
+                    continue
+                if (low := key.replace("[", "_lo[")) in results:
+                    a, mine = a + results[low][1], mine + results[low][2]
+                np.testing.assert_allclose(mine, a, rtol=0, atol=2e-2 * float(np.abs(a).max()),
+                                           err_msg=f"{pkg} {fname} {n}")
+                checked += 1
     assert checked >= 6
 
 
@@ -245,8 +244,9 @@ def test_lower_takes_entry_points_at_several_kv_capacities(tmp_path, capsys):
 
 def test_lower_writes_a_core_ml_package_per_segment_instance_and_head_shard(traced_work):
     """Each package holds its instance's function from every module that calls it, compiled beside it; functions.json
-    names the package and function of every call and each function's ports as the model has them (inputs, outputs and
-    Core ML states apart); the device build (fp16, Core ML states) runs on the CPU."""
+    names the package and function of every call and each function's ports as the model has them; the device build
+    (fp16) holds no Core ML state, its conv and recurrent states inputs and their next values outputs, and runs on the
+    CPU."""
     assert run("lower", traced_work, "--mode", "exact") == 0
     out = traced_work / "lowered" / "coreml"
     shards = [f"head_{j:02d}" for j in range(4)]
@@ -266,8 +266,10 @@ def test_lower_writes_a_core_ml_package_per_segment_instance_and_head_shard(trac
             described = package["functions"][f.name]
             assert [{p.name for p in ports} for ports in (f.input, f.output, f.state)] == \
                 [set(described[k]) for k in ("inputs", "outputs", "states")], (name, f.name)
-    assert decode["states"] == [f"{k}_{i}" for i in range(3)                          # two-part, the CLI's default
-                                for k in ("conv", "recurrent", "recurrent_lo")]
+    assert not any(f["states"] for p in index["packages"].values() for f in p["functions"].values())
+    states = [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent", "recurrent_lo")]     # two-part, the default
+    assert [n for n in decode["inputs"] if n in states] == states
+    assert {f"{n}_next" for n in states} <= set(decode["outputs"])
     module = ir.loads((traced_work / "lowered" / "text" / "decode@S1,T128.ir.json").read_text())
     f = module.function("segment")
     model = ct.models.CompiledMLModel(str(out / "compiled" / "sb00.mlmodelc"), ct.ComputeUnit.CPU_ONLY,
@@ -275,7 +277,7 @@ def test_lower_writes_a_core_ml_package_per_segment_instance_and_head_shard(trac
     rng, values = np.random.default_rng(0), f.value_map()
     feed = {n: (rng.standard_normal(values[p.value].shape) * 0.5).astype(np.float16)
             for p, n in zip(f.args, coreml.names(f.args), strict=True) if n in decode["inputs"]}
-    got = model.predict(feed, state=model.make_state())
+    got = model.predict(feed)
     assert set(got) == set(decode["outputs"]) and all(np.isfinite(a).all() for a in got.values())
 
 

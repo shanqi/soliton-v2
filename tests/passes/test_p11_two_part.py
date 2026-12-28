@@ -1,8 +1,8 @@
 """P11 with the recurrent states in two halves (ADR-052; tiny-config conformance, author → trace → lower → emit → Core
 ML on the CPU): in float32 as the interpreter runs the lowered function (test_p11_emit), and the fp16 device build, its
-halves as Core ML states, as the interpreter's declared rounding runs it (test_p11_device). A low half is a rounding
-residual, so it is compared as part of its pair: hi + lo against the interpreter's hi + lo. Nothing runs on the Neural
-Engine here."""
+halves inputs and outputs too, as the interpreter's declared rounding runs it (test_p11_device). A low half is a
+rounding residual, so it is compared as part of its pair: hi + lo against the interpreter's hi + lo. Nothing runs on
+the Neural Engine here."""
 import numpy as np
 import pytest
 from test_p11_device import BUDGET
@@ -58,31 +58,21 @@ def test_two_part_functions_run_on_the_cpu_as_the_interpreter_does(traced, entry
 @pytest.mark.parametrize("mode", ["exact", "lut4-g32"])
 @pytest.mark.parametrize("entry, variant", ENTRIES)
 def test_two_part_functions_run_on_the_cpu_in_fp16_as_the_declared_rounding_does(traced, entry, variant, mode):
-    """The device build: both halves Core ML states, read back after the step; every output finite and within fp16's
+    """The device build: both halves inputs, their next values outputs; every output finite and within fp16's
     budget (test_p11_device's) of the declared rounding."""
     module, weights = lowered_two_part(traced, entry, mode, variant)
-    kinds = {s.name: s.kind for s in module.states}
     for name, instance, inputs in calls(module, weights, np.random.default_rng(0)):
         f = module.function(name)
         want = interp.run(module, name, inputs, weights, instance=instance, rounding="declared")
         model = coreml.convert(coreml.emit(module, name, weights, instance), "fp16")
-        held = {s.name for s in model.get_spec().description.state}
-        assert held == {n for p, n in zip(f.args, coreml.names(f.args), strict=True)
-                        if p.state is not None and kinds[p.state] in ("conv", "recurrent")}, name
-        assert any("_lo_" in n for n in held), held
-        state, feed = model.make_state(), {}
-        for p, n in zip(f.args, coreml.names(f.args), strict=True):
-            if n in held:
-                state.write_state(n, inputs[p.value].astype(np.float16).astype(np.float32))
-            else:
-                feed[n] = inputs[p.value].astype(np.float16)
-        got = model.predict(feed, state=state)
-        written = {p.state: n for p, n in zip(f.args, coreml.names(f.args), strict=True) if n in held}
+        spec = model.get_spec().description
+        assert not spec.state and any("_lo_" in i.name for i in spec.input), name
+        got = model.predict({n: inputs[p.value].astype(np.float16)
+                             for p, n in zip(f.args, coreml.names(f.args), strict=True)})
         outs = []
         for p, n in zip(f.results, coreml.output_names(f), strict=True):
-            out = state.read_state(written[p.state]) if p.state in written else got[n]
-            assert np.isfinite(out).all(), f"{name} {instance} {n}"
-            outs.append(np.asarray(out, np.float32).reshape(np.shape(want[p.value])))
+            assert np.isfinite(got[n]).all(), f"{name} {instance} {n}"
+            outs.append(np.asarray(got[n], np.float32).reshape(np.shape(want[p.value])))
         a, b = paired(f, [want[p.value] for p in f.results]), paired(f, outs)
         for key, x in a.items():
             np.testing.assert_allclose(b[key], x, rtol=0, atol=BUDGET * float(np.abs(x).max()),

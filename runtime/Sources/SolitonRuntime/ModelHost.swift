@@ -57,8 +57,9 @@ public struct LoadPolicy: Sendable, Hashable {
     public static let onCall = LoadPolicy(ahead: 0, threads: 0)
 }
 
-/// The memory of a session's KV caches: IOSurface-backed pixel buffers where their layout allows (the default:
-/// Core ML need not copy them at each call [E:EXP-0044]), or page-aligned host memory.
+/// The memory of a session's KV caches, and of the conv and recurrent states its functions take and return:
+/// IOSurface-backed pixel buffers where their layout allows (the default: Core ML need not copy them at each call
+/// [E:EXP-0044]), or page-aligned host memory.
 public enum KVBuffers: Sendable {
     case surface, host
 }
@@ -128,6 +129,7 @@ final class CoreMLFunction: LoadedFunction {
 
     func bind(inputs bound: [String: Tensor], outputs backings: [String: Tensor]) throws -> CallSite {
         var features: [String: MLFeatureValue] = [:], conversions: [(Tensor, Tensor)] = [], surfaces: [Tensor] = []
+        var states: [Tensor] = []
         for (port, (dtype, shape)) in inputs {
             guard var tensor = bound[port] else { throw SolitonError.runtime("\(key): input \(port) is not bound") }
             guard tensor.shape == shape else {
@@ -139,7 +141,11 @@ final class CoreMLFunction: LoadedFunction {
                 tensor = converted
             }
             features[port] = MLFeatureValue(multiArray: try tensor.multiArray)
-            if tensor.isSurface && !surfaces.contains(where: { $0 === tensor }) { surfaces.append(tensor) }
+            if tensor.isSurface && tensor.isCarriedState {
+                states.append(tensor)
+            } else if tensor.isSurface && !surfaces.contains(where: { $0 === tensor }) {
+                surfaces.append(tensor)
+            }
         }
         let options = MLPredictionOptions()
         var written: [(String, Tensor)] = []
@@ -149,10 +155,12 @@ final class CoreMLFunction: LoadedFunction {
                 throw SolitonError.runtime("\(key): output \(port) is \(dtype) \(shape), not \(tensor.dtype) \(tensor.shape)")
             }
             written.append((port, tensor))
+            if tensor.isSurface { states.append(tensor) }
         }
         options.outputBackings = Dictionary(uniqueKeysWithValues: try written.map { ($0.0, try $0.1.multiArray) })
         return CoreMLCallSite(function: self, provider: try MLDictionaryFeatureProvider(dictionary: features),
-                              options: options, conversions: conversions, outputs: written, surfaces: surfaces)
+                              options: options, conversions: conversions, outputs: written, surfaces: surfaces,
+                              states: states)
     }
 }
 
@@ -162,43 +170,52 @@ final class CoreMLCallSite: CallSite {
     let options: MLPredictionOptions
     let conversions: [(Tensor, Tensor)]
     let outputs: [(String, Tensor)]
-    /// The IOSurface-backed inputs, handed to the device for the call.
+    /// The IOSurface-backed KV caches among the inputs, handed to the device for the call and counted (`handOvers`).
     let surfaces: [Tensor]
+    /// The IOSurface-backed states the call takes and those it returns, which stay with the device after it.
+    let states: [Tensor]
     private(set) var handOvers = 0
 
     init(function: CoreMLFunction, provider: MLDictionaryFeatureProvider, options: MLPredictionOptions,
-         conversions: [(Tensor, Tensor)], outputs: [(String, Tensor)], surfaces: [Tensor]) {
+         conversions: [(Tensor, Tensor)], outputs: [(String, Tensor)], surfaces: [Tensor], states: [Tensor]) {
         self.function = function
         self.provider = provider
         self.options = options
         self.conversions = conversions
         self.outputs = outputs
         self.surfaces = surfaces
+        self.states = states
     }
 
     func run(state: FunctionState?) throws {
         for (source, converted) in conversions {
+            try source.ensureHostAccess()
             for i in 0..<source.count { HostOps.store(converted, i, source.float(at: i)) }
         }
-        let result: MLFeatureProvider = try Tensor.handedToDevice(surfaces, released: &handOvers) {
-            do {
-                if let state {
-                    guard let state = state as? CoreMLState else { throw SolitonError.runtime("a state of another loader") }
-                    return try function.model.prediction(from: provider, using: state.state, options: options)
-                }
-                return try function.model.prediction(from: provider, options: options)
-            } catch let e as SolitonError {
-                throw e.within(function.key)
-            } catch {
-                throw SolitonError.runtime("\(function.key): the prediction failed (\(error.localizedDescription))")
-            }
-        }
+        for tensor in states { tensor.releaseToDevice() }
+        let result = try Tensor.handedToDevice(surfaces, released: &handOvers) { try predict(state) }
         for (port, tensor) in outputs {                 // an output Core ML did not write to its backing
             guard let array = result.featureValue(for: port)?.multiArrayValue else {
                 throw SolitonError.runtime("\(function.key): no output \(port)")
             }
+            if try array === tensor.multiArray { continue }
+            try tensor.ensureHostAccess()
             let same = array.withUnsafeBytes { $0.baseAddress == UnsafeRawPointer(tensor.pointer) }
             if !same { try StridedCopy.copy(array, into: tensor) }
+        }
+    }
+
+    private func predict(_ state: FunctionState?) throws -> MLFeatureProvider {
+        do {
+            if let state {
+                guard let state = state as? CoreMLState else { throw SolitonError.runtime("a state of another loader") }
+                return try function.model.prediction(from: provider, using: state.state, options: options)
+            }
+            return try function.model.prediction(from: provider, options: options)
+        } catch let e as SolitonError {
+            throw e.within(function.key)
+        } catch {
+            throw SolitonError.runtime("\(function.key): the prediction failed (\(error.localizedDescription))")
         }
     }
 }

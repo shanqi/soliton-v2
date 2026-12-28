@@ -329,12 +329,7 @@ def test_a_prefill_runs_each_stage_over_every_chunk(two_segments, monkeypatch):
         assert not runtime.models                   # each prefill function released after its last call
         prefill = list(loads)
         logits, _ = session.decode(ids[-1])
-        held = {b: v for b, v in session.persistent.items() if b.startswith("kv_")}
-        for (_, bindings), (maker, state) in session.mlstates.items():
-            ports = [s["name"] for s in runtime.functions[maker]["states"]]
-            held |= state if isinstance(state, dict) else {b: state.read_state(n)
-                                                           for n, b in zip(ports, bindings, strict=True)}
-        runs.append((prefill, logits, held, session))
+        runs.append((prefill, logits, dict(session.persistent), session))
     (loads, a, held_a, session), (chunked, b, held_b, _) = runs
     assert [len(group) for group in session.staged["prefill_t256", False]] == [6, 3, 3]
     functions = ["sb00.prefill_t256", "sb01.prefill_t256"]
@@ -720,12 +715,7 @@ def test_releasing_functions_changes_no_result(tiny):
         logits = session.generate(PROMPT, 3)[1]
         session.prefill(PROMPT[5:40])                # at position 82, in the cache's second half
         logits += [session.decode(t)[0] for t in (11, 12)]
-        held = {b: v for b, v in session.persistent.items() if b.startswith("kv_")}
-        for (_, bindings), (maker, state) in session.mlstates.items():
-            ports = [s["name"] for s in runtime.functions[maker]["states"]]
-            held |= state if isinstance(state, dict) else {b: state.read_state(n)
-                                                           for n, b in zip(ports, bindings, strict=True)}
-        runs.append((logits, held))
+        runs.append((logits, dict(session.persistent)))
     (a, held_a), (b, held_b) = runs
     assert all(np.array_equal(x, y) for x, y in zip(a, b, strict=True))
     assert held_a.keys() == held_b.keys()
@@ -734,8 +724,8 @@ def test_releasing_functions_changes_no_result(tiny):
 
 def test_core_ml_carries_the_states_from_prefill_into_decode(tiny):
     """After the chunked prefill on Core ML's CPU, every conv and recurrent state the session holds and every KV cache
-    is within 1e-1 of the interpreter's in float32, relative to its largest value; again after decode steps, which hold
-    the states in MLStates their own function made from the values read out of the prefill's. Measured: states within
+    is within 1e-1 of the interpreter's in float32, relative to its largest value; again after decode steps, which take
+    the states the prefill returned. Measured: states within
     1.7e-2, the KV caches 4.9e-2, where the interpreter with every value rounded to its declared fp16 is 2.9e-2 off; a
     lost or misplaced state is off by its whole size. (The logits at this size barely see a lost recurrent state, so
     this checks the states themselves.)"""
@@ -744,25 +734,19 @@ def test_core_ml_carries_the_states_from_prefill_into_decode(tiny):
     core, ref = prototype.Session(runtime), InterpretedSession(runtime, work)
 
     def compare():
-        got = {b: v for b, v in core.persistent.items() if b.startswith("kv_")}
-        for (_, bindings), (maker, state) in core.mlstates.items():     # read out at a release, or an MLState
-            names = [s["name"] for s in runtime.functions[maker]["states"]]
-            got |= state if isinstance(state, dict) else {b: state.read_state(n)
-                                                          for n, b in zip(names, bindings, strict=True)}
-        assert got.keys() == ref.persistent.keys()
-        for b, v in got.items():
+        assert core.persistent.keys() == ref.persistent.keys() and not core.mlstates
+        for b, v in core.persistent.items():
             want = np.asarray(ref.persistent[b], np.float32).reshape(-1)
             err = np.abs(np.asarray(v, np.float32).reshape(-1) - want).max() / np.abs(want).max()
             assert err < 1e-1, (b, err)
-        return {maker for maker, _ in core.mlstates.values()}
 
     for session in (core, ref):
         session.prefill(PROMPT[:-1])
-    assert compare() == {"sb00.prefill_t128"}
+    compare()
     for token in (PROMPT[-1], 7, 9):
         for session in (core, ref):
             session.decode(token)
-    assert compare() == {"sb00.decode_t128"}
+    compare()
 
 
 def test_generation_stops_and_the_kv_capacity_bounds_a_session(tiny):
@@ -872,18 +856,49 @@ def state(component, kind):
     return next(s for s in component["states"] if s["kind"] == kind)
 
 
-def test_a_state_group_bound_again_differently_is_refused(tiny, tmp_path):
-    """States a step binds in another grouping than the step that made them (another order here) would start from
-    zero: the session refuses them instead."""
-    path, _, _ = tiny
-    copy = tmp_path / "copy.soliton"
-    shutil.copytree(path, copy)
-    manifest = json.loads((copy / "manifest.json").read_text())
-    states = predict(manifest["components"][0])["states"]
-    states[0], states[1] = states[1], states[0]
-    (copy / "manifest.json").write_text(json.dumps(manifest))
+class HeldStates:
+    """A fake function with Core ML states, as those of a bundle written before states were inputs: a call returns the
+    sum of its states and adds one to each."""
+
+    def make_state(self):
+        return HeldState()
+
+    def predict(self, feed, state):
+        out = {"y": sum(v.copy() for v in state.values.values())}
+        for v in state.values.values():
+            v += 1
+        return out
+
+
+class HeldState:
+    def __init__(self):
+        self.values = {}
+
+    def write_state(self, name, value):
+        self.values[name] = np.array(value, np.float32)
+
+    def read_state(self, name):
+        return self.values[name].copy()
+
+
+def test_core_ml_states_outlive_their_function_and_another_grouping_is_refused():
+    """A bundle whose functions hold their states as Core ML states still runs: the states one function's calls left
+    are read out when it is released and written into the next function's MLState; states a step binds in another
+    grouping than the step that made them (another order here) would start from zero, and are refused."""
+    ports = [{"name": n, "shape": [1]} for n in ("s", "t")]
+    runtime = types.SimpleNamespace(functions={f: {"states": ports} for f in ("sb00.prefill", "sb00.decode")},
+                                    model=lambda key: HeldStates())
+    session = object.__new__(prototype.Session)
+    session.runtime, session.mlstates = runtime, {}
+
+    def call(function, *states):
+        return session.predict({"function": function, "in": {}, "out": {"y": "h"}, "states": list(states)}, {})["h"]
+
+    assert [float(call("sb00.prefill", "s[0]", "s[1]")[0]) for _ in range(2)] == [0, 2]
+    session.read_out({"sb00.prefill"})
+    assert float(call("sb00.decode", "s[0]", "s[1]")[0]) == 4
     with pytest.raises(BundleError, match="would start from zero"):
-        prototype.Session(prototype.Runtime(copy, "cpu_only")).generate(PROMPT, 1)
+        call("sb00.decode", "s[1]", "s[0]")
 
 
 @pytest.mark.parametrize("change, message", [
@@ -986,7 +1001,8 @@ def test_a_two_part_bundle_gives_mlxs_logits_when_the_interpreter_runs_each_call
     manifest = json.loads((path / "manifest.json").read_text())
     recurrent = state(manifest["components"][0], "recurrent")
     assert recurrent["decay"] == "two_part" and recurrent["names"] == ["recurrent", "recurrent_lo"]
-    bound = predict(manifest["components"][0])["states"]
+    step = predict(manifest["components"][0])
+    bound = [b for b in step["in"].values() if b in step["out"].values()]
     assert bound[:3] == ["conv[0]", "recurrent[0]", "recurrent_lo[0]"], bound
     runtime = prototype.Runtime(path, "cpu_only")
     assert not prototype.unsupported(runtime.component)

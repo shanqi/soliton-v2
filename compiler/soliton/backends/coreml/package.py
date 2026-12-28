@@ -45,7 +45,7 @@ def _temporary_files_in(directory):
         tempfile.tempdir = saved
 
 
-def package(entries, name, weights, path, instance=None, precision="fp16", states="mlstate"):
+def package(entries, name, weights, path, instance=None, precision="fp16", states="io"):
     """The multifunction package at `path` (….mlpackage) for function `name` (for `instance`): `entries` maps each
     entry point's name (the function's name in the package) to its lowered module. Returns the path."""
     path, partial = _aside(path, ".mlpackage")

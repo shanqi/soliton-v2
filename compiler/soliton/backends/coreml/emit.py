@@ -3,9 +3,12 @@ step program calls, as a MIL program whose one function is `main`.
 
 - Arguments are inputs and results outputs, named by their state (`conv_0` for `conv[0]`; a next state's output
   `conv_0_next`) or role, numbered when a name repeats (names()); every op is named (`v<i>`), so no name MIL makes up
-  shadows an input. A conv or recurrent state is a Core ML state: `StateTensorSpec`, read at the start and
-  updated with its next value at the end; Core ML holds states in fp16 only, so with states="io" (the float32 check)
-  it is an input and its next value an output. A KV cache the host writes (`readonly_io`) is an input.
+  shadows an input. A conv or recurrent state is an input and its next value an output (states="io"), which the
+  runtime carries from call to call; a KV cache the host writes (`readonly_io`) is an input. With states="mlstate"
+  (fp16 only) a conv or recurrent state is a Core ML state instead: `StateTensorSpec`, read at the start and updated
+  with its next value at the end. That is no longer what a bundle is built with: on macOS 27.3.1 Core ML's CPU loads
+  no function that reads more than one state ("E5MinimalCpu only allows a single matched pattern"), whatever reads
+  them, so neither a CPU-only run nor a function small enough to be planned on the CPU could load.
 - An inline constant keeps its declared precision in the float32 check too, as the interpreter's does.
 - `ne.attention` is MIL's `scaled_dot_product_attention`, which takes rows of values where the IR has columns and
   divides the scores by √D itself: transposes about it, and the queries times √D · scale. Its mask is written out for
@@ -83,7 +86,7 @@ def output_names(f):
     return names(f.results, next_states=True, taken=names(f.args))
 
 
-def ports(module, name, states="mlstate"):
+def ports(module, name, states="io"):
     """The emitted model's ports for function `name`: {"inputs", "outputs", "states"}, each a list of names; a Core ML
     state is neither an input nor an output (its next value updates it)."""
     f = module.function(name)
@@ -104,7 +107,7 @@ def _bf16(x):
     return bits.view(np.float32)
 
 
-def emit(module, name, weights, instance=None, precision="fp16", states="mlstate"):
+def emit(module, name, weights, instance=None, precision="fp16", states="io"):
     """Function `name` of the module (for `instance`, if it is a template's) as a MIL Program; `weights` maps weight ids
     to their data in the module's encodings (P5.bind)."""
     f = module.function(name)
@@ -119,7 +122,7 @@ def emit(module, name, weights, instance=None, precision="fp16", states="mlstate
         raise EmitError(f"{name}: Core ML holds states in fp16 only; a {precision} build takes its states as inputs "
                         "and outputs (states='io')")
     device_written = sorted({p.state for p in f.results if p.state is not None and
-                             kinds.get(p.state) not in CORE_ML_STATES} if states == "mlstate" else set())
+                             kinds.get(p.state) not in CORE_ML_STATES} if precision == "fp16" else set())
     if device_written:
         raise EmitError(f"{name}: the device writes {', '.join(device_written)}, which only state_blend does "
                         "(ADR-029); it has no Core ML emitter yet")

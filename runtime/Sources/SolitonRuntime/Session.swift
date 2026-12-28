@@ -254,10 +254,13 @@ public struct SessionStats: Sendable, Equatable {
 }
 
 /// One conversation's state on a runtime (11-runtime.md's Session and StateManager, with the StepExecutor):
-/// - The KV caches, and any state a function takes as an input, are host tensors that live across steps; a KV store
-///   writes each step's new columns into them in place, and Core ML reads them where they are.
-/// - The conv and recurrent states live in MLStates, one for each set of states a package's functions name, made by
-///   the first function to use them. Before a function is released its MLStates are read out to host tensors, and
+/// - The KV caches, and the conv and recurrent states a function takes as inputs, are host tensors that live across
+///   steps, and Core ML reads them where they are. A KV store writes each step's new columns into a cache in place. A
+///   state that a function also returns has two tensors: the call reads one and writes the next value to the other,
+///   and the two change places, so no state is copied.
+/// - In a bundle whose functions hold their conv and recurrent states as Core ML states (those written before states
+///   were inputs), they live in MLStates, one for each set of states a package's functions name, made by the first
+///   function to use them. Before a function is released its MLStates are read out to host tensors, and
 ///   the next function to use those states writes them into an MLState of its own (ADR-035).
 /// - A step program runs in its stages (ADR-038): a prefill runs each stage over all of a prompt's chunks, so each
 ///   prefill function loads once per prompt. It runs only the steps its states need (`Stages.needed`), as no step
@@ -292,11 +295,15 @@ public final class Session {
     /// Persistent bindings held on the host (KV caches), by binding.
     var persistent: [String: Tensor] = [:]
     let persistentNames: Set<String>
+    /// The other tensor of each state a function returns, by binding: the next call writes to it, and `assign` then
+    /// exchanges it with the state's own.
+    var spares: [String: Tensor] = [:]
     var groups: [Group: Held] = [:]
     var staged: [String: [[Int]]] = [:]
     /// Each program's kept bindings (its single chunk's) and call sites, reused from run to run.
     var frames: [String: [String: Tensor]] = [:]
-    var sites: [SiteKey: Site] = [:]
+    /// A step whose function returns states has two, one for each of the two sets of tensors its calls alternate on.
+    var sites: [SiteKey: [Site]] = [:]
     /// The last decode step's logits (V,) and sampled token.
     public private(set) var logits: Tensor?
     public private(set) var nextToken: Int32?
@@ -724,7 +731,7 @@ public final class Session {
     }
 
     /// A binding's tensor: the chunk's own, else the session's persistent one (allocated, zero, on first use, in its
-    /// state's dtype and shape per layer at the session's capacity; a KV cache on an IOSurface where it can be).
+    /// state's dtype and shape per layer at the session's capacity, on an IOSurface where it can be).
     func value(_ binding: String, _ local: [String: Tensor]) throws -> Tensor {
         if let t = local[binding] ?? persistent[binding] { return t }
         guard let spec = bundle.states.first(where: { $0.bindings.contains(binding) }) else {
@@ -737,13 +744,27 @@ public final class Session {
             }
             return tensor
         }
-        let surface = spec.kind == "kv" && dtype == .float16 && runtime.kvBuffers == .surface
+        let surface = dtype == .float16 && runtime.kvBuffers == .surface
         let tensor = try (surface ? Tensor.surface(shape) : nil) ?? Tensor(dtype, shape)
+        tensor.isCarriedState = spec.kind != "kv"
         persistent[binding] = tensor
         return tensor
     }
 
-    /// A step's result into the chunk's bindings, or into the persistent tensor it names (in place).
+    /// The tensor a call writes the next value of state `binding` to: the state's spare, made as the state's own on
+    /// first use, or a new one, which `assign` copies, where the function returns another dtype or shape.
+    func spare(_ binding: String, _ dtype: DType, _ shape: [Int]) throws -> Tensor {
+        let state = try value(binding, [:])
+        guard state.dtype == dtype, state.shape == shape else { return try Tensor(dtype, shape) }
+        if let t = spares[binding] { return t }
+        let t = try (state.isSurface ? Tensor.surface(shape) : nil) ?? Tensor(dtype, shape)
+        t.isCarriedState = state.isCarriedState
+        spares[binding] = t
+        return t
+    }
+
+    /// A step's result into the chunk's bindings, or into the persistent tensor it names (in place, or by exchanging
+    /// it with the state's spare when the call wrote it there).
     func assign(_ binding: String, _ tensor: Tensor, _ local: inout [String: Tensor]) throws {
         guard persistentNames.contains(binding) else {
             local[binding] = tensor
@@ -751,6 +772,11 @@ public final class Session {
         }
         let target = try persistent[binding] ?? value(binding, [:])
         if target === tensor { return }
+        if spares[binding] === tensor {
+            spares[binding] = target
+            persistent[binding] = tensor
+            return
+        }
         try target.ensureHostAccess()
         guard target.shape == tensor.shape else {
             throw SolitonError.runtime("a \(tensor.shape) result for state \(binding) of shape \(target.shape)")
@@ -775,6 +801,7 @@ public final class Session {
 
     func host(_ step: Step, _ local: inout [String: Tensor]) throws -> [(String, Tensor)] {
         let args = try step.inputs.map { try value($0, local) }
+        for tensor in args { try tensor.ensureHostAccess() }
         if let results = try runtime.hostOverride?(self, step, args) { return Array(zip(step.outputs, results)) }
         let table = step.table.map { runtime.tables[$0] } ?? runtime.table
         let shapes = try HostOps.outputs(step.op, args, step.attrs, table: table)
@@ -791,8 +818,8 @@ public final class Session {
         return Array(zip(step.outputs, results))
     }
 
-    /// A `predict` step's outputs by binding: its function run by Core ML on its package's MLState, which the call
-    /// may have written even when it fails (`changed`).
+    /// A `predict` step's outputs by binding: its function run by Core ML, on its package's MLState when it has Core ML
+    /// states, which the call may have written even when it fails (`changed`).
     func predict(_ step: Step, program: String, _ local: inout [String: Tensor], cached: Bool, changed: inout Bool)
         throws -> [(String, Tensor)] {
         let key = step.function!
@@ -804,19 +831,26 @@ public final class Session {
             guard let (dtype, shape) = function.outputs[p.port] else {
                 throw SolitonError.runtime("\(key) has no output \(p.port)")
             }
-            let tensor = try output(p.binding, dtype, shape, local, besides: Array(inputs.values))
+            let tensor = try persistentNames.contains(p.binding) ? spare(p.binding, dtype, shape)
+                : output(p.binding, dtype, shape, local, besides: Array(inputs.values))
             outputs[p.port] = tensor
             results.append((p.binding, tensor))
         }
         let tensors = step.namedInputs.map { inputs[$0.port]! } + step.namedOutputs.map { outputs[$0.port]! }
         let siteKey = SiteKey(program: program, step: step.index)
         let site: CallSite
-        if cached, let s = sites[siteKey], s.function == key, s.generation == generation,
-           s.tensors.count == tensors.count, zip(s.tensors, tensors).allSatisfy({ $0 === $1 }) {
+        let bound = (sites[siteKey] ?? []).filter { $0.function == key && $0.generation == generation }
+        if cached, let s = bound.first(where: { s in
+            s.tensors.count == tensors.count && zip(s.tensors, tensors).allSatisfy { $0 === $1 }
+        }) {
             site = s.site
         } else {
             site = try function.bind(inputs: inputs, outputs: outputs)
-            if cached { sites[siteKey] = Site(function: key, generation: generation, tensors: tensors, site: site) }
+            if cached {
+                let alternates = step.namedOutputs.contains { persistentNames.contains($0.binding) }
+                sites[siteKey] = [Site(function: key, generation: generation, tensors: tensors, site: site)]
+                    + bound.prefix(alternates ? 1 : 0)
+            }
         }
         let interval = runtime.signposter.beginInterval("predict", id: runtime.signposter.makeSignpostID(), "\(key)")
         let start = Clock.now()
@@ -870,7 +904,7 @@ public final class Session {
             }
             groups[group] = .host(maker: maker, values: values)
         }
-        sites = sites.filter { !keys.contains($0.value.function) }
+        sites = sites.filter { !$0.value.contains { keys.contains($0.function) } }
     }
 }
 

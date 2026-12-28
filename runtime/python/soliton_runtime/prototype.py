@@ -2,13 +2,14 @@
 tokens and parity runs.
 
 - A step program runs in its stages (`stages`), which keep every step after the steps it depends on. A `predict`
-  step calls a package's function on the bindings it names, with one MLState for the states it names, which the
-  package's functions share; a host step runs its op on its attributes as the compiler's interpreter does (the
+  step calls a package's function on the bindings it names, with one MLState for the Core ML states it names, if any,
+  which the package's functions share; a host step runs its op on its attributes as the compiler's interpreter does (the
   vocabulary below, each contract-tested against the interpreter's reference). What the prototype does not implement
   (`repeat`, the `state_blend` pattern, scaled decay, named host bindings) is refused at load.
-- A session holds the persistent states: the KV caches and any state a function takes as an input are host buffers,
-  updated in place by the KV stores; the conv and recurrent states live in the MLStates. It prefills a prompt in
-  chunks of its prefill program, then decodes token by token, never interleaving the two (EXP-0035).
+- A session holds the persistent states as host buffers: the KV caches, updated in place by the KV stores, and the
+  conv and recurrent states, which a function takes as inputs and returns. In a bundle whose functions hold those as
+  Core ML states (one written before states were inputs) they live in the MLStates. It prefills a prompt in chunks of
+  its prefill program, then decodes token by token, never interleaving the two (EXP-0035).
 - Each function wires its own copy of its weights, apart from its package siblings', and on a 24 GB machine the
   27B's two entry points do not fit together, nor its 16 prefill functions beside anything else (EXP-0036). So a step
   program's run first releases every loaded function but the eager ones it calls. A function loads when first called
@@ -535,7 +536,8 @@ class Session:
         return [{**self.persistent, **values} for values in local]
 
     def predict(self, step, bindings):
-        """A `predict` step's outputs by binding: its function run by Core ML, on its package's MLState."""
+        """A `predict` step's outputs by binding: its function run by Core ML, on its package's MLState when it has
+        Core ML states."""
         key = step["function"]
         feed = {n: np.asarray(bindings[b], np.float16) for n, b in step["in"].items()}
         model = self.runtime.model(key)

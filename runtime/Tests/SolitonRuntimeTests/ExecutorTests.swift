@@ -802,6 +802,38 @@ final class Held: @unchecked Sendable {
     }
 }
 
+/// A state its function takes and returns (a bundle's conv and recurrent states) has two tensors that change places at
+/// each call: no value is copied, and a decode loop keeps its two call sites. A call that fails leaves the state as it
+/// was, and a snapshot put back holds whichever of the two is the state's by then.
+@Test func aReturnedStateAlternatesBetweenTwoTensorsAndCallSites() throws {
+    let program = [step(0, op: "predict", function: "pkg.f2", named: [("i0", "s[0]")],
+                        out: [("o0", "s[0]"), ("o1", "y")])]
+    let (runtime, _) = mixingRuntime(program)
+    let session = try runtime.session()
+    var want = 0, tensors: [ObjectIdentifier] = []
+    func next() throws {
+        want = mixed(2, [want])
+        let out = try session.run("p", [[:]], keep: true)[0]
+        #expect(Int(out["s[0]"]!.ints()[0]) == want && Int(out["y"]!.ints()[0]) == want + 1)
+        tensors.append(ObjectIdentifier(session.persistent["s[0]"]!))
+    }
+    for _ in 0..<6 { try next() }
+    #expect(tensors[0] != tensors[1] && Set(tensors).count == 2)
+    #expect((2..<6).allSatisfy { tensors[$0] == tensors[$0 - 2] })
+    let function = runtime.host.loaded["pkg.f2"] as! FakeFunction
+    #expect(function.binds == 2 && function.calls == 6)
+    function.fails = true
+    #expect(throws: SolitonError.self) { try session.run("p", [[:]], keep: true) }
+    #expect(Int(session.persistent["s[0]"]!.ints()[0]) == want)
+    let snapshot = StateSnapshot(), kept = want
+    try session.snapshot(into: snapshot)
+    try next()                                               // the state is now the other tensor
+    try session.restore(snapshot)
+    want = kept
+    for _ in 0..<3 { try next() }
+    #expect(function.binds == 2 && Set(tensors).count == 2)
+}
+
 /// A call that fails after handing its caches to the device still counts them in the session's stats.
 @Test func aFailedCallCountsTheCachesItHandedOver() throws {
     let program = [step(0, op: "predict", function: "pkg.f2", named: [("i0", "tokens")], out: [("o0", "y")])]

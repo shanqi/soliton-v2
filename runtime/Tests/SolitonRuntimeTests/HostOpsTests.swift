@@ -224,6 +224,36 @@ func digest(_ tensors: [Tensor]) -> String {
     #expect(plain.isLockedForHost && !plain.isSurface)
 }
 
+/// A state a call took and returned stays with the device, unlocked: a snapshot, a restore and a reset each take it
+/// back before they touch its memory, and so does a host step that reads it.
+@Test func aStateLeftWithTheDeviceIsTakenBackBeforeTheHostTouchesIt() throws {
+    let states = [StateSpec(kind: "conv", layers: [0], shapePerLayer: [1, 8, 1, 64], dtype: "fp16", names: ["conv"],
+                            buckets: [], pattern: nil)]
+    let steps = [step(0, op: "host.mix", inputs: ["conv[0]"], outputs: ["x"])]
+    let runtime = Runtime(bundle: BundleManifest(url: URL(fileURLWithPath: "/nonexistent"), component: "text",
+                                                 states: states, functions: [:], programs: ["p": steps]),
+                          loader: FakeLoader())
+    var seen: [Float16] = []
+    runtime.hostOverride = { _, _, args in
+        seen.append(args[0].halves()[511])
+        return [args[0]]
+    }
+    let session = try runtime.session(), state = try session.value("conv[0]", [:]), snapshot = StateSnapshot()
+    #expect(state.isSurface && state.isCarriedState)
+    state.halves()[511] = 3
+    #expect(state.releaseToDevice())
+    try session.snapshot(into: snapshot)
+    #expect(state.isLockedForHost && snapshot.values["conv[0]"]!.halves()[511] == 3)
+    state.halves()[511] = 5
+    #expect(state.releaseToDevice())
+    _ = try session.run("p", [[:]], keep: true)
+    #expect(state.isLockedForHost && seen == [5] && state.releaseToDevice())
+    try session.restore(snapshot)
+    #expect(state.isLockedForHost && state.halves()[511] == 3 && state.releaseToDevice())
+    try session.reset()
+    #expect(state.isLockedForHost && state.halves()[511] == 0)
+}
+
 /// Host writes to a KV cache that a call left handed to the device lock it again first: the KV store, a session's
 /// reset and a result assigned to the cache.
 @Test(.opensABundle) func hostWritesTakeASurfaceCacheBack() throws {

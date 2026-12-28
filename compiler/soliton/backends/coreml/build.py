@@ -77,7 +77,7 @@ def plan(modules):
     return packages, calls
 
 
-def build(modules, out, bind, precision="fp16", states="mlstate", log=print, calibration=None, fidelity=None):
+def build(modules, out, bind, precision="fp16", states="io", log=print, calibration=None, fidelity=None):
     """Writes the back end's output at `out` (a new directory) for the lowered modules (by key); `bind(module,
     weight ids)` gives those weights' data in the module's encodings (P5.bind), one package's at a time. `calibration`
     records the statistics palettized weights were weighted by (None: none), `fidelity` the lowering's mode and int8

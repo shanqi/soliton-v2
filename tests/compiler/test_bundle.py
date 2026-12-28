@@ -109,8 +109,11 @@ def test_the_manifest_matches_its_schema_and_names_every_function(packaged, lowe
                               *((f"head_0{j}.mlpackage", "head") for j in range(4))}
     assert {f["load"] for (_, name), f in functions.items() if name.startswith("prefill")} == {"on_demand"}
     assert {f["load"] for (_, name), f in functions.items() if not name.startswith("prefill")} == {"eager"}
-    assert [s["name"] for s in functions["sb00.mlpackage", "decode_t128"]["states"]] == \
-        [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent", "recurrent_lo")]     # two-part, the default
+    assert not any(f.get("states") for f in functions.values())            # inputs and outputs, no Core ML state
+    states = [f"{k}_{i}" for i in range(3) for k in ("conv", "recurrent", "recurrent_lo")]     # two-part, the default
+    ports = {k: [p["name"] for p in functions["sb00.mlpackage", "decode_t128"][k]] for k in ("inputs", "outputs")}
+    assert [n for n in ports["inputs"] if n in states] == states
+    assert {f"{n}_next" for n in states} <= set(ports["outputs"])
     kinds = {s["kind"]: s for s in component["states"]}
     assert kinds["kv"]["names"] == ["kv_k", "kv_v"] and kinds["kv"]["shape_per_layer"][-1] == "T"
     assert kinds["kv"]["buckets"] == [128] and kinds["recurrent"]["scale"] == 256
@@ -121,9 +124,17 @@ def test_the_manifest_matches_its_schema_and_names_every_function(packaged, lowe
             made.stat().st_ino
 
 
+def carried(step):
+    """The conv and recurrent states a `predict` step takes, in order, each of which it returns to the same binding."""
+    states = [b for b in step["in"].values() if b.startswith(("conv[", "recurrent"))]
+    assert "states" not in step and set(states) == {b for b in step["out"].values()
+                                                    if b.startswith(("conv[", "recurrent"))}
+    return states
+
+
 def test_step_programs_bind_every_value_before_it_is_read(packaged):
     """Decode ends in the head, its shards' logits merged and sampled; prefill in the stack's KV stores; the segment
-    holds its blocks' Core ML states."""
+    takes its blocks' states and returns each one's next value to the same binding."""
     component = json.loads((packaged / "manifest.json").read_text())["components"][0]
     defined_before_read(component)
     functions = {f"{f['package'].rsplit('/', 1)[1].removesuffix('.mlpackage')}.{f['name']}": f
@@ -136,8 +147,8 @@ def test_step_programs_bind_every_value_before_it_is_read(packaged):
             f = functions[p["function"]]
             assert set(p["in"]) == {i["name"] for i in f["inputs"]}
             assert set(p["out"]) == {o["name"] for o in f["outputs"]}
-        assert predicts[0]["states"] == [f"{k}[{i}]" for i in range(3)                  # two-part, the default
-                                         for k in ("conv", "recurrent", "recurrent_lo")]
+        assert carried(predicts[0]) == [f"{k}[{i}]" for i in range(3)                   # two-part, the default
+                                        for k in ("conv", "recurrent", "recurrent_lo")]
         if program.startswith("decode"):
             assert ops[-2:] == ["host.logits_merge", "host.sample"] and len(predicts) == 5
             assert {p["in"]["hidden"] for p in predicts[1:]} == {"h_out"}
@@ -298,8 +309,8 @@ def test_two_segments_at_two_capacities(tmp_path, capsys):
         segments = [p for p in predicts if p["function"].startswith("sb")]
         assert [p["function"] for p in segments] == [f"sb0{s}.{program}" for s in range(2)], program
         assert segments[1]["in"]["hidden"] == segments[0]["out"]["hidden_out"]
-        assert segments[1]["states"] == [f"{k}[{i}]" for i in (4, 5, 6)                 # two-part, the default
-                                         for k in ("conv", "recurrent", "recurrent_lo")]
+        assert carried(segments[1]) == [f"{k}[{i}]" for i in (4, 5, 6)                  # two-part, the default
+                                        for k in ("conv", "recurrent", "recurrent_lo")]
         stores = [s for s in steps if s["op"] == "host.kv_store"]
         assert {s["out"][0] for s in stores} == {f"kv_{t}[{L}]" for t in "kv" for L in (3, 7)}
         if program.startswith("decode"):
@@ -670,7 +681,7 @@ def test_a_two_part_bundle_records_its_decay_and_both_halves(tmp_path):
     recurrent = next(s for s in component["states"] if s["kind"] == "recurrent")
     assert recurrent["decay"] == "two_part" and recurrent["names"] == ["recurrent", "recurrent_lo"]
     for f in component["functions"]:
-        names = {s["name"] for s in f.get("states", [])}
+        names = {i["name"] for i in f["inputs"]}
         if f["package"].endswith("sb00.mlpackage"):
             assert {f"recurrent_lo_{i}" for i in range(3)} <= names, (f["name"], names)
     assert bundle.verify(out) == []

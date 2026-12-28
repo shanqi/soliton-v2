@@ -1,6 +1,6 @@
-"""P11's device build (fp16, the conv and recurrent states as Core ML states), as the Neural Engine takes it, run by
-Core ML on the CPU only: within fp16's budget of the interpreter's declared rounding, which rounds every value to its
-declared dtype and flushes subnormals, with the states read back after the step; in `exact`, each codes view is one
+"""P11's device build (fp16, the conv and recurrent states inputs and their next values outputs), as the Neural Engine
+takes it, run by Core ML on the CPU only: within fp16's budget of the interpreter's declared rounding, which rounds
+every value to its declared dtype and flushes subnormals, the next states included; in `exact`, each codes view is one
 compressed int4 or int8 kernel, in `lut4-g32` each palettized constant one table lookup, in `int8-pc` (and for an
 int8-pc LM head in a lut4-g32 build) each scaled constant one int8 kernel with a scale per row. Every new graph runs
 here before any Neural Engine run. Nothing runs on the Neural Engine here."""
@@ -52,21 +52,11 @@ def runs_in_fp16_as_declared(traced, entry, mode, int8=(), variant=None):
             assert palettized + (scaled if mode.endswith("-pc") else 0) > 0, name
         if mode == "int8-pc" or int8:
             assert scaled > 0, name
-        held = {s.name for s in model.get_spec().description.state}
-        kinds = {s.name: s.kind for s in module.states}
-        assert held == {n for p, n in zip(f.args, coreml.names(f.args), strict=True)
-                        if p.state is not None and kinds[p.state] in ("conv", "recurrent")}, name
-        state, feed = model.make_state(), {}
-        for p, n in zip(f.args, coreml.names(f.args), strict=True):
-            if n in held:                       # write_state takes float32 and stores the state's fp16
-                state.write_state(n, inputs[p.value].astype(np.float16).astype(np.float32))
-            else:
-                feed[n] = inputs[p.value].astype(np.float16)
-        got = model.predict(feed, state=state)
-        written = {p.state: n for p, n in zip(f.args, coreml.names(f.args), strict=True) if n in held}
+        assert not model.get_spec().description.state, name
+        got = model.predict({n: inputs[p.value].astype(np.float16)
+                             for p, n in zip(f.args, coreml.names(f.args), strict=True)})
         for p, n in zip(f.results, coreml.output_names(f), strict=True):
-            a = want[p.value]
-            out = state.read_state(written[p.state]) if p.state in written else got[n]
+            a, out = want[p.value], got[n]
             assert np.isfinite(out).all(), f"{name} {instance} {n}"
             np.testing.assert_allclose(np.asarray(out, np.float32).reshape(a.shape), a, rtol=0,
                                        atol=BUDGET * float(np.abs(a).max()), err_msg=f"{name} {instance} {n}")
