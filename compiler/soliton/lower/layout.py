@@ -26,7 +26,8 @@ does not know keep their standard values, behind explicit bridges (`ne.transpose
 absorb; a lowered op bridges a standard operand in when its layout is unambiguous (rows, or the form another operand
 gives). The hidden argument and result become `bc1s` ports, as do the other rows the host makes (`embeddings`, token
 rows beside the hidden ones; `layer_embeddings`, a block's own; `position_rows`, a picture's), and the tables it makes
-for a head's dimension, `cos` and `sin`, `bc1s_heads` ports; every other port keeps its layout. The check is fp32
+for a head's dimension, `cos` and `sin`, `bc1s_heads` ports; so do the rows a drafter gives the host to pick a token by
+(`cluster_scores`, `cluster_rows`); every other port keeps its layout. The check is fp32
 tolerance (the norms scale before they square)."""
 import math
 
@@ -41,6 +42,7 @@ BC1S, HEADS = "bc1s", "bc1s_heads"
 MAX_PRESCALE = 64.0          # a norm's input may reach 65504 / 64 = 1023 before its prescale overflows fp16
 ROWS, HEADS_FIRST = "rows", "heads"
 ROW_PORTS = ("hidden", "embeddings", "layer_embeddings", "position_rows")     # rows that the host makes in BC1S
+ROW_RESULTS = ("hidden_out", "cluster_scores", "cluster_rows")                # rows that the host takes in BC1S
 HEAD_PORTS = ("cos", "sin")                                   # and tables (B, S, 1, D) for the values of a head
 BINARY = {"mlx.Add": "ne.add", "mlx.Subtract": "ne.sub", "mlx.Multiply": "ne.mul", "mlx.Divide": "ne.real_div",
           "mlx.Maximum": "ne.maximum", "mlx.Minimum": "ne.minimum", "soliton.residual_add": "ne.add"}
@@ -452,7 +454,7 @@ class Lowering:
                 self.ops.append(op)
         results = []
         for p in f.results:
-            if p.role == "hidden_out" and p.value in self.bc and self.bc[p.value][1] == BC1S:
+            if p.role in ROW_RESULTS and p.value in self.bc and self.bc[p.value][1] == BC1S:
                 results.append(ir.Port(self.bc[p.value][0], p.role, p.state))
             else:
                 self.standard([p.value])

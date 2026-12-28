@@ -129,12 +129,17 @@ def rope_tables(session, args, attrs):
 def make_mask(session, args, attrs):
     """Query i (position offset + i) reads the cache columns before the offset and the real new rows up to i:
     `readonly_io` keys are [T cache columns ; S new rows]. With a `window` W the cache columns are kv_window's,
-    positions offset − W …, and query i also reads no position W or more before its own."""
+    positions offset − W …, and query i also reads no position W or more before its own. One query over a cache that
+    holds its own position too (`state_blend`) reads the T columns up to the offset, or kv_window's that end there."""
     offset, t, s = _int(args[0]), attrs["capacity"], attrs["chunk"]
     length = _int(args[1]) if len(args) > 1 else s
     i = np.arange(s)[None]
-    if attrs["pattern"] != "readonly_io":
-        raise BundleError(f"the prototype runtime builds readonly_io masks, not {attrs['pattern']}")
+    if not _mask_known(attrs):
+        raise BundleError(f"the prototype runtime builds readonly_io masks, not {attrs['pattern']} for {s} rows")
+    if attrs["pattern"] == "state_blend":
+        j = np.arange(t)[:, None]
+        keep = j <= offset if attrs.get("window") is None else j >= t - 1 - offset
+        return [cast(np.where(keep, 0.0, MASKED)[None, :, None, :], attrs.get("dtype", "fp16"))]
     j = np.arange(t + s)[:, None]
     keep = np.where(j < t, j < offset, (j - t <= i) & (j - t < length))
     if attrs.get("window") is not None:
@@ -142,10 +147,17 @@ def make_mask(session, args, attrs):
     return [cast(np.where(keep, 0.0, MASKED)[None, :, None, :], attrs.get("dtype", "fp16"))]
 
 
+def _mask_known(attrs):
+    """Whether the runtime builds the mask: over a cache and the call's new rows, or one row's over a written cache."""
+    return attrs.get("pattern") == "readonly_io" or attrs.get("pattern") == "state_blend" and attrs.get("chunk") == 1
+
+
 def kv_window(session, args, attrs):
-    """The cache columns of positions offset − W … offset − 1, for `window` W; zeros before position 0."""
-    cache, offset, w = args[0], _int(args[1]), attrs["window"]
-    rows = cache[..., max(0, offset - w):offset]
+    """The cache columns of positions offset − W … offset − 1, for `window` W, or with the pattern `state_blend` of
+    offset − W + 1 … offset; zeros before position 0."""
+    cache, w = args[0], attrs["window"]
+    end = _int(args[1]) + (attrs.get("pattern") == "state_blend")
+    rows = cache[..., max(0, end - w):end]
     out = np.zeros((*cache.shape[:3], w), cache.dtype)
     out[..., w - rows.shape[3]:] = rows
     return [out]
@@ -185,6 +197,25 @@ def logits_merge(session, args, attrs):
     return [cast(np.concatenate([np.asarray(a)[0, :, 0, :].T for a in args], axis=-1), attrs.get("dtype", "fp32"))]
 
 
+class ClusterTable(EmbeddingTable):
+    """The table a clustered head scores tokens by, and the token ids of its clusters, one's after another's."""
+
+    def __init__(self, directory):
+        super().__init__(directory)
+        (name,) = json.loads((pathlib.Path(directory) / "embedding.json").read_text())["beside"]
+        self.ordering = self.tensors[name]
+
+
+def cluster_sample(session, args, attrs, table):
+    """The most likely next token (1,) among those of the `top` clusters of the highest scores: the one whose row of
+    the table has the highest product with the row given."""
+    clusters, row = (np.asarray(a, np.float32).reshape(-1) for a in args)
+    held = session.runtime.tables[table]
+    best = np.argsort(-clusters, kind="stable")[:attrs["top"]]
+    tokens = held.ordering.reshape(attrs["clusters"], -1)[best].reshape(-1)
+    return [np.asarray(tokens[np.argmax(held.rows(tokens) @ row)], np.int32).reshape(1)]
+
+
 def sample(session, args, attrs):
     """The next token of each row of logits (S, V): the session's sampler (greedy by default)."""
     return [session.sampler(np.asarray(args[0], np.float32))]
@@ -192,7 +223,8 @@ def sample(session, args, attrs):
 
 HOST = {"host.embedding_lookup": embedding_lookup, "host.rope_tables": rope_tables, "host.make_mask": make_mask,
         "host.kv_window": kv_window, "host.row_mask": row_mask, "host.conv_select": conv_select,
-        "host.kv_store": kv_store, "host.logits_merge": logits_merge, "host.sample": sample}
+        "host.kv_store": kv_store, "host.logits_merge": logits_merge, "host.sample": sample,
+        "host.cluster_sample": cluster_sample}
 
 
 def greedy(logits):
@@ -235,8 +267,11 @@ class Runtime:
         pipeline = next(p for p in self.bundle.manifest["pipelines"] if component in p["components"])
         self.table = EmbeddingTable(self.bundle.inside(pipeline["host"]["embedding"],
                                                        f"pipeline {pipeline.get('name')}"))
+        clustered = {s["table"] for steps in self.component["step_programs"].values() for s in steps
+                     if s["op"] == "host.cluster_sample"}
         self.tables = {t: self.table if t == pipeline["host"]["embedding"] else
-                       EmbeddingTable(self.bundle.inside(t, "a lookup")) for t in tables(self.component)}
+                       (ClusterTable if t in clustered else EmbeddingTable)(self.bundle.inside(t, "a lookup"))
+                       for t in tables(self.component)}
 
     def model(self, key):
         """The function `package.name`, loaded from the package's compiled form beside it."""
@@ -270,9 +305,13 @@ def unsupported(component):
             out.add(f"KV pattern {s.get('pattern')}")
         if s["kind"] == "recurrent" and s.get("decay") not in DECAYS:
             out.add(f"{s.get('decay')} decay")
+    borrowed = {f"{n}[{layer}]" for s in component["states"] if s.get("owner") for n in s["names"] for layer in
+                s["layers"]}
     for steps in component["step_programs"].values():
         for step in steps:
             op, attrs = step["op"], step.get("attrs", {})
+            if _footprint(step)[1] & borrowed:
+                out.add("steps that write another component's states")
             if op == "predict":
                 if step.get("repeat", 1) != 1:
                     out.add("predict steps with repeat")
@@ -282,7 +321,7 @@ def unsupported(component):
             if any(isinstance(step.get(k), dict) for k in ("in", "out")):
                 out.add("named host-step bindings")
             if op == "host.kv_store" and step.get("pattern") != "readonly_io" or \
-                    op == "host.make_mask" and attrs.get("pattern") != "readonly_io":
+                    op == "host.make_mask" and not _mask_known(attrs):
                 out.add(f"{op} pattern {step.get('pattern', attrs.get('pattern'))}")
             if op == "host.kv_store" and not isinstance(step.get("out"), dict) and \
                     _bindings(step.get("out")) not in ([], _bindings(step.get("in"))[:1]):
@@ -377,9 +416,11 @@ def needed(steps, kept):
 
 
 class Session:
-    """One conversation's state on a runtime, at KV capacity `capacity` (the largest bucket by default)."""
+    """One conversation's state on a runtime, at KV capacity `capacity` (the largest bucket by default). A component
+    that reads another one's KV caches (a drafter) has them from `lender`, a session of that component at the same
+    capacity: the same buffers, which the lender's own steps write."""
 
-    def __init__(self, runtime, capacity=None, sampler=greedy):
+    def __init__(self, runtime, capacity=None, sampler=greedy, lender=None):
         self.runtime, self.sampler, self.position = runtime, sampler, 0
         kv = next((s for s in runtime.component["states"] if s["kind"] == "kv"), None)
         self.capacity = capacity or (max(kv["buckets"]) if kv else None)
@@ -390,7 +431,19 @@ class Session:
             shape = [self.capacity if d == "T" else d for d in s["shape_per_layer"]]
             for name in s["names"]:
                 for layer in s["layers"]:
-                    self.persistent[f"{name}[{layer}]"] = np.zeros(shape, np.float16)
+                    self.persistent[f"{name}[{layer}]"] = np.zeros(shape, np.float16) if s.get("owner") is None else \
+                        self._lent(lender, s["owner"], f"{name}[{layer}]", shape)
+
+    @staticmethod
+    def _lent(lender, owner, binding, shape):
+        """The buffer of a state that component `owner` holds, in `lender`."""
+        if lender is None or lender.runtime.component["name"] != owner:
+            raise BundleError(f"{binding} is a state of component {owner}: give the session one of {owner} as lender")
+        buffer = lender.persistent.get(binding)
+        found = None if buffer is None else list(buffer.shape)
+        if found != shape:
+            raise BundleError(f"the lender's {binding} is {found}, not {shape}")
+        return buffer
 
     def state(self, key, bindings):
         """The MLState of the states `bindings` in the function's package, made by the first function to use them:

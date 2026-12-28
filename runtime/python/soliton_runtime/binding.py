@@ -150,7 +150,8 @@ class Bundle:
         ("auto": faster for short prompts, but the route and so the logits depend on what the runtime measured
         before). `driver` is asked for by name: "autoregressive" (the default, one token a `decode`) or "speculative"
         (ABI 2: greedy steps by `speculate`, with the bundle's drafter or, `drafter="caller"`, the caller's drafts, at
-        most `depth` a step, 0 for the runtime's default of 3)."""
+        most `depth` a step, 0 for the runtime's default: 4 with a drafter that reads the text's KV caches, else
+        3)."""
         params = sampling_params
         opts = SessionOpts(ctypes.sizeof(SessionOpts), capacity or 0,
                            ctypes.pointer(params) if params is not None else None, PREFILL[prefill], 0,

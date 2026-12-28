@@ -6,7 +6,7 @@ import Foundation
 enum HostOps {
     static let names: Set<String> = ["host.embedding_lookup", "host.rope_tables", "host.make_mask", "host.kv_window",
                                      "host.row_mask", "host.conv_select", "host.kv_store", "host.logits_merge",
-                                     "host.sample"]
+                                     "host.sample", "host.cluster_sample"]
     /// The additive mask value of host-built masks, as the interpreter's.
     static let masked: Float = -40000
 
@@ -40,7 +40,7 @@ enum HostOps {
             let t = try int(attrs["capacity"], "capacity"), s = try int(attrs["chunk"], "chunk")
             let (keys, overflow) = t.addingReportingOverflow(s)
             guard !overflow else { throw SolitonError.format("a mask of capacity \(t) and chunk \(s)") }
-            return [(dtype, [1, keys, 1, s])]
+            return [(dtype, [1, attrs["pattern"]?.string == "state_blend" ? t : keys, 1, s])]
         case "host.kv_window":
             let cache = try arg(args, 0), w = try int(attrs["window"], "window")
             guard cache.shape.count == 4, w > 0, w <= cache.shape[3] else {
@@ -69,6 +69,8 @@ enum HostOps {
             let logits = try arg(args, 0)
             guard logits.shape.count == 2 else { throw SolitonError.runtime("sample takes logits (S, V)") }
             return [(.int32, [logits.shape[0]])]
+        case "host.cluster_sample":
+            return [(.int32, [1])]
         default:
             throw SolitonError.format("host op \(op) is not one the runtime implements")
         }
@@ -87,6 +89,7 @@ enum HostOps {
         case "host.kv_store": return [try kvStore(args)]
         case "host.logits_merge": logitsMerge(args, outputs[0])
         case "host.sample": try sample(args, outputs[0], env)
+        case "host.cluster_sample": try clusterSample(args, attrs, outputs[0], env)
         default: throw SolitonError.format("host op \(op) is not one the runtime implements")
         }
         return outputs
@@ -217,9 +220,18 @@ enum HostOps {
         }
     }
 
+    /// Whether the runtime builds a mask of these attributes: over a cache and the call's new rows (`readonly_io`), or
+    /// one row's over a cache that holds its position already (`state_blend`).
+    static func masks(_ attrs: [String: JSON]) -> Bool {
+        let pattern = attrs["pattern"]?.string
+        return pattern == "readonly_io" || pattern == "state_blend" && attrs["chunk"]?.int == 1
+    }
+
     /// Query i (at position offset + i) reads the cache columns before the offset and the real new rows up to i:
     /// `readonly_io` keys are [T cache columns ; S new rows]. (1, T + S, 1, S). With a `window` W the cache columns are
-    /// kvWindow's, positions offset − W …, and query i also reads no position W or more before its own.
+    /// kvWindow's, positions offset − W …, and query i also reads no position W or more before its own. One query over a
+    /// cache that holds its own position too (`state_blend`) reads the T columns up to the offset, or kvWindow's that
+    /// end there: (1, T, 1, 1).
     static func makeMask(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor) throws {
         let offset = try arg(args, 0).scalar(), t = try int(attrs["capacity"], "capacity")
         let s = try int(attrs["chunk"], "chunk")
@@ -228,8 +240,13 @@ enum HostOps {
         guard window == nil || window == t else {
             throw SolitonError.format("a mask of window \(window!) over \(t) cache columns")
         }
-        guard attrs["pattern"]?.string == "readonly_io" else {
-            throw SolitonError.format("the runtime builds readonly_io masks, not \(BundleSchema.python(attrs["pattern"]))")
+        guard masks(attrs) else {
+            throw SolitonError.format("the runtime builds readonly_io masks, not \(BundleSchema.python(attrs["pattern"])) "
+                                      + "for \(s) rows")
+        }
+        if attrs["pattern"]?.string == "state_blend" {
+            for j in 0..<t { store(out, j, (window == nil ? j <= offset : j >= t - 1 - offset) ? Float(0) : masked) }
+            return
         }
         for j in 0..<(t + s) {
             for i in 0..<s {
@@ -240,10 +257,12 @@ enum HostOps {
         }
     }
 
-    /// The cache columns (1, C, 1, W) of positions offset − W … offset − 1, for `window` W; zeros before position 0.
+    /// The cache columns (1, C, 1, W) of positions offset − W … offset − 1, for `window` W, or with the pattern
+    /// `state_blend` of offset − W + 1 … offset; zeros before position 0.
     static func kvWindow(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor) throws {
-        let cache = try arg(args, 0), offset = try arg(args, 1).scalar(), t = cache.shape[3], w = out.shape[3]
-        guard offset >= 0, offset <= t else {
+        let cache = try arg(args, 0), t = cache.shape[3], w = out.shape[3]
+        let at = try arg(args, 1).scalar(), offset = at + (attrs["pattern"]?.string == "state_blend" ? 1 : 0)
+        guard at >= 0, offset <= t else {
             throw SolitonError.capacity("the KV cache holds \(t) positions; a window that ends at \(offset) is past it")
         }
         try cache.ensureHostAccess()
@@ -337,5 +356,26 @@ enum HostOps {
         for i in 0..<s {
             out.ints()[i] = try env.sample(UnsafeBufferPointer(rebasing: values[i * v..<(i + 1) * v]))
         }
+    }
+
+    /// The most likely next token (1,) among those of the `top` clusters of the highest scores: the one whose row of the
+    /// table has the highest product with the row given. The better cluster's token wins a tie, then the earlier in its
+    /// cluster; of equal clusters, the first.
+    static func clusterSample(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor, _ env: Environment) throws {
+        guard let table = env.table else { throw SolitonError.runtime("no embedding table") }
+        let scores = try arg(args, 0), row = try arg(args, 1)
+        let clusters = try int(attrs["clusters"], "clusters"), top = try int(attrs["top"], "top")
+        guard scores.count == clusters, row.count == table.width, top > 0, top <= clusters else {
+            throw SolitonError.format("the top \(top) of \(clusters) clusters from scores \(scores.shape) and a row "
+                                      + "\(row.shape) of a table \(table.width) wide")
+        }
+        let values = (0..<clusters).map { scores.float(at: $0) }
+        var best: [Int] = []
+        best.reserveCapacity(top + 1)
+        for c in 0..<clusters where best.count < top || values[c] > values[best[top - 1]] {
+            best.insert(c, at: best.firstIndex { values[$0] < values[c] } ?? best.count)
+            if best.count > top { best.removeLast() }
+        }
+        out.ints()[0] = try table.likeliest(of: best, among: clusters, given: (0..<row.count).map { row.float(at: $0) })
     }
 }

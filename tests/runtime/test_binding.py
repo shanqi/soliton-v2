@@ -13,6 +13,7 @@ from swift_fixtures import drawn
 from test_prototype import (  # noqa: F401 - fixtures
     PICTURE_SIZES,
     PROMPT,
+    borrowing,
     drafted,
     gemma4,
     picture_prompt,
@@ -386,13 +387,15 @@ def test_verifying_a_bundle_holds_a_chunk_at_a_time_not_the_bundle(lib, tiny, tm
 
 # ------------------------------------------------------------------------------- the speculative driver (ABI 2)
 
-def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(lib, speculating):  # noqa: F811
-    """With the bundle's MTP drafter, with plain decode's own continuation as the caller's drafts, and with none: each
-    step emits the drafts the verifier accepted and its token after them, each the argmax of the logits row it was
-    chosen from; the bundle's drafter drafts nothing beside a prompt's last token (ADR-047), and the caller's drafts
-    go beside it; offered plain decode's own continuation, every step that does not part from it accepts every draft;
-    the stats count them; a reset, or a second session, repeats the stream bit for bit."""
-    path, _ = speculating
+@pytest.mark.parametrize("family", ["speculating", "borrowing"])
+def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(lib, request, family):
+    """With the bundle's drafter (an MTP head, or one that reads the text's KV caches), with plain decode's own
+    continuation as the caller's drafts, and with none: each step emits the drafts the verifier accepted and its token
+    after them, each the argmax of the logits row it was chosen from; the bundle's drafter drafts nothing beside a
+    prompt's last token (ADR-047), and the caller's drafts go beside it; offered plain decode's own continuation,
+    every step that does not part from it accepts every draft; the stats count them; a reset, or a second session,
+    repeats the stream bit for bit."""
+    path = request.getfixturevalue(family)[0]
     with binding.open(path, units="cpu_only") as bundle:
         with bundle.session() as session:
             plain, _ = session.generate(PROMPT, 40)
@@ -425,6 +428,21 @@ def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(
                 assert runs[0][0] == runs[1][0] and same(runs[0][1], runs[1][1])
             with bundle.session(driver="speculative", drafter=drafter) as other:
                 assert other.generate(PROMPT, 24, drafts=drafts)[0] == runs[0][0][:24]
+
+
+def test_a_drafter_that_reads_the_texts_caches_drafts_four_a_step(lib, borrowing):  # noqa: F811
+    """Four drafts unless the caller asks for another number, counted over a stream that rejects some; with nothing but
+    KV caches to roll back, no snapshot is taken and no row replayed."""
+    with binding.open(borrowing[0], units="cpu_only") as bundle:
+        for depth, most in ((0, 4), (2, 2), (7, 7)):
+            with bundle.session(driver="speculative", depth=depth) as session:
+                session.prefill(PROMPT[:-1])
+                token = session.speculate(PROMPT[-1])[-1]
+                for step in range(1, 6):
+                    token = session.speculate(token)[-1]
+                    assert session.stats()["drafted_tokens"] == step * most
+                stats = session.stats()
+                assert stats["snapshots"] == stats["restores"] == stats["replayed_rows"] == 0
 
 
 def test_generate_without_logits_copies_none_out(lib, speculating, monkeypatch):  # noqa: F811

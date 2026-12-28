@@ -1,4 +1,12 @@
 {
+  "cluster-head-without-clusters.json": {
+    "path": "/components/1/cluster_head/clusters",
+    "keyword": "minimum"
+  },
+  "cluster-head-without-ordering.json": {
+    "path": "/components/1/cluster_head",
+    "keyword": "required"
+  },
   "component-source-alone.json": {
     "path": "/components/1",
     "keyword": "dependentRequired"
@@ -22,6 +30,10 @@
   "placeholder-without-token.json": {
     "path": "/host_tables/0/placeholders/0",
     "keyword": "required"
+  },
+  "state-owner-not-a-name.json": {
+    "path": "/components/1/states/0/owner",
+    "keyword": "pattern"
   },
   "state-window-not-positive.json": {
     "path": "/components/0/states/0/window",

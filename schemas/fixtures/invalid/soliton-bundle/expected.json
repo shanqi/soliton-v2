@@ -3,6 +3,18 @@
     "path": "/content_hash",
     "keyword": "pattern"
   },
+  "cluster-step-with-one-input.json": {
+    "path": "/components/1/step_programs/draft_t64/8/in",
+    "keyword": "minItems"
+  },
+  "cluster-step-without-its-table.json": {
+    "path": "/components/1/step_programs/draft_t64/8",
+    "keyword": "required"
+  },
+  "cluster-step-without-top.json": {
+    "path": "/components/1/step_programs/draft_t64/8/attrs",
+    "keyword": "required"
+  },
   "degraded-without-reasons.json": {
     "path": "",
     "keyword": "required"
@@ -29,6 +41,10 @@
   },
   "shared-display-name.json": {
     "path": "/components/0/functions/0/display_name",
+    "keyword": "pattern"
+  },
+  "state-owner-not-a-name.json": {
+    "path": "/components/1/states/0/owner",
     "keyword": "pattern"
   },
   "unknown-driver.json": {

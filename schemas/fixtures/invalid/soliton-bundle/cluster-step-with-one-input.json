@@ -1,0 +1,827 @@
+{
+  "format": "soliton-bundle",
+  "format_version": 1,
+  "status": "converted",
+  "model": {
+    "family": "gemma4",
+    "source": "tests/fixtures/gemma4-tiny-4bit",
+    "revision": "1b2c3d4e5f60718293a4b5c6d7e8f90123456789"
+  },
+  "backend": {
+    "kind": "coreml",
+    "min_os": {
+      "macOS": "27.0.1"
+    }
+  },
+  "fidelity": {
+    "mode": "mixed",
+    "encodings": "reports/weights.json"
+  },
+  "footprint": {
+    "weights_bytes": 6004032,
+    "host_bytes": 667648,
+    "state_bytes_per_token": 2048,
+    "fixed_state_bytes": 0
+  },
+  "components": [
+    {
+      "name": "text",
+      "kind": "decoder",
+      "compute_policy": "ne",
+      "dims": {
+        "hidden": 256,
+        "layers": 12,
+        "vocab": 1024,
+        "intermediate": 512,
+        "attention_heads": 4,
+        "kv_heads": 1,
+        "head_dim": 64,
+        "full_head_dim": 128,
+        "layer_input": 64,
+        "sliding_window": 12,
+        "kv_layers": 6
+      },
+      "states": [
+        {
+          "kind": "kv",
+          "layers": [
+            0,
+            1,
+            3,
+            4
+          ],
+          "shape_per_layer": [
+            1,
+            64,
+            1,
+            "T"
+          ],
+          "dtype": "fp16",
+          "names": [
+            "kv_k",
+            "kv_v"
+          ],
+          "buckets": [
+            64
+          ],
+          "pattern": "readonly_io"
+        },
+        {
+          "kind": "kv",
+          "layers": [
+            2,
+            5
+          ],
+          "shape_per_layer": [
+            1,
+            128,
+            1,
+            "T"
+          ],
+          "dtype": "fp16",
+          "names": [
+            "kv_k",
+            "kv_v"
+          ],
+          "buckets": [
+            64
+          ],
+          "pattern": "readonly_io"
+        }
+      ],
+      "functions": [
+        {
+          "package": "components/text/head_00.mlpackage",
+          "name": "head_s8",
+          "template": "head_shard_0",
+          "display_name": "soliton-cc8a354e-text-head_00-head_s8",
+          "load": "eager",
+          "inputs": [
+            {
+              "name": "hidden",
+              "shape": [
+                1,
+                256,
+                1,
+                8
+              ],
+              "dtype": "fp16",
+              "role": "hidden"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "logits",
+              "shape": [
+                1,
+                256,
+                1,
+                8
+              ],
+              "dtype": "fp16",
+              "role": "logits"
+            }
+          ],
+          "planned_residency": {
+            "neural_engine": 1.0
+          }
+        }
+      ],
+      "step_programs": {
+        "verify_t64": [
+          {
+            "op": "host.logits_merge",
+            "in": [
+              "verify_t64.head:shard0.2",
+              "verify_t64.head:shard1.3",
+              "verify_t64.head:shard2.4",
+              "verify_t64.head:shard3.5"
+            ],
+            "out": [
+              "logits"
+            ],
+            "attrs": {}
+          },
+          {
+            "op": "host.sample",
+            "in": "logits",
+            "out": "next_token"
+          }
+        ]
+      }
+    },
+    {
+      "name": "assistant",
+      "kind": "draft",
+      "compute_policy": "ne",
+      "dims": {
+        "hidden": 128,
+        "layers": 4,
+        "vocab": 1024,
+        "intermediate": 256,
+        "attention_heads": 4,
+        "kv_heads": 1,
+        "head_dim": 64,
+        "backbone": 256
+      },
+      "states": [
+        {
+          "kind": "kv",
+          "layers": [
+            4
+          ],
+          "shape_per_layer": [
+            1,
+            64,
+            1,
+            "T"
+          ],
+          "dtype": "fp16",
+          "names": [
+            "kv_k",
+            "kv_v"
+          ],
+          "owner": "text",
+          "buckets": [
+            64
+          ],
+          "pattern": "readonly_io"
+        },
+        {
+          "kind": "kv",
+          "layers": [
+            5
+          ],
+          "shape_per_layer": [
+            1,
+            128,
+            1,
+            "T"
+          ],
+          "dtype": "fp16",
+          "names": [
+            "kv_k",
+            "kv_v"
+          ],
+          "owner": "text",
+          "buckets": [
+            64
+          ],
+          "pattern": "readonly_io"
+        }
+      ],
+      "functions": [
+        {
+          "package": "components/assistant/assistant_sb00.mlpackage",
+          "name": "draft_t64",
+          "template": "segment",
+          "display_name": "soliton-b2f7a762-assistant-assistant_sb00-draft_t64",
+          "load": "eager",
+          "inputs": [
+            {
+              "name": "embeddings",
+              "shape": [
+                1,
+                256,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "embeddings"
+            },
+            {
+              "name": "hidden",
+              "shape": [
+                1,
+                256,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "hidden"
+            },
+            {
+              "name": "kv_k_5",
+              "shape": [
+                1,
+                128,
+                1,
+                64
+              ],
+              "dtype": "fp16",
+              "role": "kv_k_full"
+            },
+            {
+              "name": "kv_v_5",
+              "shape": [
+                1,
+                128,
+                1,
+                64
+              ],
+              "dtype": "fp16",
+              "role": "kv_v_full"
+            },
+            {
+              "name": "cos",
+              "shape": [
+                1,
+                1,
+                64,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "cos"
+            },
+            {
+              "name": "sin",
+              "shape": [
+                1,
+                1,
+                64,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "sin"
+            },
+            {
+              "name": "mask",
+              "shape": [
+                1,
+                12,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "mask"
+            },
+            {
+              "name": "kv_window",
+              "shape": [
+                1,
+                64,
+                1,
+                12
+              ],
+              "dtype": "fp16",
+              "role": "kv_window"
+            },
+            {
+              "name": "kv_window_1",
+              "shape": [
+                1,
+                64,
+                1,
+                12
+              ],
+              "dtype": "fp16",
+              "role": "kv_window_1"
+            },
+            {
+              "name": "cos_1",
+              "shape": [
+                1,
+                1,
+                128,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "cos_1"
+            },
+            {
+              "name": "sin_1",
+              "shape": [
+                1,
+                1,
+                128,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "sin_1"
+            },
+            {
+              "name": "mask_1",
+              "shape": [
+                1,
+                64,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "mask_1"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "hidden_out",
+              "shape": [
+                1,
+                256,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "hidden_out"
+            },
+            {
+              "name": "cluster_scores",
+              "shape": [
+                1,
+                32,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "cluster_scores"
+            },
+            {
+              "name": "cluster_rows",
+              "shape": [
+                1,
+                128,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "cluster_rows"
+            }
+          ],
+          "planned_residency": {
+            "neural_engine": 1.0
+          }
+        },
+        {
+          "package": "components/assistant/assistant_sb00.mlpackage",
+          "name": "extend_t64",
+          "template": "segment",
+          "display_name": "soliton-b2f7a762-assistant-assistant_sb00-extend_t64",
+          "load": "eager",
+          "inputs": [
+            {
+              "name": "embeddings",
+              "shape": [
+                1,
+                256,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "embeddings"
+            },
+            {
+              "name": "hidden",
+              "shape": [
+                1,
+                256,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "hidden"
+            },
+            {
+              "name": "kv_k_5",
+              "shape": [
+                1,
+                128,
+                1,
+                64
+              ],
+              "dtype": "fp16",
+              "role": "kv_k_full"
+            },
+            {
+              "name": "kv_v_5",
+              "shape": [
+                1,
+                128,
+                1,
+                64
+              ],
+              "dtype": "fp16",
+              "role": "kv_v_full"
+            },
+            {
+              "name": "cos",
+              "shape": [
+                1,
+                1,
+                64,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "cos"
+            },
+            {
+              "name": "sin",
+              "shape": [
+                1,
+                1,
+                64,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "sin"
+            },
+            {
+              "name": "mask",
+              "shape": [
+                1,
+                12,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "mask"
+            },
+            {
+              "name": "kv_window",
+              "shape": [
+                1,
+                64,
+                1,
+                12
+              ],
+              "dtype": "fp16",
+              "role": "kv_window"
+            },
+            {
+              "name": "kv_window_1",
+              "shape": [
+                1,
+                64,
+                1,
+                12
+              ],
+              "dtype": "fp16",
+              "role": "kv_window_1"
+            },
+            {
+              "name": "cos_1",
+              "shape": [
+                1,
+                1,
+                128,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "cos_1"
+            },
+            {
+              "name": "sin_1",
+              "shape": [
+                1,
+                1,
+                128,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "sin_1"
+            },
+            {
+              "name": "mask_1",
+              "shape": [
+                1,
+                64,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "mask_1"
+            }
+          ],
+          "outputs": [
+            {
+              "name": "hidden_out",
+              "shape": [
+                1,
+                256,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "hidden_out"
+            },
+            {
+              "name": "cluster_scores",
+              "shape": [
+                1,
+                32,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "cluster_scores"
+            },
+            {
+              "name": "cluster_rows",
+              "shape": [
+                1,
+                128,
+                1,
+                1
+              ],
+              "dtype": "fp16",
+              "role": "cluster_rows"
+            }
+          ],
+          "planned_residency": {
+            "neural_engine": 1.0
+          }
+        }
+      ],
+      "step_programs": {
+        "draft_t64": [
+          {
+            "op": "host.embedding_lookup",
+            "in": "tokens",
+            "out": "e",
+            "attrs": {
+              "table": "host/embedding",
+              "format": {
+                "kind": "affine",
+                "bits": 4,
+                "group_size": 64
+              },
+              "shape": [
+                1,
+                256,
+                1,
+                1
+              ],
+              "layout": "bc1s",
+              "dtype": "fp16"
+            }
+          },
+          {
+            "op": "host.rope_tables",
+            "partial_dims": 64,
+            "in": [
+              "position"
+            ],
+            "out": [
+              "draft_t64:op10:rope.cos.8",
+              "draft_t64:op10:rope.sin.9"
+            ],
+            "attrs": {
+              "dims": 64,
+              "base": 10000.0,
+              "scale": 1.0,
+              "chunk": 1,
+              "dtype": "fp16"
+            }
+          },
+          {
+            "op": "host.kv_window",
+            "in": [
+              "kv_k[4]",
+              "position"
+            ],
+            "out": [
+              "draft_t64:op12.p7.3.10"
+            ],
+            "attrs": {
+              "window": 12,
+              "pattern": "state_blend"
+            }
+          },
+          {
+            "op": "host.kv_window",
+            "in": [
+              "kv_v[4]",
+              "position"
+            ],
+            "out": [
+              "draft_t64:op12.p7.4.11"
+            ],
+            "attrs": {
+              "window": 12,
+              "pattern": "state_blend"
+            }
+          },
+          {
+            "op": "host.make_mask",
+            "kind": "decode",
+            "in": [
+              "position"
+            ],
+            "out": [
+              "draft_t64:op12.p7.5.12"
+            ],
+            "attrs": {
+              "capacity": 12,
+              "chunk": 1,
+              "pattern": "state_blend",
+              "dtype": "fp16",
+              "window": 12
+            }
+          },
+          {
+            "op": "host.rope_tables",
+            "partial_dims": 128,
+            "in": [
+              "position"
+            ],
+            "out": [
+              "draft_t64:op103:rope.cos.13",
+              "draft_t64:op103:rope.sin.14"
+            ],
+            "attrs": {
+              "dims": 128,
+              "inverse_frequencies": [
+                1.0,
+                0.8058422207832336,
+                0.6493816375732422,
+                0.5232991576194763,
+                0.4216965138912201,
+                0.3398208022117615,
+                0.2738419771194458,
+                0.22067339718341827,
+                0.17782793939113617,
+                0.14330126345157623,
+                0.11547818779945374,
+                0.09305720031261444,
+                0.07498941570520401,
+                0.060429636389017105,
+                0.04869674891233444,
+                0.03924189880490303,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              "scale": 1.0,
+              "chunk": 1,
+              "dtype": "fp16"
+            }
+          },
+          {
+            "op": "host.make_mask",
+            "kind": "decode",
+            "in": [
+              "position"
+            ],
+            "out": [
+              "draft_t64:op105.p7.62.15"
+            ],
+            "attrs": {
+              "capacity": 64,
+              "chunk": 1,
+              "pattern": "state_blend",
+              "dtype": "fp16"
+            }
+          },
+          {
+            "op": "predict",
+            "function": "assistant_sb00.draft_t64",
+            "in": {
+              "embeddings": "e",
+              "hidden": "h",
+              "kv_k_5": "kv_k[5]",
+              "kv_v_5": "kv_v[5]",
+              "cos": "draft_t64:op10:rope.cos.8",
+              "sin": "draft_t64:op10:rope.sin.9",
+              "mask": "draft_t64:op12.p7.5.12",
+              "kv_window": "draft_t64:op12.p7.3.10",
+              "kv_window_1": "draft_t64:op12.p7.4.11",
+              "cos_1": "draft_t64:op103:rope.cos.13",
+              "sin_1": "draft_t64:op103:rope.sin.14",
+              "mask_1": "draft_t64:op105.p7.62.15"
+            },
+            "out": {
+              "hidden_out": "h_out",
+              "cluster_scores": "cluster_scores_0",
+              "cluster_rows": "cluster_rows_0"
+            }
+          },
+          {
+            "op": "host.cluster_sample",
+            "table": "host/assistant_clusters",
+            "in": [
+              "cluster_scores_0"
+            ],
+            "out": "next_token",
+            "attrs": {
+              "clusters": 32,
+              "top": 4,
+              "format": {
+                "kind": "affine",
+                "bits": 4,
+                "group_size": 64
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "pipelines": [
+    {
+      "name": "chat",
+      "driver": "autoregressive",
+      "components": [
+        "text"
+      ],
+      "host": {
+        "embedding": "host/embedding"
+      }
+    },
+    {
+      "name": "speculative",
+      "driver": "speculative",
+      "components": [
+        "text",
+        "assistant"
+      ],
+      "host": {
+        "embedding": "host/embedding"
+      }
+    }
+  ],
+  "eos_token_ids": [],
+  "content_hash": "sha256:b59db912ab0610c9f2ff55da86eac3d3d087c36b29acbebc89173dcd61fcab39"
+}

@@ -17,9 +17,11 @@ from swift_fixtures import drawn
 
 from soliton import bundle, cli, interp, ir
 from soliton.lower import weights as P5
-from soliton.models.gemma4 import vision
+from soliton.models.gemma4 import FAMILY as GEMMA4
+from soliton.models.gemma4 import assistant, vision
 from soliton.models.gemma4.tests import configs as gemma4_configs
 from soliton.models.qwen3_5.tests.configs import write_tiny, write_tiny_drafter
+from soliton.trace.stage import loaded
 from soliton_runtime import prototype
 from soliton_runtime.bundle import BundleError
 
@@ -48,11 +50,13 @@ def tokenizer_files():
     return {"tokenizer.json": tokenizer.to_str(), "tokenizer_config.json": json.dumps(config)}
 
 
-def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", write=None, pictures=False, **text):
+def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", write=None, pictures=False,
+             assistant=False, **text):
     """The tiny checkpoint (`write`'s, or write_tiny's, its text config changed by `text`) packaged as a bundle at KV
     capacity `capacity`, with verify (S = 8), its `states` variant and the head at eight rows when `verify`, with its
     MTP drafter as the `mtp` component (its prefill, extend, draft and bare head) when `drafter`, its own picture
-    encoder as the `vision` component (for 72 patches) when `pictures`, its DeltaNet states decaying as `decay` says
+    encoder as the `vision` component (for 72 patches) when `pictures`, the tiny gemma4 drafter as the `assistant`
+    component when `assistant`, its DeltaNet states decaying as `decay` says
     (ADR-052), its functions planned on the CPU (so degraded): the bundle, its workspace and the checkpoint."""
     (root / "tiny").mkdir()
     checkpoint = (write or write_tiny)(root / "tiny", mx.bfloat16, **text)
@@ -62,12 +66,17 @@ def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", wri
     if drafter:
         (root / "drafter").mkdir()
         write_tiny_drafter(root / "drafter", dtype=mx.bfloat16)
+    if assistant:
+        (root / "drafter").mkdir()
+        gemma4_configs.write_assistant(root / "drafter", mx.float16)
     assert run("author", checkpoint, "-w", work, *(("--component", f"mtp={root / 'drafter'}") if drafter else ()),
-               *(("--component", f"vision={checkpoint}") if pictures else ())) == 0
+               *(("--component", f"vision={checkpoint}") if pictures else ()),
+               *(("--component", f"assistant={root / 'drafter'}") if assistant else ())) == 0
     shapes = [f"decode=1,{capacity}", f"prefill=64,{capacity}", "head=1",
               *((f"verify=8,{capacity}", "head=8") if verify else ()), *(("vision.encode=72",) if pictures else ()),
               *((f"mtp.prefill=64,{capacity}", f"mtp.extend=8,{capacity}", f"mtp.draft=1,{capacity}", "mtp.head=1",
-                 "mtp.head=8") if drafter else ())]
+                 "mtp.head=8") if drafter else ()),
+              *((f"assistant.extend=1,{capacity}", f"assistant.draft=1,{capacity}") if assistant else ())]
     assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s))) == 0
     assert run("lower", work, *(("--verify-states",) if verify else ()), "--decay", decay) == 0     # named: ADR-053
     coreml = work / "lowered" / "coreml"
@@ -137,6 +146,13 @@ def speculating(tmp_path_factory):
     a `speculative` pipeline names the text and the drafter (ABI 2, ADR-048). The bundle and its workspace."""
     path, work, _ = packaged(tmp_path_factory.mktemp("speculating"), verify=True, drafter=True)
     return path, work
+
+
+@pytest.fixture(scope="module")
+def borrowing(tmp_path_factory):
+    """The tiny gemma4 checkpoint packaged with verify, the head at eight rows and its drafter, which reads the text's
+    KV caches and has none: a `speculative` pipeline names both. The bundle, its workspace and the checkpoint."""
+    return packaged(tmp_path_factory.mktemp("borrowing"), verify=True, assistant=True, write=gemma4_configs.write_tiny)
 
 
 @pytest.fixture(scope="module")
@@ -900,6 +916,67 @@ def test_a_bundle_with_a_drafter_runs_its_text_as_before(tiny, drafted):
     tokens, logits = run_bundle(drafted[0])
     assert tokens == want_tokens
     assert all(np.array_equal(a, b) for a, b in zip(logits, want_logits, strict=True))
+
+
+def test_a_drafter_reads_the_texts_caches_and_drafts_as_mlx_does(borrowing):
+    """The drafter's session on the text's caches as they fill, on Core ML's CPU in fp16: from the hidden row of the
+    text's last row, its first guess, and from its own, two more, each at that row's position. Its rows are MLX's over
+    the same caches within fp16's error, its token the one of its clusters' that its own scores and row pick, and it
+    writes none of the caches."""
+    path, _, checkpoint = borrowing
+    text = prototype.Session(prototype.Runtime(path, "cpu_only"))
+    drafts = prototype.Session(prototype.Runtime(path, "cpu_only", component="assistant"), lender=text)
+    assert drafts.persistent and all(drafts.persistent[b] is text.persistent[b] for b in drafts.persistent)
+    model = assistant.load_model(checkpoint.parent / "drafter", loaded(checkpoint, GEMMA4))
+    ours, main = model.assistant, model.language_model.model
+    with mx.stream(mx.cpu):
+        table = np.array(main.embed_tokens(mx.arange(VOCAB)).astype(mx.float32))
+        ours.set_dtype(mx.float32)
+        main.norm.set_dtype(mx.float32)
+        text.prefill(PROMPT[:9])
+        for position in range(9, 16):                                     # past the window of 12
+            step = {"tokens": np.array([PROMPT[position]], np.int32), "position": np.array(position, np.int32)}
+            hidden = text.run("decode_t128", step)["h_out"]
+            text.position += 1
+            before = {b: x.copy() for b, x in drafts.persistent.items()}
+            kv = {kind: tuple(mx.array(before[f"kv_{r}[{b}]"][:, :, 0].transpose(0, 2, 1)[:, None], mx.float32)
+                              for r in "kv") for kind, b in (("sliding_attention", 4), ("full_attention", 5))}
+            read = {k: (np.arange(128) <= position) & (np.arange(128) > position - w)
+                    for k, w in (("sliding_attention", 12), ("full_attention", 128))}
+            masks = {k: mx.array(np.where(x, 0, -np.inf).astype(np.float32))[None, None, None] for k, x in read.items()}
+            token, h = PROMPT[position + 1], main.norm(mx.array(hidden[0, :, 0].T[None], mx.float32))
+            for program in ("extend_t128", "draft_t128", "draft_t128"):
+                out = drafts.run(program, {**step, "tokens": np.array([token], np.int32), "h": hidden})
+                want = ours(mx.array(table[token])[None, None] * main.embed_scale, h, kv, masks, mx.array(position))
+                for b, w in zip(("h_out", "cluster_scores_0", "cluster_rows_0"), want, strict=True):
+                    w = np.array(w).reshape(-1)
+                    assert np.abs(out[b].reshape(-1) - w).max() <= 5e-2 * np.abs(w).max(), (position, program, b)
+                picked = prototype.cluster_sample(drafts, [out["cluster_scores_0"], out["cluster_rows_0"]],
+                                                  {"clusters": 32, "top": 4}, "host/assistant_clusters")
+                assert out["next_token"].tolist() == picked[0].tolist()
+                token, hidden = int(out["next_token"][0]), out["h_out"]
+                h = mx.array(hidden[0, :, 0].T[None], mx.float32)
+            assert all(np.array_equal(before[b], x) for b, x in drafts.persistent.items())
+
+
+def test_a_component_that_reads_anothers_caches_needs_a_session_of_its(borrowing, tmp_path):
+    path, _, _ = borrowing
+    runtime = prototype.Runtime(path, "cpu_only", component="assistant")
+    text = prototype.Session(prototype.Runtime(path, "cpu_only"))
+    for lender in (None, prototype.Session(runtime, lender=text)):
+        with pytest.raises(BundleError, match="is a state of component text"):
+            prototype.Session(runtime, lender=lender)
+
+    def writes(component):
+        component["step_programs"]["draft_t128"].append({"op": "host.kv_store", "pattern": "readonly_io", "in": [
+            "kv_k[4]", "h_out", "position"], "attrs": {}})
+    copy = tmp_path / "writes.soliton"
+    shutil.copytree(path, copy)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    writes(next(c for c in manifest["components"] if c["name"] == "assistant"))
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(BundleError, match="steps that write another component's states"):
+        prototype.Runtime(copy, "cpu_only", component="assistant")
 
 
 def test_a_two_part_bundle_gives_mlxs_logits_when_the_interpreter_runs_each_call(two_part):

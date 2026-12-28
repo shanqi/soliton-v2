@@ -215,6 +215,79 @@ func speculativeRuntime(capacity: Int = 64, prefill: Bool = true, drafterPrefill
     return (runtime, loader)
 }
 
+/// A fake bundle at KV capacity `capacity` whose drafter reads the target's KV cache and holds none: a target with a KV
+/// cache and no other state, whose column q holds the recurrence's state after the token at q, so that a call that
+/// read a rejected row's column, or that began past the last row, would change the stream; and a drafter whose programs,
+/// at the position of the target's last row, check that the cache's column there and the hidden row handed over are both
+/// that row's, then compute the target's next state and token, or, with `wrongDrafts`, another token from the second
+/// draft on.
+func cacheDraftingRuntime(capacity: Int = 64, wrongDrafts: Bool = false, owner: String = "text") -> (Runtime, RowLoader) {
+    let t = "_t\(capacity)", kvPort = TensorPort(name: "kv", shape: [1, capacity], dtype: "fp16")
+    var kv = StateSpec(kind: "kv", layers: [0], shapePerLayer: [1, nil], dtype: "fp16", names: ["kv"],
+                       buckets: [capacity], pattern: "readonly_io")
+    var functions: [String: FunctionSpec] = [:], programs: [String: [Step]] = [:], bodies: [String: RowFunction.Body] = [:]
+    func add(_ key: String, _ entry: String, rows: Int, _ inputs: [String], _ body: @escaping RowFunction.Body, new: Bool)
+        -> (FunctionSpec, [Step]) {
+        let plain = spec(key, load: .eager, rows: rows, state: false, inputs: inputs)
+        let f = FunctionSpec(key: key, package: plain.package, name: plain.name, displayName: nil, load: .eager,
+                             inputs: plain.inputs + [kvPort],
+                             outputs: plain.outputs + (new ? [TensorPort(name: "new", shape: [1, rows], dtype: "fp16")] : []),
+                             states: [], plannedResidency: [:])
+        let named = inputs.map { ($0, $0 == "hidden" ? "h" : $0) } + [("tokens", "tokens"), ("kv", "kv[0]")]
+        let out = [("hidden_out", "h_out"), ("next", "next_token"), ("logits", "logits")] + (new ? [("new", "new")] : [])
+        var steps = [step(0, op: "predict", function: key, named: named, out: out, states: [],
+                          attrs: ["shape": .array([.number("1"), .number("2"), .number("1"), .number("\(rows)")])])]
+        if new {
+            steps.append(Step(index: 1, op: "host.kv_store", function: nil, namedInputs: [], namedOutputs: [],
+                              inputs: ["kv[0]", "new", "position"] + (inputs.contains("lengths") ? ["lengths"] : []),
+                              outputs: [], namesOutputs: false, states: [], attrs: [:], pattern: "readonly_io",
+                              repeatCount: 1))
+        }
+        bodies[key] = body
+        return (f, steps)
+    }
+    for (entry, s) in ["verify": 8, "prefill": 4, "decode": 1] {
+        let inputs = entry == "decode" ? ["position"] : ["lengths", "position"]
+        (functions["sb00.\(entry)\(t)"], programs["\(entry)\(t)"]) = add("sb00.\(entry)\(t)", entry, rows: s, inputs, {
+            inputs, _, outputs, rows in
+            let at = Int(inputs["position"]!.ints()[0]), tokens = inputs["tokens"]!, width = tokens.count
+            var s = at == 0 ? 0 : Int(inputs["kv"]!.float(at: at - 1))
+            for i in 0..<rows {
+                s = mix(s, tokens.ints()[i])
+                outputs["next"]!.ints()[i] = Int32(s % vocab)
+                for v in 0..<vocab { outputs["logits"]!.floats()[i * vocab + v] = v == s % vocab ? 1 : 0 }
+                HostOps.store(outputs["new"]!, i, Float(s))
+                HostOps.store(outputs["hidden_out"]!, i, Float(s))
+                HostOps.store(outputs["hidden_out"]!, width + i, Float(at + i))
+            }
+        }, new: true)
+    }
+    var draftFunctions: [String: FunctionSpec] = [:], draftPrograms: [String: [Step]] = [:]
+    for entry in ["extend", "draft"] {
+        let key = "drafter_sb00.\(entry)\(t)"
+        (draftFunctions[key], draftPrograms["\(entry)\(t)"]) = add(key, entry, rows: 1, ["position", "hidden"], {
+            inputs, _, outputs, _ in
+            let at = Int(inputs["position"]!.ints()[0]), h = inputs["hidden"]!, s = Int(h.float(at: 0))
+            if entry == "extend" {
+                #expect(Int(h.float(at: 1)) == at && Int(inputs["kv"]!.float(at: at)) == s, "not the row at \(at)")
+            } else {
+                #expect(Int(h.float(at: 1)) < 0, "a draft from a row that is not the drafter's")
+            }
+            let next = mix(s, inputs["tokens"]!.ints()[0]), token = next % vocab
+            outputs["next"]!.ints()[0] = Int32(entry == "draft" && wrongDrafts ? (token + 1) % vocab : token)
+            HostOps.store(outputs["hidden_out"]!, 0, Float(next))
+            HostOps.store(outputs["hidden_out"]!, 1, Float(-1))
+        }, new: false)
+    }
+    let url = URL(fileURLWithPath: "/nonexistent"), loader = RowLoader(bodies)
+    let runtime = Runtime(bundle: BundleManifest(url: url, component: "text", states: [kv], functions: functions,
+                                                 programs: programs, drafter: "drafter"), loader: loader)
+    kv.owner = owner
+    runtime.drafterManifest = BundleManifest(url: url, component: "drafter", states: [kv], functions: draftFunctions,
+                                             programs: draftPrograms, kind: "draft")
+    return (runtime, loader)
+}
+
 /// A caller's drafter for the tests: the reference's continuation, right with probability `right` for each draft.
 struct ScriptedDrafts {
     var stream: Stream
@@ -317,6 +390,38 @@ func theBundlesDrafterIsHandedEachRowsHiddenRowAndTheTokenAfterIt(_ drafterPrefi
             #expect(pairs.map(\.0) == Array(states.prefix(pairs.count)))
             #expect(pairs.map(\.1) == Array(prompt[1...pairs.count]))
         }
+    }
+}
+
+@Test(arguments: [true, false])
+func aDrafterThatReadsTheTargetsCachesDraftsFromItsLastRow(_ wrongDrafts: Bool) throws {
+    // Four drafts a step unless the caller says, each call at the position of the target's last row; no prompt row's
+    // hidden row is computed for it, and nothing is put back or replayed after a rejected draft, as the KV caches are
+    // all the state there is.
+    for (length, n) in [(1, 9), (2, 7), (9, 30), (23, 40)] {
+        let (runtime, loader) = cacheDraftingRuntime(wrongDrafts: wrongDrafts)
+        let speculation = try Speculation(session: try runtime.session(), drafter: .bundle)
+        #expect(speculation.depth == 4 && speculation.drafter is CacheDrafter)
+        for round in 0..<2 {                             // the caches are the target's to clear at a reset
+            let prompt = (0..<length).map { Int32(($0 * 7 + 3 + round) % vocab) }
+            #expect(try speculate(speculation, prompt, n, nil) == reference(prompt, n))
+            let st = speculation.session.stats
+            #expect(st.draftedTokens > 0 && st.snapshots == 0 && st.restores == 0 && st.replayedRows == 0)
+            #expect(wrongDrafts ? st.acceptedTokens < st.draftedTokens : st.acceptedTokens == st.draftedTokens)
+            try speculation.reset()
+        }
+        let calls = try #require(loader.function("drafter_sb00.extend_t64")).calls
+        #expect(!calls.isEmpty && Set(calls.map { $0["kv"]!.count }) == [64])
+    }
+}
+
+@Test func aDrafterThatReadsAnothersCachesRunsBesideASessionOfTheirOwner() throws {
+    let (runtime, _) = cacheDraftingRuntime()
+    #expect(throws: SolitonError.self) { try runtime.drafter().session() }
+    let target = try runtime.session(), beside = try runtime.drafter().session(capacity: 64, lender: target)
+    #expect(try beside.value("kv[0]", [:]) === target.value("kv[0]", [:]) && beside.persistent.isEmpty)
+    #expect(throws: SolitonError.self) {
+        try Speculation(session: cacheDraftingRuntime(owner: "audio").0.session(), drafter: .bundle)
     }
 }
 

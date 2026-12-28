@@ -22,7 +22,8 @@ class EntryPoint:
 class StateSpec:
     """A persistent tensor kind on a set of layers (06-state.md); `layers` lists indices or names a block kind. A kind
     may have several entries, whose layers differ (KV caches of two head dimensions, say). `window` is the sliding
-    window a KV cache's layers attend over; None for every position."""
+    window a KV cache's layers attend over; None for every position. `owner` is the component that holds and writes the
+    state when it is another one, whose layers `layers` then lists: this component only reads it."""
     kind: str
     layers: list | str
     tensors: list
@@ -31,6 +32,7 @@ class StateSpec:
     capacity: str
     update: str
     window: int | None = None
+    owner: str | None = None
 
 
 @dataclass
@@ -66,11 +68,25 @@ class ImageInputs:
 
 
 @dataclass
+class ClusterHead:
+    """A head the host finishes, for a drafter whose vocabulary is split into `clusters` clusters of as many tokens
+    each. The program gives a score for each cluster (its result of role `cluster_scores`) and the rows its tokens are
+    scored by (`cluster_rows`). The host takes the `top` clusters of the highest scores, scores their tokens alone,
+    each by its row of the table `parameter`, and samples from those. `ordering` is the checkpoint's tensor of token
+    ids, one cluster's after another's."""
+    clusters: int
+    top: int
+    parameter: str
+    ordering: str
+
+
+@dataclass
 class Component:
     """An independently compiled sub-model with its own weights, entry points and states. A component authored from a
     checkpoint of its own (a drafter's, say) records that checkpoint as the spec records the main one: its `source`,
     `quantization`, the `guards` it passed and its `config_keys`; they are None for a component of the main
-    checkpoint. `image` is what the host makes for a picture encoder; None for any other component."""
+    checkpoint. `image` is what the host makes for a picture encoder; None for any other component. `cluster_head`
+    describes the head of a drafter that scores clusters of tokens; None for any other component."""
     name: str
     kind: str
     mlx_module: str
@@ -83,6 +99,7 @@ class Component:
     guards: list | None = None
     config_keys: dict | None = None
     image: ImageInputs | None = None
+    cluster_head: ClusterHead | None = None
 
 
 @dataclass
@@ -118,13 +135,15 @@ class ModelSpec:
                 if e["buckets"] is None:
                     del e["buckets"]
             for s in c["states"]:
-                if s["window"] is None:
-                    del s["window"]
+                for key in ("window", "owner"):
+                    if s[key] is None:
+                        del s[key]
             if c["source"] is None:
                 for key in OWN_CHECKPOINT:
                     del c[key]
-            if c["image"] is None:
-                del c["image"]
+            for key in ("image", "cluster_head"):
+                if c[key] is None:
+                    del c[key]
         if d["config_keys"] is None:
             del d["config_keys"]
         for t in d["host_tables"]:

@@ -117,6 +117,8 @@ SAMPLES = {
                            {"patch": 4, "cell": 3, "patches": 27, "dims": 8, "base": 100.0}),
     "host.make_mask": ([S((), "int32", 6), S((), "int32", 3)], {"pattern": "readonly_io", "capacity": 6, "chunk": 3}),
     "host.kv_window": ([S((1, 8, 1, 6)), S((), "int32", 5)], {"window": 4}),
+    "host.cluster_sample": ([S((1, 5, 1, 1)), S((1, 8, 1, 1)), S((10, 8)), S((10,), "int32", 10)],
+                            {"clusters": 5, "top": 2}),
     "host.kv_onehot": ([S((), "int32", 4), S((), "int32", 3)], {"capacity": 6, "chunk": 2}),
     "host.row_mask": ([S((), "int32", 4)], {"chunk": 4}),
     "host.conv_select": ([S((), "int32", 5)], {"window": 3, "chunk": 4}),
@@ -218,6 +220,13 @@ def test_the_reference_agrees_with_the_rule(kind):
      "window"),
     ("host.kv_window", [S((1, 8, 1, 6)), S((), "int32")], {"window": 7}, "a window of 7 over 6 columns"),
     ("host.make_mask", [S((), "int32")], {"pattern": "paged", "capacity": 8, "chunk": 1}, "KV pattern 'paged'"),
+    ("host.make_mask", [S((), "int32")], {"pattern": "state_blend", "capacity": 4, "chunk": 2, "window": 4},
+     "one row after a write"),
+    ("host.kv_window", [S((1, 8, 1, 6)), S((), "int32")], {"window": 4, "pattern": "paged"}, "KV pattern 'paged'"),
+    ("host.cluster_sample", [S((1, 4, 1, 1)), S((1, 8, 1, 1)), S((10, 8)), S((10,), "int32")],
+     {"clusters": 4, "top": 2}, "10 tokens in 4 clusters"),
+    ("host.cluster_sample", [S((1, 5, 1, 1)), S((1, 7, 1, 1)), S((10, 8)), S((10,), "int32")],
+     {"clusters": 5, "top": 2}, "a row"),
 ])
 def test_rules_refuse_operands_that_do_not_fit(kind, specs, attrs, expected):
     with pytest.raises(ir.TypeRuleError, match=expected):

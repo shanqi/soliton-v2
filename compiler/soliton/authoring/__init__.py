@@ -25,6 +25,7 @@ from .spec import (
     FORMAT,
     FORMAT_VERSION,
     HOST_STAGES,
+    ClusterHead,
     Component,
     EntryPoint,
     HostTable,
@@ -34,8 +35,9 @@ from .spec import (
     StateSpec,
 )
 
-__all__ = ["FIDELITY_MODES", "FORMAT", "FORMAT_VERSION", "HOST_STAGES", "Checkpoint", "Component", "ConfigKeys",
-           "EntryPoint", "ExtraComponent", "Family", "Guard", "GuardError", "HostTable", "ImageInputs", "ModelSpec",
-           "Override", "Pipeline", "StateSpec", "UnknownFamily", "author", "check_guards", "extra_component",
+__all__ = ["FIDELITY_MODES", "FORMAT", "FORMAT_VERSION", "HOST_STAGES", "Checkpoint", "ClusterHead", "Component",
+           "ConfigKeys", "EntryPoint", "ExtraComponent", "Family", "Guard", "GuardError", "HostTable", "ImageInputs",
+           "ModelSpec", "Override", "Pipeline", "StateSpec", "UnknownFamily", "author", "check_guards",
+           "extra_component",
            "families", "file_digest", "installed", "keys_guard", "license_of", "namespace_with", "read_checkpoint",
            "record_keys", "register", "resolve", "source_of", "toolchain", "write_authored"]

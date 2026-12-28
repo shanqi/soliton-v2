@@ -54,7 +54,13 @@ order of magnitude faster there: `--component vision=<checkpoint>` adds it, with
 `--encoder-bits 4`, 4, given a checkpoint that stores the encoder quantized. E2B's converts with its function planned
 wholly on the GPU, where the same profiles show it run; it has no eval gate yet. Both runtimes make a prompt's rows
 of a picture; in the C interface, `soliton_encode_picture` gives them and `soliton_prefill_rows` takes them. `soliton
-run` takes text alone, and neither audio nor the drafter is supported.
+run` takes text alone, and audio is not supported.
+
+Its drafter is a component too: `--component assistant=<checkpoint>` adds it, from an MLX checkpoint of the drafter
+Google publishes beside the model. It has no KV caches: its programs read the text's, at the text's last row, and give
+the scores of its clusters of tokens, from which the host picks the draft. A speculative session of the Swift runtime
+runs it by default, four drafts a step, each step's drafts verified in one call; the tokens are the ones plain decoding
+gives, rounding ties aside. E2B's converts with every function `ne_planned`; it has no eval gate yet either.
 
 Three gates differ from the contract's first draft. Each change was the maintainer's, and the trust lock
 (`tools/trust-policy.lock`) records its approval:

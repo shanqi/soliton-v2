@@ -801,13 +801,14 @@ def rope_tables(xs, attrs):
 def make_mask(xs, attrs):
     """The additive attention mask (1, keys, 1, S): keys are the T cache columns then the S new rows (`readonly_io`), or
     the T cache columns after the write (`state_blend`). With a `window`, attention spans that many positions, and the
-    cache columns are host.kv_window's: as many as the window."""
+    cache columns are host.kv_window's of the same pattern: as many as the window; after the write, for one row."""
     offset, *length = arity(xs, 1, 2)
     scalar(offset, "the offset")
     t, s = attrs["capacity"], attrs["chunk"]
     if attrs.get("window") is not None:
-        need(attrs["pattern"] == "readonly_io" and t == attrs["window"],
-             f"a window of {attrs['window']} masks host.kv_window's columns, as many (readonly_io), not {t}")
+        need(t == attrs["window"] and (attrs.get("pattern") == "readonly_io" or s == 1),
+             f"a window of {attrs['window']} masks host.kv_window's columns, as many (and one row after a write), not "
+             f"{t} for {s} rows")
     need(attrs.get("pattern") in ("readonly_io", "state_blend"), f"KV pattern {attrs.get('pattern')!r}")
     keys = {"readonly_io": t + s if known(t, s) else None, "state_blend": t}[attrs["pattern"]]
     return [((1, keys, 1, s), attrs.get("dtype", "fp16"))]
@@ -852,10 +853,12 @@ def kv_store(xs, attrs):
 
 @rule("host.kv_window")
 def kv_window(xs, attrs):
-    """The `window` cache columns before the offset, (1, C, 1, window), from the cache (1, C, 1, T) by position."""
+    """`window` cache columns, (1, C, 1, window), from the cache (1, C, 1, T) by position: those before the offset
+    (`readonly_io`, the default pattern), or those up to and including it, once it is written (`state_blend`)."""
     cache, offset = arity(xs, 2)
     b, c, _, t = bc1s(cache)
     scalar(offset, "the offset")
+    need(attrs.get("pattern", "readonly_io") in ("readonly_io", "state_blend"), f"KV pattern {attrs.get('pattern')!r}")
     need(not known(t) or attrs["window"] <= t, f"a window of {attrs['window']} over {t} columns")
     return [((b, c, 1, attrs["window"]), cache.dtype)]
 
@@ -869,6 +872,20 @@ def logits_merge(xs, attrs):
         same(x.shape[3], xs[0].shape[3], "rows of the shards")
     widths = [x.shape[1] for x in xs]
     return [((xs[0].shape[3], sum(widths) if known(*widths) else None), attrs.get("dtype", "fp32"))]
+
+
+@rule("host.cluster_sample")
+def cluster_sample(xs, attrs):
+    """The next token (1,) from the scores of a head's clusters (1, clusters, 1, 1), the row its tokens are scored by
+    (1, D, 1, 1), the table's rows (V, D) and the token ids of the clusters, one's after another's (V,)."""
+    clusters, row, table, ordering = arity(xs, 4)
+    rank_of(table, 2)
+    need(matches(clusters.shape, (1, attrs["clusters"], 1, 1)) and matches(row.shape, (1, table.shape[1], 1, 1)),
+         f"cluster scores {list(clusters.shape)} and a row {list(row.shape)} for {attrs['clusters']} clusters of the "
+         f"rows {list(table.shape)}")
+    need(matches(ordering.shape, (table.shape[0],)) and table.shape[0] % attrs["clusters"] == 0 and
+         0 < attrs["top"] <= attrs["clusters"], f"{table.shape[0]} tokens in {attrs['clusters']} clusters")
+    return [((1,), "int32")]
 
 
 @rule("host.sample")

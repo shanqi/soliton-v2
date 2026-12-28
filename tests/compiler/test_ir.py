@@ -26,6 +26,20 @@ def test_fixtures_round_trip_and_verify(path):
     assert ir.verify(module) == []
 
 
+def test_a_state_another_component_holds_names_it_and_is_only_read():
+    """The caches a drafter borrows (`State.owner`): written as the document says, and no result may write one."""
+    module = ir.loads(next(p for p in VALID if p.stem == "traced-shared-kv-block").read_text())
+    for s in module.states:
+        s.owner = "text"
+    document = ir.to_dict(module)
+    jsonschema.validate(document, SCHEMA)
+    assert {s["owner"] for s in document["states"]} == {"text"}
+    assert ir.to_dict(ir.from_dict(document)) == document and ir.verify(module) == []
+    f = module.functions[0]
+    f.results.append(ir.Port(f.args[0].value, "kv_k", module.states[0].name))
+    assert f"function {f.name}: writes state {module.states[0].name}, which component text holds" in ir.verify(module)
+
+
 def test_a_document_of_another_format_is_refused():
     with pytest.raises(ir.FormatError):
         ir.from_dict({"format": "soliton-ir", "format_version": 2})

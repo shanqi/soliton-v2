@@ -7,8 +7,8 @@ from mlx_lm.utils import load_model
 
 from soliton import authoring
 from soliton.models import gemma4
-from soliton.models.gemma4 import vision
-from soliton.models.gemma4.tests.configs import write_pictures
+from soliton.models.gemma4 import assistant, vision
+from soliton.models.gemma4.tests.configs import write_assistant, write_pictures
 from soliton.models.gemma4.tests.configs import write_tiny as write_tiny_gemma4
 from soliton.models.qwen3_5 import FAMILY, mtp
 from soliton.models.qwen3_5.tests.configs import tiny_drafter, write_tiny, write_tiny_drafter
@@ -38,7 +38,9 @@ def traced(tmp_path_factory):
     those of a bfloat16 checkpoint as "…/gemma4-bf16", are the tiny gemma4 checkpoint's, whose blocks attend over a
     sliding window of 12 positions or over all, own their KV cache or share an earlier block's, and take rows of their
     own; "…/gemma4-limits" those of one with limits on its projections, one of them not quantized. "encode/pictures"
-    and "encode/pictures-bf16" are the tiny gemma4 picture encoder, over 72 patches."""
+    and "encode/pictures-bf16" are the tiny gemma4 picture encoder, over 72 patches. "drafter.extend/gemma4" and
+    "drafter.draft/gemma4", and those of the bfloat16 checkpoint, whose drafter is stored in fp16 and has limits, are
+    the tiny gemma4 drafter's, their store out["drafted" + suffix] and its MLX model out["drafter" + suffix]."""
     out = {}
     def mixed(path, m):
         if path.endswith("lm_head"):
@@ -99,6 +101,18 @@ def traced(tmp_path_factory):
             out[entry + suffix] = (module, store.bind(module))
         module, _ = trace_head(model, gemma4.FAMILY, spec, 1, Weights(store), types)
         out["head" + suffix] = (module, store.bind(module))
+        if options:
+            continue
+        half = dtype != mx.float32
+        d2 = tmp_path_factory.mktemp("drafter-" + suffix.strip("/"))
+        write_assistant(d2, mx.float16 if half else dtype, half)
+        spec = authoring.author(d, components={assistant.NAME: d2})
+        store = out["drafted" + suffix] = weight_store(d, spec, {assistant.NAME: d2})
+        drafter = out["drafter" + suffix] = assistant.load_model(d2, model)
+        for entry in ("extend", "draft"):
+            module, _ = trace_stack(drafter, gemma4.FAMILY, spec, 1, T, Weights(store), assistant.types(drafter),
+                                    entry=entry, component=assistant.NAME)
+            out[f"drafter.{entry}{suffix}"] = (module, store.bind(module))
     for dtype, suffix in ((mx.float32, "/pictures"), (mx.bfloat16, "/pictures-bf16")):
         d = write_pictures(tmp_path_factory.mktemp(suffix.strip("/")), dtype)
         spec = authoring.author(d, components={vision.NAME: d})

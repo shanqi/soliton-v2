@@ -156,9 +156,16 @@ public final class Runtime {
     /// A new session at KV capacity `capacity` (the largest bucket by default), prefilling as `prefill` says.
     public func session(capacity: Int? = nil, sampling: SamplingParams = .greedy, prefill: PrefillRoute = .program)
         throws -> Session {
+        try session(capacity: capacity, sampling: sampling, prefill: prefill, lender: nil)
+    }
+
+    /// A new session that reads the KV caches another component holds in `lender`, a session of that component.
+    func session(capacity: Int?, sampling: SamplingParams = .greedy, prefill: PrefillRoute = .program, lender: Session?)
+        throws -> Session {
         lock.lock()
         defer { lock.unlock() }
-        let session = try Session(runtime: self, capacity: capacity, sampler: Sampler(sampling), route: prefill)
+        let session = try Session(runtime: self, capacity: capacity, sampler: Sampler(sampling), route: prefill,
+                                  lender: lender)
         host.register(session)
         return session
     }
@@ -264,10 +271,14 @@ public struct SessionStats: Sendable, Equatable {
 ///   site (its inputs and output backings bound) is built once, so a decode step allocates no tensor and binds no
 ///   call.
 /// - A position never passes the KV capacity: a step that would is refused before it runs.
+/// - KV caches that another component holds (`StateSpec.owner`, a drafter's) are the buffers of its `lender`, a session
+///   of that component, whose steps alone write them.
 public final class Session {
     let runtime: Runtime
     public let capacity: Int?
     public let route: PrefillRoute
+    /// The session whose KV caches this one's component reads, when another component holds them.
+    let lender: Session?
     /// The tokens in the session's states. A speculative driver sets it back to a snapshot's position for a step
     /// that replays rows, and past the rows it accepts after.
     public internal(set) var position = 0
@@ -323,14 +334,20 @@ public final class Session {
         let site: CallSite
     }
 
-    init(runtime: Runtime, capacity: Int?, sampler: Sampler, route: PrefillRoute = .program) throws {
+    init(runtime: Runtime, capacity: Int?, sampler: Sampler, route: PrefillRoute = .program, lender: Session? = nil)
+        throws {
         let p = sampler.params
         guard p.temperature >= 0, p.topP > 0, p.topP <= 1, p.topK >= 0 else {
             throw SolitonError.invalid("sampling at temperature \(p.temperature), top_p \(p.topP), top_k \(p.topK)")
         }
+        if let owner = runtime.bundle.states.compactMap(\.owner).first(where: { $0 != lender?.bundle.component }) {
+            throw SolitonError.invalid("component \(runtime.bundle.component) reads the KV caches of component \(owner): "
+                                       + "it runs beside a session of \(owner), not on its own")
+        }
         self.runtime = runtime
         self.sampler = sampler
         self.route = route
+        self.lender = lender
         let kv = runtime.bundle.states.first { $0.kind == "kv" }
         if let capacity, let kv, !kv.buckets.contains(capacity) {
             throw SolitonError.invalid("capacity \(capacity) is not one of the bundle's buckets \(kv.buckets)")
@@ -714,6 +731,12 @@ public final class Session {
             throw SolitonError.runtime("binding \(binding) has no value")
         }
         let dtype = try DType(manifest: spec.dtype), shape = spec.shape(capacity: capacity)
+        if spec.owner != nil {                          // the owner's buffer, which a reset of this session leaves alone
+            guard let tensor = try lender?.value(binding, [:]), tensor.shape == shape, tensor.dtype == dtype else {
+                throw SolitonError.format("\(binding) is not a \(shape) cache of component \(spec.owner!)")
+            }
+            return tensor
+        }
         let surface = spec.kind == "kv" && dtype == .float16 && runtime.kvBuffers == .surface
         let tensor = try (surface ? Tensor.surface(shape) : nil) ?? Tensor(dtype, shape)
         persistent[binding] = tensor

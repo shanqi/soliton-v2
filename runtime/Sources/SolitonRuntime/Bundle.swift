@@ -18,7 +18,9 @@ public enum BundleSchema {
                    "host.sample"] {
             fields[op] = ["op", "in", "out", "attrs"]
         }
-        for op in ["host.embedding_lookup", ImagePatches.op] { fields[op] = ["op", "table", "in", "out", "attrs"] }
+        for op in ["host.embedding_lookup", ImagePatches.op, "host.cluster_sample"] {
+            fields[op] = ["op", "table", "in", "out", "attrs"]
+        }
         fields["predict"] = ["op", "function", "in", "out", "repeat", "states"]
         fields["host.rope_tables"] = ["op", "partial_dims", "in", "out", "attrs"]
         fields["host.make_mask"] = ["op", "kind", "in", "out", "attrs"]
@@ -26,7 +28,7 @@ public enum BundleSchema {
         return fields
     }()
     public static let stateFields: [String: Set<String>] = [
-        "kv": ["kind", "layers", "shape_per_layer", "dtype", "buckets", "pattern", "names"],
+        "kv": ["kind", "layers", "shape_per_layer", "dtype", "buckets", "pattern", "names", "owner"],
         "conv": ["kind", "layers", "shape_per_layer", "dtype", "update", "names"],
         "recurrent": ["kind", "layers", "shape_per_layer", "dtype", "update", "decay", "scale", "names"],
     ]
@@ -358,6 +360,9 @@ public struct StateSpec: Sendable {
     public let names: [String]
     public let buckets: [Int]
     public let pattern: String?
+    /// The component that holds these KV caches and writes them, when another one does: this component's programs only
+    /// read them, in the buffers of a session of the owner's (`Session.lender`).
+    public var owner: String?
 
     /// The bindings of this declaration's states (`kv_k[3]`), in declaration order.
     public var bindings: [String] { names.flatMap { name in layers.map { "\(name)[\($0)]" } } }
@@ -490,6 +495,9 @@ public struct BundleManifest: Sendable {
     /// chunk and from step to step.
     public var persistent: Set<String> { Set(states.flatMap(\.bindings)) }
 
+    /// The persistent bindings that another component holds.
+    var borrowed: Set<String> { Set(states.filter { $0.owner != nil }.flatMap(\.bindings)) }
+
     /// What the component asks that this runtime does not do, though the reader accepts it (as the prototype).
     func unsupported() -> [String] {
         var out = Set<String>()
@@ -503,9 +511,12 @@ public struct BundleManifest: Sendable {
                 out.insert("\(BundleSchema.python(s["decay"])) decay")
             }
         }
-        let raw = component?["step_programs"]?.object ?? [:]
+        let raw = component?["step_programs"]?.object ?? [:], borrowed = borrowed
         for (name, steps) in programs {
             for step in steps {
+                if !step.footprint.writes.isDisjoint(with: borrowed) {
+                    out.insert("steps that write another component's states")
+                }
                 if step.isPredict {
                     if step.repeatCount != 1 { out.insert("predict steps with repeat") }
                     if step.function.flatMap({ functions[$0] }) == nil {
@@ -523,7 +534,7 @@ public struct BundleManifest: Sendable {
                 if step.op == "host.kv_store" && step.pattern != "readonly_io" {
                     out.insert("\(step.op) pattern \(step.pattern ?? "None")")
                 }
-                if step.op == "host.make_mask" && step.attrs["pattern"]?.string != "readonly_io" {
+                if step.op == "host.make_mask" && !HostOps.masks(step.attrs) {
                     out.insert("\(step.op) pattern \(BundleSchema.python(step.attrs["pattern"]))")
                 }
                 if step.op == "host.kv_store" && !(step.outputs.isEmpty || step.outputs == Array(step.inputs.prefix(1))) {
@@ -569,7 +580,7 @@ private struct Parse {
         return StateSpec(kind: kind, layers: try ints(s["layers"], "a \(kind) state's layers"), shapePerLayer: shape,
                          dtype: s["dtype"]?.string ?? "fp16", names: names,
                          buckets: s["buckets"] == nil ? [] : try ints(s["buckets"], "a \(kind) state's buckets"),
-                         pattern: s["pattern"]?.string)
+                         pattern: s["pattern"]?.string, owner: s["owner"]?.string)
     }
 
     func function(_ f: JSON) throws -> FunctionSpec {

@@ -124,7 +124,11 @@
         "dtype": {"$ref": "#/$defs/dtype"},
         "buckets": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 1}},
         "pattern": {"enum": ["readonly_io", "state_blend"]},
-        "names": {"$ref": "#/$defs/state_names"}
+        "names": {"$ref": "#/$defs/state_names"},
+        "owner": {
+          "description": "The component that holds these caches and writes them, when another one does: this component's programs only read them, by the owner's names and layers, and a runtime gives them the owner's buffers.",
+          "$ref": "#/$defs/name"
+        }
       }
     },
     "conv_state": {
@@ -193,7 +197,7 @@
         "op": {
           "enum": ["predict", "host.embedding_lookup", "host.rope_tables", "host.make_mask", "host.kv_window",
                    "host.row_mask", "host.conv_select", "host.kv_store", "host.decay_scale", "host.logits_merge",
-                   "host.sample", "host.image_patches"]
+                   "host.sample", "host.image_patches", "host.cluster_sample"]
         }
       },
       "allOf": [
@@ -206,6 +210,8 @@
          "then": {"$ref": "#/$defs/step_make_mask"}},
         {"if": {"required": ["op"], "properties": {"op": {"const": "host.image_patches"}}},
          "then": {"$ref": "#/$defs/step_image_patches"}},
+        {"if": {"required": ["op"], "properties": {"op": {"const": "host.cluster_sample"}}},
+         "then": {"$ref": "#/$defs/step_cluster_sample"}},
         {"if": {"required": ["op"], "properties": {"op": {"const": "host.kv_store"}}},
          "then": {"$ref": "#/$defs/step_kv_store"}},
         {"if": {"required": ["op"], "properties": {"op": {"enum": ["host.kv_window", "host.row_mask",
@@ -261,6 +267,26 @@
             "patches": {"type": "integer", "minimum": 1},
             "dims": {"type": "integer", "minimum": 4, "multipleOf": 4},
             "base": {"type": "number", "exclusiveMinimum": 0}
+          }
+        }
+      }
+    },
+    "step_cluster_sample": {
+      "description": "A drafter's next token, from a head that looks at a part of the vocabulary: of the `clusters` clusters of tokens, as many tokens in each, the `top` ones of the highest scores (the first of `in`), and of their tokens the one whose row of `table` has the highest product with the row given (the second of `in`). Of equal scores the better cluster's token wins, then the earlier in its cluster; of equal clusters the first. The table's files hold the clusters' token ids beside it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "table", "in", "out", "attrs"],
+      "properties": {
+        "op": {"const": "host.cluster_sample"},
+        "table": {"$ref": "#/$defs/bundle_path"},
+        "in": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/binding"}},
+        "out": {"$ref": "#/$defs/binding"},
+        "attrs": {
+          "type": "object",
+          "required": ["clusters", "top"],
+          "properties": {
+            "clusters": {"type": "integer", "minimum": 1},
+            "top": {"type": "integer", "minimum": 1}
           }
         }
       }

@@ -219,7 +219,7 @@ def quantization(config, checkpoint):
     return {"mode": q.get("mode", "affine"), "bits": q["bits"], "group_size": q["group_size"]} if q else None
 
 
-def build(config, checkpoint):
+def build(config, checkpoint, main):
     """The `mtp` component: the head as one block (kind `mtp`) with a KV cache on its one layer, bucketed like the
     text's; entry points `prefill` (S = 64, the prompt's rows), `extend` (S = 8, a verify call's accepted rows),
     `draft` (S = 1, from the head's own last output) and the bare head (S = 1, and extend's 8 rows)."""

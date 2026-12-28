@@ -12,7 +12,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map_with_path
 from mlx_lm.models import gemma4
 
-from soliton.models.gemma4 import vision
+from soliton.models.gemma4 import assistant, vision
 from soliton.models.gemma4.limits import LIMITS
 
 CONFIGS = pathlib.Path(__file__).resolve().parent / "configs"
@@ -45,6 +45,19 @@ VISION = {
     "position_embedding_size": 40, "standardize": False, "use_clipped_linears": True,
     "rope_parameters": {"rope_theta": 100.0, "rope_type": "default"}}
 IMAGE_TOKEN = 1000
+ASSISTANT = {
+    "model_type": "gemma4_assistant", "architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": 256,
+    "use_ordered_embeddings": True, "num_centroids": 32, "centroid_intermediate_top_k": 4,
+    "tie_word_embeddings": True,
+    "text_config": {
+        "model_type": "gemma4_text", "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 4,
+        "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 64, "global_head_dim": 128,
+        "hidden_size_per_layer_input": 0, "rms_norm_eps": 1e-6, "vocab_size": 1024, "vocab_size_per_layer_input": 0,
+        "max_position_embeddings": 8192, "num_kv_shared_layers": 4, "use_double_wide_mlp": False,
+        "sliding_window": 12, "tie_word_embeddings": True, "attention_bias": False, "attention_k_eq_v": False,
+        "layer_types": ["sliding_attention"] * 3 + ["full_attention"], "final_logit_softcapping": None,
+        "hidden_activation": "gelu_pytorch_tanh", "enable_moe_block": False,
+        "rope_parameters": copy.deepcopy(TINY["text_config"]["rope_parameters"])}}
 
 
 def tiny():
@@ -142,5 +155,58 @@ def write_pictures(directory, dtype=mx.float32, bits=8, text=None, **changes):
     tensors = mx.load(str(directory / "model.safetensors"))
     mx.save_safetensors(str(directory / "with-pictures.safetensors"), {**tensors, **found})
     (directory / "with-pictures.safetensors").rename(directory / "model.safetensors")
+    (directory / "config.json").write_text(json.dumps(config))
+    return directory
+
+
+def tiny_assistant(bits=4, **text):
+    """The tiny drafter's config (`text` changes its layers' settings), its projections in 8 bits where a real one's
+    are and its other matrices in `bits`; None: unquantized."""
+    config = copy.deepcopy(ASSISTANT)
+    config["text_config"].update(text)
+    if bits:
+        eight = {"group_size": 64, "bits": 8}
+        config["quantization"] = {
+            "group_size": 64, "bits": bits, "mode": "affine", "pre_projection": eight, "post_projection": eight,
+            **{f"model.layers.{i}.self_attn.{p}_proj": eight for i in range(4) for p in "qo"},
+            "masked_embedding.centroids": False}
+    return config
+
+
+def assistant_tensors(config, dtype=mx.float32, limits=False):
+    """Random tensors of a drafter of `config` by mlx-vlm's names, its norms around 1 and those of its queries around
+    D^(−1/4) (as write_tiny has the text model's), quantized as the config says; with `limits`, every projection of a
+    layer between its own, tight enough to clip some of what passes. Its clusters hold its tokens shuffled."""
+    mx.random.seed(2)
+    drafter, bound = assistant.Assistant(config), random.Random(2)
+    text = config["text_config"]
+
+    def values(path, a):
+        if a.ndim != 1:
+            return a
+        around = a.shape[0] ** -0.25 if path.endswith("q_norm.weight") else 1.0
+        return around * (1.0 + 0.1 * mx.random.normal(a.shape))
+    drafter.update(tree_map_with_path(values, drafter.parameters()))
+    table = nn.Embedding(text["vocab_size"], text["hidden_size"])
+    if q := config.get("quantization"):
+        nn.quantize(drafter, group_size=64, bits=q["bits"], class_predicate=lambda path, m: q.get(
+            path, hasattr(m, "to_quantized")))
+        table = nn.QuantizedEmbedding.from_embedding(table, group_size=64, bits=q["bits"])
+    drafter.set_dtype(dtype)
+    table.set_dtype(dtype)
+    found = {**dict(tree_flatten(drafter.parameters())),
+             **{f"model.embed_tokens.{k}": x for k, x in tree_flatten(table.parameters())},
+             assistant.ORDERING: mx.random.permutation(text["vocab_size"]).astype(mx.int32)}
+    if limits:
+        found |= {f"{path}.{side}_{end}": mx.array(sign * bound.uniform(0.5, 1.5), dtype)
+                  for path, _ in drafter.named_modules() if path.startswith("model.layers.") and path.endswith("_proj")
+                  for side in ("input", "output") for end, sign in (("min", -1), ("max", 1))}
+    return found
+
+
+def write_assistant(directory, dtype=mx.float32, limits=False, **changes):
+    """A drafter checkpoint of the tiny model in `directory` (`changes`: tiny_assistant's). Returns the directory."""
+    directory, config = pathlib.Path(directory), tiny_assistant(**changes)
+    mx.save_safetensors(str(directory / "model.safetensors"), assistant_tensors(config, dtype, limits))
     (directory / "config.json").write_text(json.dumps(config))
     return directory

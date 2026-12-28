@@ -102,7 +102,7 @@ def _states(functions, spec_states, kinds):
             if p.state is not None:
                 rule, v = state_rule(p.state, spec_states, kinds), values[p.value]
                 decls[p.state] = ir.StateDecl(p.state, rule.kind, tuple(v.shape), v.dtype, rule.capacity, rule.update,
-                                              window=rule.window)
+                                              window=rule.window, owner=rule.owner)
     return [decls[k] for k in sorted(decls)]
 
 

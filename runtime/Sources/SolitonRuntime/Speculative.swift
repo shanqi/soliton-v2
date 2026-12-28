@@ -39,6 +39,11 @@ public protocol Drafter: AnyObject {
     /// their own, and other sessions' runs release them. A drafter with a runtime of its own (outside the bundle)
     /// names none and releases its functions itself (`release`).
     var functions: Set<String> { get }
+    /// Whether it reads the rows of a prompt that the target prefills; if not, the target computes no hidden rows for
+    /// them, and `accept` is given only the rows of steps.
+    var readsPrompt: Bool { get }
+    /// The drafts a step asks it for at most, unless the caller says.
+    var depth: Int { get }
     /// Every row forgotten, as a new session's.
     func reset() throws
     /// Its functions released (before the target prefills), or loaded ahead of its first proposal.
@@ -48,6 +53,11 @@ public protocol Drafter: AnyObject {
     func accept(_ rows: TargetRows) throws
     /// Up to `count` tokens to follow `token`, the token at `position`, after the last row the target holds.
     func propose(after token: Int32, at position: Int, count: Int) throws -> [Int32]
+}
+
+extension Drafter {
+    public var readsPrompt: Bool { true }
+    public var depth: Int { Speculation.defaultDepth }
 }
 
 /// A drafter's pair waiting for a call: its hidden row, copied or a column of a tensor valid during the call that hands
@@ -295,11 +305,113 @@ final class ProgramDrafter: Drafter {
     }
 }
 
+/// A drafter component of the bundle that keeps no caches of its own: its programs read the target's KV caches, up to
+/// the last row the target holds, and that row's hidden row. `extend_t<T>` takes that hidden row and the token after it
+/// and gives the first draft; `draft_t<T>`, each further one from the draft before it and the drafter's own hidden row.
+/// Every call of a proposal is made at the position of the target's last row, as the caches have no later one. So only
+/// the last row the target accepts matters to it, and it reads nothing of a prompt but the caches.
+final class CacheDrafter: Drafter {
+    let session: Session
+    let name: String
+    let extend: String
+    let draft: String
+    let functions: Set<String>
+    let readsPrompt = false
+    let depth = 4
+    /// The position of the target's last row, whose hidden row `hidden` holds.
+    private var last: Int?
+    private let tokens: Tensor, position: Tensor, hidden: Tensor, own: Tensor
+
+    init(session: Session) throws {
+        self.session = session
+        let bundle = session.bundle
+        name = bundle.component
+        extend = session.programName("extend")
+        draft = session.programName("draft")
+        func row(_ program: String) throws -> Tensor {
+            guard let steps = bundle.programs[program], Session.rows(steps) == 1 else {
+                throw SolitonError.format("drafter component \(bundle.component) has no step program \(program) of one row")
+            }
+            guard let port = steps.lazy.compactMap({ step -> TensorPort? in
+                guard step.isPredict, let p = step.namedInputs.first(where: { $0.binding == ProgramDrafter.hiddenIn })
+                else { return nil }
+                return bundle.functions[step.function!]?.inputs.first { $0.name == p.port }
+            }).first, port.shape.count == 4, port.shape[0] == 1, port.shape[2] == 1, port.shape[3] == 1 else {
+                throw SolitonError.format("drafter component \(bundle.component): \(program) reads no hidden row "
+                                          + "(1, D, 1, 1) as \(ProgramDrafter.hiddenIn)")
+            }
+            return try Tensor(DType(manifest: port.dtype), port.shape)
+        }
+        hidden = try row(extend)
+        own = try row(draft)
+        functions = session.eager(extend).union(session.eager(draft))
+        tokens = try Tensor(.int32, [1])
+        position = try Tensor(.int32, [])
+        session.holding = functions
+    }
+
+    func reset() throws {
+        try session.reset()
+        last = nil
+    }
+
+    func release() throws {
+        session.holding = []
+        try session.runtime.hold([])
+    }
+
+    func prepare() throws {
+        session.holding = functions
+        try session.prepare(extend)
+        try session.prepare(draft)
+    }
+
+    /// Column `column` of the hidden rows `rows` into `row`.
+    private func take(_ rows: Tensor, _ column: Int, into row: Tensor) throws {
+        guard rows.shape.count == 4, rows.shape[1] == row.count, column >= 0, column < rows.shape[3] else {
+            throw SolitonError.runtime("drafter \(name): hidden rows \(rows.shape) where (1, \(row.count), 1, S) and a "
+                                       + "column below S are expected (column \(column))")
+        }
+        let s = rows.shape[3]
+        for d in 0..<row.count { HostOps.store(row, d, rows.float(at: d * s + column)) }
+    }
+
+    func accept(_ rows: TargetRows) throws {
+        guard let row = rows.hidden.last else { return }
+        try take(row.tensor, row.column, into: hidden)
+        last = rows.position + rows.hidden.count - 1
+    }
+
+    func propose(after token: Int32, at position: Int, count: Int) throws -> [Int32] {
+        guard count > 0 else { return [] }
+        guard let last, last + 1 == position else {
+            throw SolitonError.runtime("drafter \(name): a proposal at position \(position) after a row at "
+                                       + "\(last.map(String.init) ?? "no position")")
+        }
+        session.holding = functions
+        self.position.ints()[0] = Int32(last)
+        var drafts: [Int32] = []
+        for k in 0..<count {
+            let program = k == 0 ? extend : draft
+            tokens.ints()[0] = drafts.last ?? token
+            let out = try session.run(program, [["tokens": tokens, "position": self.position,
+                                                 ProgramDrafter.hiddenIn: k == 0 ? hidden : own]], keep: true)[0]
+            guard let next = out["next_token"], next.count == 1, let h = out[ProgramDrafter.hiddenOut] else {
+                throw SolitonError.runtime("drafter \(name): \(program) gives no next token or no hidden row")
+            }
+            drafts.append(next.ints()[0])
+            if k + 1 < count { try take(h, 0, into: own) }
+        }
+        return drafts
+    }
+}
+
 /// Where a speculative session's drafts come from.
 public enum DrafterSource {
     /// The caller's, given to each step.
     case caller
-    /// The drafter component the bundle's `speculative` pipeline names (`ProgramDrafter`).
+    /// The drafter component the bundle's `speculative` pipeline names (`ProgramDrafter`, or `CacheDrafter` where it
+    /// reads the target's KV caches).
     case bundle
     /// A drafter of the caller's choosing (a drafter bundle of its own, later).
     case custom(Drafter)
@@ -312,7 +424,8 @@ public enum DrafterSource {
 /// caches (the DeltaNet states) are copied to a snapshot before a step with drafts while they hold exactly the emitted
 /// tokens, and after a step that rejects one, the next step puts the snapshot back and replays the accepted rows since
 /// it in its own call, before its token and drafts; the KV columns rejected rows wrote lie past the position of every
-/// later call, whose mask does not read them and whose stores write over them. A step with rows to replay verifies as
+/// later call, whose mask does not read them and whose stores write over them. A component whose states are KV caches
+/// alone has nothing to put back or replay. A step with rows to replay verifies as
 /// many drafts as fit in the verify program's rows beside them. A step ends at a token of `stop`: the drafts its call
 /// verified after one are rolled back the same way, so that a caller who stops there leaves the states as plain
 /// decoding to that token would.
@@ -342,12 +455,13 @@ public final class Speculation {
     public var stop: Set<Int32> = []
     private let tokens: Tensor, position: Tensor, lengths: Tensor
 
-    /// The starting depth S-1 chose [E:EXP-0051].
+    /// The starting depth S-1 chose [E:EXP-0051], of a drafter that does not say its own and of a caller's drafts.
     public static let defaultDepth = 3
 
     /// A speculative driver over `session`, its drafts from `drafter`, verifying at most `depth` drafts a step (0: the
-    /// default, 3). Refused unless the session is greedy, prefills by the prefill program, and its component has a
-    /// verify program at its capacity (and a decode program, when the runtime holds it resident).
+    /// drafter's own depth: 4 for one that reads the target's caches, else 3). Refused unless the session is greedy,
+    /// prefills by the prefill program, and its component has a verify program at its capacity (and a decode program,
+    /// when the runtime holds it resident).
     public init(session: Session, drafter source: DrafterSource, depth: Int = 0) throws {
         guard session.sampler.params.isGreedy else {
             throw SolitonError.invalid("the speculative driver runs greedy sessions only (ADR-042); a sampling session "
@@ -363,11 +477,9 @@ public final class Speculation {
                                        + "rows or more: it cannot speculate")
         }
         rows = s
-        let d = depth == 0 ? min(Speculation.defaultDepth, s - 1) : depth
-        guard d >= 1, d <= s - 1 else {
+        guard depth >= 0, depth <= s - 1 else {
             throw SolitonError.invalid("a depth of \(depth): \(verify) verifies a token and at most \(s - 1) drafts")
         }
-        self.depth = d
         var resident = session.eager(verify)
         if session.runtime.residency != .verify {
             let name = session.programName("decode")
@@ -384,10 +496,14 @@ public final class Speculation {
         case .caller:
             drafter = nil
         case .bundle:
-            drafter = try ProgramDrafter(session: try session.runtime.drafter().session(capacity: session.capacity))
+            let runtime = try session.runtime.drafter()
+            drafter = runtime.bundle.borrowed.isEmpty
+                ? try ProgramDrafter(session: runtime.session(capacity: session.capacity))
+                : try CacheDrafter(session: runtime.session(capacity: session.capacity, lender: session))
         case .custom(let custom):
             drafter = custom
         }
+        self.depth = depth == 0 ? min(drafter?.depth ?? Speculation.defaultDepth, s - 1) : depth
         self.resident = resident.union(drafter?.functions ?? [])
         tokens = try Tensor(.int32, [s])
         position = try Tensor(.int32, [])
@@ -441,9 +557,10 @@ public final class Speculation {
             try drafter?.release()
             session.holding = []
             defer { session.holding = resident }
-            let chunks = try session.byProgram(name, program, ids, keeping: drafter == nil ? [] : [ProgramDrafter.hiddenOut],
+            let reader = drafter.flatMap { $0.readsPrompt ? $0 : nil }
+            let chunks = try session.byProgram(name, program, ids, keeping: reader == nil ? [] : [ProgramDrafter.hiddenOut],
                                                given: given)
-            guard let drafter else { return }
+            guard let drafter = reader else { return }
             var hidden: [(tensor: Tensor, column: Int)] = []
             for chunk in chunks {
                 guard let h = chunk.values[ProgramDrafter.hiddenOut] else {
@@ -571,7 +688,7 @@ public final class Speculation {
                 throw SolitonError.runtime("the snapshot at \(snapshot.position) and \(off) rows to replay do not reach "
                                            + "position \(p)")
             }
-        } else if !drafts.isEmpty {
+        } else if !drafts.isEmpty && !session.snapshotBindings.isEmpty {
             try session.snapshot(into: snapshot)
             session.stats.snapshots += 1
         }
@@ -583,7 +700,7 @@ public final class Speculation {
         while a < drafts.count && drafts[a] == next[off + a] && !stop.contains(drafts[a]) { a += 1 }
         let emitted = Array(drafts[0..<a]) + [next[off + a]]
         session.stats.replayedRows += off
-        replay = a == drafts.count ? [] : Array(callRows[0...(off + a)])
+        replay = a == drafts.count || session.snapshotBindings.isEmpty ? [] : Array(callRows[0...(off + a)])
         session.position = p + a + 1
         if let drafter {
             guard let h = out[ProgramDrafter.hiddenOut] else {

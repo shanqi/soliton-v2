@@ -1,7 +1,7 @@
 """The gemma4 guards: the real and tiny configs pass every guard, and for each guard configs that fail it, which the
 author stage refuses with the guard's name. Each failing config is one mlx-lm would build into another model, one it
-refuses only after authoring, or one that needs a part this package does not have. The same for the vision component's
-checkpoints (vision.py), whose guards see the main checkpoint's config too."""
+refuses only after authoring, or one that needs a part this package does not have. The same for the vision and assistant
+components' checkpoints (vision.py, assistant.py), whose guards see the main checkpoint's config too."""
 import copy
 import re
 
@@ -12,11 +12,19 @@ from mlx.utils import tree_flatten
 
 from soliton import authoring
 from soliton.authoring import Checkpoint
-from soliton.models.gemma4 import FAMILY, VISION, vision
+from soliton.models.gemma4 import ASSISTANT, FAMILY, VISION, assistant, vision
 from soliton.models.gemma4.guards import build
 from soliton.models.gemma4.limits import LIMITS
 
-from .configs import REAL, real, tiny, tiny_pictures, vision_tensors
+from .configs import (
+    REAL,
+    assistant_tensors,
+    real,
+    tiny,
+    tiny_assistant,
+    tiny_pictures,
+    vision_tensors,
+)
 
 
 def text(c):
@@ -211,3 +219,83 @@ def test_a_main_checkpoint_without_an_image_token_is_refused():
     main = tiny_pictures()
     del main["image_token_id"]
     assert blind(with_pictures(), main) == ["vision-matches-model"]
+
+
+def headers(tensors):
+    """The tensors' headers of a checkpoint that holds `tensors`."""
+    names = {mx.uint32: "U32", mx.int32: "I32"}
+    return {k: (names.get(v.dtype, "BF16"), tuple(v.shape)) for k, v in tensors.items()}
+
+
+def drafts(config, main=None, tensors=None):
+    checkpoint = Checkpoint(frozenset({"config.json", "model.safetensors"}),
+                            headers(assistant_tensors(config)) if tensors is None else tensors)
+    return authoring.check_guards("gemma4 assistant", ASSISTANT.all_guards(main or tiny()), config, checkpoint)
+
+
+Q = "model.layers.1.self_attn.q_proj"
+ASSISTANT_FAILING = [            # (guard, a change to the drafter's config, a change to its tensors)
+    ("assistant-checkpoint", lambda c: c.update(model_type="gemma4"), None),
+    ("assistant-checkpoint", lambda c: c.pop("text_config"), None),
+    ("assistant-layers", lambda c: text(c).update(enable_moe_block=True, num_experts=8, top_k_experts=2,
+                                                  moe_intermediate_size=64), None),
+    ("assistant-layers", lambda c: text(c).update(hidden_size_per_layer_input=64), None),
+    ("assistant-layers", lambda c: text(c).update(num_kv_shared_layers=2), None),
+    ("assistant-layers", lambda c: text(c)["layer_types"].pop(), None),
+    ("assistant-layers", lambda c: text(c)["layer_types"].__setitem__(1, "linear_attention"), None),
+    ("assistant-layers", lambda c: text(c).update(hidden_activation="gelu"), None),
+    ("assistant-layers", lambda c: text(c).update(attention_bias=True), None),
+    ("assistant-layers", lambda c: text(c).update(use_double_wide_mlp=True), None),
+    ("assistant-matches-model", lambda c: c.update(backbone_hidden_size=512), None),
+    ("assistant-matches-model", lambda c: text(c).update(vocab_size=2048), None),
+    ("assistant-matches-model", lambda c: text(c).update(global_head_dim=64), None),
+    ("assistant-matches-model", lambda c: text(c).update(sliding_window=16), None),
+    ("assistant-matches-model", lambda c: rope(c, "sliding_attention").update(rope_theta=1e6), None),
+    ("assistant-head", lambda c: c.update(use_ordered_embeddings=False), None),
+    ("assistant-head", lambda c: c.update(tie_word_embeddings=False), None),
+    ("assistant-head", lambda c: c.update(num_centroids=48), None),
+    ("assistant-head", lambda c: c.update(centroid_intermediate_top_k=64), None),
+    ("assistant-quantization-understood", lambda c: c["quantization"].update(bits=3), None),
+    ("assistant-quantization-understood", lambda c: c["quantization"].update(mode="mxfp4"), None),
+    ("assistant-quantization-understood", lambda c: c.pop("quantization"), None),
+    ("assistant-quantization-understood", lambda c: c.update(quantization_config={"bits": 4}), None),
+    ("assistant-tensors", None, lambda t: t.pop(assistant.ORDERING)),
+    ("assistant-tensors", None, lambda t: t.pop("model.embed_tokens.scales")),
+    ("assistant-tensors", None, lambda t: t.update({f"{Q}.input_min": ("BF16", ())})),
+    ("assistant-tensors", None, lambda t: t.update({"lm_head.weight": ("BF16", (1024, 128))})),
+    ("assistant-tensors", None, lambda t: t.update({"model.norm.weight": ("BF16", (64,))})),
+    ("config-keys-accounted", lambda c: text(c).update(altup_num_heads=2), None),
+    ("config-keys-accounted", lambda c: c.update(num_drafters=2), None),
+]
+
+
+def test_the_tiny_drafter_passes_every_guard():
+    names = [g.name for g in ASSISTANT.all_guards(tiny())]
+    limits = headers(assistant_tensors(tiny_assistant(), limits=True))
+    assert drafts(tiny_assistant()) == drafts(tiny_assistant(), tensors=limits) == names == list(dict.fromkeys(names))
+    assert drafts(tiny_assistant(bits=None)) == names
+
+
+def test_every_assistant_guard_has_a_failing_config():
+    assert {name for name, *_ in ASSISTANT_FAILING} == {g.name for g in ASSISTANT.all_guards(tiny())}
+
+
+@pytest.mark.parametrize("guard, change, edit", ASSISTANT_FAILING)
+def test_a_failing_drafter_is_refused_by_its_guard(guard, change, edit):
+    config = tiny_assistant()
+    tensors = headers(assistant_tensors(config))
+    if change:
+        change(config)
+    if edit:
+        edit(tensors)
+    with pytest.raises(authoring.GuardError) as err:
+        drafts(config, None, tensors)
+    assert guard in [name for name, _ in err.value.problems]
+
+
+def test_a_drafter_of_another_model_is_refused():
+    """The same drafter beside a main model none of whose full-attention blocks has a cache of its own."""
+    main = tiny()
+    text(main).update(num_kv_shared_layers=10)
+    with pytest.raises(authoring.GuardError, match="no block of the main model has a full_attention KV cache"):
+        drafts(tiny_assistant(), main)

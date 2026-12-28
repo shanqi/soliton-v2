@@ -74,9 +74,17 @@ def host_ops():
         args = [np.array(offset, np.int32)] + ([] if length is None else [np.array([length], np.int32)])
         cases.append(case("host.make_mask", args, attrs, lowered.make_mask(args, attrs), ["int32"] * len(args),
                           ["fp16"]))
+    for capacity, window, offset in WRITTEN:
+        attrs = {"capacity": capacity, "chunk": 1, "pattern": "state_blend", "dtype": "fp16",
+                 **({} if window is None else {"window": window})}
+        args = [np.array(offset, np.int32)]
+        cases.append(case("host.make_mask", args, attrs, lowered.make_mask(args, attrs), ["int32"], ["fp16"]))
     cache = np.random.default_rng(5).standard_normal((1, 3, 1, 16)).astype(np.float16)
     for window, offset in ((6, 0), (6, 4), (6, 6), (6, 15), (16, 16), (1, 3)):
         args, attrs = [cache, np.array(offset, np.int32)], {"window": window}
+        cases.append(case("host.kv_window", args, attrs, lowered.kv_window(args, attrs), ["fp16", "int32"], ["fp16"]))
+    for window, offset in ((6, 0), (6, 4), (6, 5), (6, 15), (16, 15), (1, 3)):
+        args, attrs = [cache, np.array(offset, np.int32)], {"window": window, "pattern": "state_blend"}
         cases.append(case("host.kv_window", args, attrs, lowered.kv_window(args, attrs), ["fp16", "int32"], ["fp16"]))
     for length in (0, 3, 8, 11):
         attrs, args = {"chunk": 8, "dtype": "fp16"}, [np.array([length], np.int32)]
@@ -108,6 +116,7 @@ def host_ops():
 
 
 WINDOWS = ((0, 1, None), (4, 1, None), (9, 1, None), (0, 8, 8), (3, 8, 5), (12, 8, 8))   # offset, chunk, real rows
+WRITTEN = ((32, None, 0), (32, None, 13), (32, None, 31), (6, 6, 0), (6, 6, 4), (6, 6, 5), (6, 6, 30))  # T, W, offset
 LOOKUPS = ({}, {"scale": 39.25}, {"columns": [64, 128]}, {"columns": [70, 90], "scale": 16.0}, {"scale": 0.1})
 PLACEHOLDERS = [{"token": 3}, {"token": 39, "reads": 0}]     # a row the caller gives; another token's
 
@@ -142,6 +151,39 @@ def embedding_cases():
         out.append({**out[-1], "ids": [int(i) for i in ids], "attrs": attrs,
                     **({"given": tensor(given[0], "fp32")} if given else {}),
                     "rows": tensor(lowered.embedding_lookup([table, ids, *given], attrs)[0], "fp16")})
+    return out
+
+
+def cluster_cases():
+    """`host.cluster_sample` over an MLX-format 4-bit table and an fp16 one with their clusters' token ids beside them,
+    as the bundle writer writes host/<name>_clusters: 8 clusters of 12 tokens. Among the cases: equal clusters, the
+    best one's token of a row that a worse one's has too, and a row of zeros, for which every token's score is equal."""
+    rng, out, attrs = np.random.default_rng(9), [], {"clusters": 8, "top": 3}
+    codes = rng.integers(0, 2**32, (96, 16), dtype=np.uint32)
+    scales, biases = ((rng.standard_normal((96, 2)).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+                      for _ in range(2))
+    ordering = rng.permutation(96).astype(np.int32)
+    codes[ordering[:24]], scales[ordering[:24]], biases[ordering[:24]] = (a[ordering[0]] for a in (codes, scales,
+                                                                                                   biases))
+    wide = [(np.asarray(a, np.uint32) << 16).view(np.float32) for a in (scales, biases)]
+    q = codes[:, :, None] >> (4 * np.arange(8, dtype=np.uint32)) & 15
+    rows = q.reshape(96, 2, 64).astype(np.float32) * wide[0][..., None] + wide[1][..., None]
+    table = rng.standard_normal((96, 24)).astype(np.float16)
+    for parts, fmt, held in (
+            ({"t.weight": (codes, "U32"), "t.scales": (scales, "BF16"), "t.biases": (biases, "BF16")},
+             {"kind": "affine", "bits": 4, "group_size": 64}, rows.reshape(96, 128)),
+            ({"t.weight": (table, "F16")}, {"kind": "fp16"}, table)):
+        described = {"parameter": "t.weight", "format": fmt, "tensors": list(parts), "beside": ["ordering"]}
+        picked = []
+        for i in range(6):
+            scores = np.round(rng.standard_normal((1, 8, 1, 1)) * 2).astype(np.float16)     # whole numbers: some equal
+            if i == 0:
+                scores[0, :2] = 9                                           # the clusters whose tokens' rows are equal
+            row = (rng.standard_normal((1, held.shape[1], 1, 1)) * (i > 1)).astype(np.float16)
+            want = lowered.cluster_sample([scores, row, held, ordering], attrs)
+            picked.append({"args": [tensor(scores, "fp16"), tensor(row, "fp16")], "token": int(want[0][0])})
+        out.append({"parts": safetensors({**parts, "ordering": (ordering, "I32")}), "described": described,
+                    "attrs": attrs, "picked": picked})
     return out
 
 
@@ -241,7 +283,8 @@ def floats():
 
 
 def fixtures(tmp):
-    return {"host_ops.json": {"cases": host_ops(), "embedding": embedding_cases(), "digests": digests()},
+    return {"host_ops.json": {"cases": host_ops(), "embedding": embedding_cases(), "clusters": cluster_cases(),
+                              "digests": digests()},
             "pictures.json": picture_cases(), "content_hash.json": content_hash(tmp), "floats.json": floats()}
 
 

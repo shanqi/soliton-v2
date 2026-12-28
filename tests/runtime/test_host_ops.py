@@ -10,7 +10,18 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from swift_fixtures import LARGE, LOOKUPS, PICTURES, PLACEHOLDERS, SMALL, WINDOWS, drawn, positions
+from swift_fixtures import (
+    LARGE,
+    LOOKUPS,
+    PICTURES,
+    PLACEHOLDERS,
+    SMALL,
+    WINDOWS,
+    WRITTEN,
+    cluster_cases,
+    drawn,
+    positions,
+)
 
 from soliton.interp import lowered
 from soliton.interp import pictures as reference_pictures
@@ -65,6 +76,43 @@ def test_kv_window(window, offset):
     cache = np.random.default_rng(5).standard_normal((1, 3, 1, 16)).astype(np.float16)
     args, attrs = [cache, np.array(offset, np.int32)], {"window": window}
     same(prototype.kv_window(FakeSession(), args, attrs), lowered.kv_window(args, attrs))
+
+
+@pytest.mark.parametrize("capacity, window, offset", WRITTEN)
+def test_one_row_over_a_cache_that_holds_it(capacity, window, offset):
+    """The mask and the window (`state_blend`): the last W positions up to the offset, or every one."""
+    given = {} if window is None else {"window": window}
+    attrs = {"capacity": capacity, "chunk": 1, "pattern": "state_blend", "dtype": "fp16", **given}
+    args = [np.array(offset, np.int32)]
+    got = prototype.make_mask(FakeSession(), args, attrs)
+    same(got, lowered.make_mask(args, attrs))
+    first = 0 if window is None else offset - window + 1                              # the position of its column 0
+    assert {first + j for j in np.flatnonzero(got[0].reshape(-1) == 0)} == set(range(max(0, first), offset + 1))
+    if window is not None:
+        cache = np.broadcast_to(np.arange(1, 33, dtype=np.float16), (1, 2, 1, 32))
+        args, attrs = [cache, np.array(offset, np.int32)], {"window": window, "pattern": "state_blend"}
+        got = prototype.kv_window(FakeSession(), args, attrs)
+        same(got, lowered.kv_window(args, attrs))
+        assert [int(x) for x in got[0][0, 0, 0]] == [max(0, p + 1) for p in range(first, offset + 1)]
+
+
+def test_masks_over_a_written_cache_are_one_row_s():
+    attrs = {"capacity": 32, "chunk": 8, "pattern": "state_blend", "dtype": "fp16"}
+    with pytest.raises(bundle.BundleError, match="not state_blend for 8 rows"):
+        prototype.make_mask(FakeSession(), [np.array(0, np.int32)], attrs)
+
+
+def test_cluster_sample_picks_the_references_token(tmp_path):
+    for i, c in enumerate(cluster_cases()):
+        d = tmp_path / str(i)
+        d.mkdir()
+        (d / "embedding.safetensors").write_bytes(bytes(c["parts"]))
+        (d / "embedding.json").write_text(json.dumps(c["described"]))
+        session = FakeSession()
+        session.runtime.tables = {"host/clusters": prototype.ClusterTable(d)}
+        for p in c["picked"]:
+            args = [np.array(a["bits"], np.uint16).view(np.float16).reshape(a["shape"]) for a in p["args"]]
+            assert prototype.cluster_sample(session, args, c["attrs"], "host/clusters")[0].tolist() == [p["token"]]
 
 
 @pytest.mark.parametrize("length", [0, 3, 8, 11])

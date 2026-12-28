@@ -118,7 +118,20 @@
         "quantization": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/quantization"}]},
         "guards": {"$ref": "#/$defs/guards"},
         "config_keys": {"$ref": "#/$defs/config_keys"},
-        "image": {"$ref": "#/$defs/image_inputs"}
+        "image": {"$ref": "#/$defs/image_inputs"},
+        "cluster_head": {"$ref": "#/$defs/cluster_head"}
+      }
+    },
+    "cluster_head": {
+      "description": "A drafter's head that the host finishes: the program scores `clusters` clusters of tokens, as many tokens in each (its result `cluster_scores`), and gives the rows its tokens are scored by (`cluster_rows`); the host scores the tokens of the `top` best clusters, each by its row of the table `parameter`, and samples from those. `ordering` is the checkpoint's tensor of token ids, one cluster's after another's.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clusters", "top", "parameter", "ordering"],
+      "properties": {
+        "clusters": {"type": "integer", "minimum": 1},
+        "top": {"type": "integer", "minimum": 1},
+        "parameter": {"type": "string", "minLength": 1},
+        "ordering": {"type": "string", "minLength": 1}
       }
     },
     "image_inputs": {
@@ -160,6 +173,10 @@
         "window": {
           "description": "The sliding window a KV cache's layers attend over: a query at position p reads the keys of positions p - window + 1 to p. Absent, every position.",
           "type": "integer", "minimum": 1
+        },
+        "owner": {
+          "description": "The component that holds and writes the state, when another one does: this component only reads it.",
+          "$ref": "#/$defs/name"
         }
       }
     },

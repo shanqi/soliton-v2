@@ -348,7 +348,7 @@ def quantization(config, checkpoint):
     return {**spec, "overrides": dict(sorted(overrides.items()))} if overrides else spec
 
 
-def build(config, checkpoint):
+def build(config, checkpoint, main):
     """The `vision` component: the encoder as one block (kind `encoder`), its entry point `encode` over the patches of
     the largest picture, and what the host makes from a picture for it."""
     s = settings(config)

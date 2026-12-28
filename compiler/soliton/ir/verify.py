@@ -398,6 +398,8 @@ def _function(f, module_weights, module_states, functions, stage, problems):
         if p.value not in defined:
             problems.append(f"{where}: result {p.value} is never defined")
     problems.extend(f"{where}: uses undeclared state {s}" for s in f.states if s not in module_states)
+    problems.extend(f"{where}: writes state {p.state}, which component {module_states[p.state].owner} holds"
+                    for p in f.results if getattr(module_states.get(p.state), "owner", None) is not None)
     for p in (port for port in (*f.args, *f.results) if port.state is not None):
         decl = module_states.get(p.state)
         if p.state not in f.states:

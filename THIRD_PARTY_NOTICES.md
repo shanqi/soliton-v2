@@ -16,6 +16,11 @@ mlx-vlm 0.7.11): its structure, parameter names and forward pass; and `fitted` i
 gives the size its processor resizes a picture to (`get_aspect_ratio_preserving_size`). The package's parity tests
 compare them.
 
+`compiler/soliton/models/gemma4/assistant.py` re-creates, from mlx-lm's modules, the drafter mlx-vlm runs beside Gemma 4
+(`mlx_vlm.speculative.drafters.gemma4_assistant.gemma4_assistant`, class `Gemma4AssistantDraftModel`, mlx-vlm 0.7.11):
+its structure, parameter names and forward pass, and the way its head picks a token from the best clusters. The
+package's parity tests compare the two.
+
 Source: <https://github.com/Blaizzy/mlx-vlm>
 
 ```
@@ -180,5 +185,5 @@ pins every version.
 |---|---|---|
 | [MLX](https://github.com/ml-explore/mlx) | MIT | the model definitions Soliton traces, and the references it is judged against |
 | [mlx-lm](https://github.com/ml-explore/mlx-lm) | MIT | the Qwen3.5 family's definition, and the `mlx/gpu` baseline |
-| [mlx-vlm](https://github.com/Blaizzy/mlx-vlm) | MIT | the stock definitions of the MTP drafter and the picture encoder, in parity tests only |
+| [mlx-vlm](https://github.com/Blaizzy/mlx-vlm) | MIT | the stock definitions of the drafters and the picture encoder, in parity tests only |
 | [coremltools](https://github.com/apple/coremltools) | BSD-3-Clause | the Core ML back end |

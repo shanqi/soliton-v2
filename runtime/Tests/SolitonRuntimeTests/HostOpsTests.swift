@@ -26,7 +26,7 @@ var greedy: HostOps.Environment { HostOps.Environment(table: nil) { Sampler.argm
             #expect(Fixtures.bits(got) == w["bits"]!.array!.map { $0.int! }, "\(op) \(c["args"]!.pythonDumps().prefix(80))")
         }
     }
-    #expect(ops == HostOps.names.subtracting(["host.embedding_lookup"]))
+    #expect(ops == HostOps.names.subtracting(["host.embedding_lookup", "host.cluster_sample"]))
 }
 
 @Test func theEmbeddingLookupDequantizesTheTablesRows() throws {
@@ -53,6 +53,33 @@ var greedy: HostOps.Environment { HostOps.Environment(table: nil) { Sampler.argm
                 _ = try HostOps.outputs("host.embedding_lookup", [tokens], bad, table: table)
             }
         }
+    }
+}
+
+@Test func aClusteredHeadPicksTheInterpretersToken() throws {
+    let op = "host.cluster_sample"
+    for (i, c) in try Fixtures.json("host_ops.json")["clusters"]!.array!.enumerated() {
+        let scratch = try Scratch()
+        try scratch.write("t/embedding.safetensors", Fixtures.bytes(c["parts"]!))
+        try scratch.write("t/embedding.json", c["described"]!.pythonDumps())
+        let table = try EmbeddingTable(directory: scratch.url.appendingPathComponent("t"))
+        let env = HostOps.Environment(table: table) { Sampler.argmax($0) }, attrs = c["attrs"]!.object!
+        for p in c["picked"]!.array! {
+            let args = try p["args"]!.array!.map(Fixtures.tensor)
+            let out = try HostOps.outputs(op, args, attrs, table: table).map { try Tensor($0.0, $0.1) }
+            let got = try HostOps.run(op, args, attrs, into: out, env)
+            #expect(got.count == 1 && got[0].shape == [1] && Int(got[0].ints()[0]) == p["token"]!.int!, "table \(i)")
+        }
+        let args = try c["picked"]!.array![0]["args"]!.array!.map(Fixtures.tensor), out = try Tensor(.int32, [1])
+        for bad in [["clusters": 7], ["top": 9], ["top": 0]] {
+            let attrs = attrs.merging(bad.mapValues { JSON.number("\($0)") }) { $1 }
+            #expect(throws: SolitonError.self) { try HostOps.run(op, args, attrs, into: [out], env) }
+        }
+        try scratch.write("t/embedding.json", c["described"]!.pythonDumps().replacingOccurrences(of: "beside", with: "x"))
+        let alone = HostOps.Environment(table: try EmbeddingTable(directory: scratch.url.appendingPathComponent("t"))) {
+            Sampler.argmax($0)
+        }
+        #expect(throws: SolitonError.self) { try HostOps.run(op, args, attrs, into: [out], alone) }
     }
 }
 

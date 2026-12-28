@@ -136,8 +136,9 @@ def rope_tables(args, attrs):
 def make_mask(args, attrs):
     """Query i (position offset + i) may read cache columns before the offset and new rows up to i that are real
     (below the length): `readonly_io` keys are [T cache columns ; S new rows], `state_blend` keys the T columns
-    after the write. With a `window` W the cache columns are host.kv_window's, positions offset − W …, and query i also
-    reads no position W or more before its own."""
+    after the write. With a `window` W the cache columns are host.kv_window's: positions offset − W …, and query i also
+    reads no position W or more before its own; or, after the write (`state_blend`, one row), those that end at the
+    offset."""
     offset, t, s = _int(args[0]), attrs["capacity"], attrs["chunk"]
     length = _int(args[1]) if len(args) > 1 else s
     i = np.arange(s)[None]
@@ -148,16 +149,17 @@ def make_mask(args, attrs):
             keep = np.where(j < t, j >= t - offset, keep) & (j > i)          # key j is position offset - W + j
     else:
         j = np.arange(t)[:, None]
-        keep = (j < offset + i + 1) & (j < offset + length)
+        keep = (j < offset + i + 1) & (j < offset + length) if attrs.get("window") is None else j >= t - 1 - offset
     return [_out(np.where(keep, 0.0, MASKED)[None, :, None, :], attrs)]
 
 
 @reference("host.kv_window")
 def kv_window(args, attrs):
-    """The cache columns of positions offset − W … offset − 1, for `window` W; zeros before position 0."""
-    cache, offset, w = np.asarray(args[0]), _int(args[1]), attrs["window"]
-    first = max(0, offset - w)
-    rows = cache[..., first:offset]
+    """The cache columns of positions offset − W … offset − 1, for `window` W, or with the pattern `state_blend` of
+    offset − W + 1 … offset; zeros before position 0."""
+    cache, w = np.asarray(args[0]), attrs["window"]
+    end = _int(args[1]) + (attrs.get("pattern") == "state_blend")
+    rows = cache[..., max(0, end - w):end]
     return [np.concatenate([np.zeros((*cache.shape[:3], w - rows.shape[3]), cache.dtype), rows], -1)]
 
 
@@ -207,6 +209,19 @@ def kv_store(args, attrs):
 def logits_merge(args, attrs):
     """Shards' logits (1, V_j, 1, S) to (S, V)."""
     return [_out(np.concatenate([np.asarray(a)[0, :, 0, :].T for a in args], axis=-1), attrs, "fp32")]
+
+
+@reference("host.cluster_sample")
+def cluster_sample(args, attrs):
+    """Greedy sampling over the tokens of the `top` best clusters: the scores of the clusters (1, C, 1, 1), the row the
+    tokens are scored by (1, D, 1, 1), the table's rows (V, D) and the token ids (V,), one cluster's after another's.
+    Of equal scores the token of the better cluster wins, then the earlier in its cluster; of equal clusters the first
+    in order."""
+    clusters, row = (np.asarray(a, np.float32).reshape(-1) for a in args[:2])
+    table, ordering = np.asarray(args[2], np.float32), np.asarray(args[3])
+    best = np.argsort(-clusters, kind="stable")[:attrs["top"]]
+    tokens = ordering.reshape(len(clusters), -1)[best].reshape(-1)
+    return [tokens[np.argmax(table[tokens] @ row)].reshape(1).astype(np.int32)]
 
 
 @reference("host.sample")

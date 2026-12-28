@@ -23,6 +23,10 @@
     "path": "/functions/0/args/1/state",
     "keyword": "pattern"
   },
+  "state-owner-not-a-name.json": {
+    "path": "/states/0/owner",
+    "keyword": "pattern"
+  },
   "state-scale-not-positive.json": {
     "path": "/states/1/scale",
     "keyword": "exclusiveMinimum"

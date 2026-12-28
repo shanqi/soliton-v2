@@ -128,7 +128,8 @@ typedef struct soliton_session_opts {
     uint32_t driver;                  /* ABI 2: a soliton_driver; ask for SOLITON_DRIVER_AUTOREGRESSIVE by name */
     uint32_t drafter;                 /* ABI 2, SOLITON_DRIVER_SPECULATIVE: a soliton_drafter */
     uint32_t depth;                   /* ABI 2, SOLITON_DRIVER_SPECULATIVE: the drafts a step verifies at most, below
-                                         the verify program's rows; 0: 3, S-1's starting depth */
+                                         the verify program's rows; 0: 4 with a drafter of the bundle that reads
+                                         the target's KV caches, else 3, S-1's starting depth */
 } soliton_session_opts;
 
 /* Diagnostics only: the harness takes its timings with its own driver. Counts run from the session's creation or

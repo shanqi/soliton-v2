@@ -26,6 +26,11 @@ bundle directory.
   (`verify`, `decode`). Where the text has a verify program, a `speculative` pipeline (ABI 2's driver, ADR-048)
   names the text and its drafter, so that only ABI 2 runtimes read the bundle; and the bundle's fidelity mode leaves
   out every drafter component's encodings (kind `draft` in the spec): a draft's encodings never change the text.
+- A drafter that reads the text's KV caches (its lowered states name their `owner`) holds none: its states in the
+  manifest name the component whose buffers they are, and the footprint counts them once. One whose head scores
+  clusters of tokens (the spec's `cluster_head`) ends in `host.cluster_sample`, which picks a token from the clusters'
+  scores, the row and `host/<name>_clusters/`: the table the tokens are scored by and the clusters' token ids, as the
+  checkpoint has them.
 - A picture encoder's program (kind `encoder` with the spec's `image`, `encode_s<N>` for N patches) begins with
   `host.image_patches`, which makes its inputs from the picture (`picture`, the caller's) and the learned position
   table, stored as the checkpoint has it in `host/<name>_positions/`; it ends with its rows (`h_out`), one a cell, for
@@ -65,10 +70,15 @@ CHUNK = 1 << 24
 EMBEDDING = "host/embedding"
 ENGINES = {"ne": "neural_engine", "gpu": "gpu", "cpu": "cpu"}      # the device a component's compute policy means
 PICTURE = {"hidden": "h", "position_rows": "position_rows", "cos": "cos", "sin": "sin", "key_mask": "key_mask"}
-MASK_KINDS = {"extend": "verify", "draft": "decode"}     # the drafter's masks: those of the text's entries of its rows
+CLUSTERS = ("cluster_scores_0", "cluster_rows_0")    # what a drafter's one block gives the host to pick a token by
 STEP_FIELDS = {"host.rope_tables": lambda op, entry: {"partial_dims": op.attrs["dims"]},
-               "host.make_mask": lambda op, entry: {"kind": MASK_KINDS.get(entry, entry)},
+               "host.make_mask": lambda op, entry: {"kind": mask_kind(op, entry)},
                "host.kv_store": lambda op, entry: {"pattern": "readonly_io"}}
+
+
+def mask_kind(op, entry):
+    """The kind of mask a step program of `entry` makes: a drafter's are those of the text's entries of their rows."""
+    return entry if entry not in ("extend", "draft") else "decode" if op.attrs["chunk"] == 1 else "verify"
 
 
 class BundleError(ValueError):
@@ -214,13 +224,15 @@ def _eos_ids(source, directory):
     return sorted(set(ids))
 
 
-def _embedding(store, parameter, directory, source):
+def _embedding(store, parameter, directory, source, beside=()):
     """The parameter's tensors as stored, byte for byte, in `embedding.safetensors`, with its format in
-    `embedding.json`. Returns (the bytes of tensor data, its format)."""
-    if parameter not in store.tensors:
-        raise BundleError(f"the checkpoint has no embedding parameter {parameter}")
+    `embedding.json`, and the tensors `beside` it, which that file names too (`beside`). Returns (the bytes of tensor
+    data, its format)."""
+    if missing := [p for p in (parameter, *beside) if p not in store.tensors]:
+        raise BundleError(f"the checkpoint has no embedding parameter {missing[0]}")
     base = parameter.removesuffix(".weight")
-    names = [n for n in (parameter, f"{base}.scales", f"{base}.biases") if n in store.tensors]
+    own = [n for n in (parameter, f"{base}.scales", f"{base}.biases") if n in store.tensors]
+    names = [*own, *beside]
     for file in dict.fromkeys(pathlib.Path(store.tensors[n][0]) for n in names):
         _authored(source, file)
     header, offset = {}, 0
@@ -241,7 +253,8 @@ def _embedding(store, parameter, directory, source):
                     out.write(f.read(min(CHUNK, end - at)))
     fmt = store.source_format(parameter)
     (directory / "embedding.json").write_text(json.dumps(
-        {"parameter": parameter, "format": fmt, "tensors": names, "content_hash": store.content_hash(parameter)},
+        {"parameter": parameter, "format": fmt, "tensors": own, **({"beside": list(beside)} if beside else {}),
+         "content_hash": store.content_hash(parameter)},
         indent=2) + "\n")
     return offset, fmt
 
@@ -319,6 +332,16 @@ def _pictures(component, store, partial, source):
             "attrs": attrs}, size
 
 
+def _clusters(component, store, partial, source):
+    """The host's step that picks a token from a drafter's cluster scores (the spec's `cluster_head`), with the table
+    its tokens are scored by and the clusters' token ids written to `host/<name>_clusters/`, and their bytes."""
+    head = component["cluster_head"]
+    path = f"host/{component['name']}_clusters"
+    size, fmt = _embedding(store, head["parameter"], partial / path, source, (head["ordering"],))
+    return {"op": "host.cluster_sample", "table": path, "in": list(CLUSTERS), "out": "next_token",
+            "attrs": {"clusters": head["clusters"], "top": head["top"], "format": fmt}}, size
+
+
 def _binder(program, prefix, rows, hidden_out="h_out"):
     """A program's value id → its binding: a state's name, the token and hidden rows as `rows` binds their roles, the
     session's inputs and each block's own rows by role, the rest its id prefixed with the program's name."""
@@ -390,7 +413,7 @@ def _states(modules):
     for (kind, shape), found in sorted(kinds.items(), key=lambda k: (k[0][0], min(k[1]["layers"]))):
         s, layers = found["decl"], sorted(found["layers"])
         entry = {"kind": kind, "layers": layers, "shape_per_layer": list(shape), "dtype": s.dtype,
-                 "names": list(found["names"])}
+                 "names": list(found["names"]), **({"owner": s.owner} if s.owner is not None else {})}
         if kind == "kv":
             entry.update(buckets=sorted(b for b in buckets if b is not None), pattern="readonly_io")
         else:
@@ -406,7 +429,8 @@ def _states(modules):
 def _footprint(modules, embedding_bytes, weights_bytes):
     sizes = {"fp16": 2, "bf16": 2, "fp32": 4, "int8": 1}
     per_token = fixed = 0
-    for s in {(component_of(module), s.name): s for module in modules.values() for s in module.states}.values():
+    for s in {(component_of(module), s.name): s for module in modules.values() for s in module.states
+              if s.owner is None}.values():                                     # a borrowed one is its owner's to count
         elements = 1
         for d in (s.shape[:-1] if s.capacity == "bucketed" else s.shape):
             elements *= d
@@ -571,14 +595,18 @@ def write(work, out, store, embedding, residency, toolchain, device=None, allow_
                     "path": w.path, "source_format": w.source_format, "target_encoding": w.target_encoding,
                     "content_hash": w.content_hash, **({"component": component} if component != COMPONENT else {})}
         (reports / "weights.json").write_text(json.dumps(encodings, indent=2, sort_keys=True) + "\n")
-        declared, pictures = {c["name"]: c for c in spec["components"]}, {}
+        declared, pictures, picks = {c["name"]: c for c in spec["components"]}, {}, {}
         for c in order:
+            own = source.get("components", {}).get(c, source)                  # its checkpoint's files
             if declared[c].get("image"):
-                own = source.get("components", {}).get(c, source)              # its checkpoint's files
                 pictures[c], size = _pictures(declared[c], store, partial, own)
                 host_bytes += size
+            if declared[c].get("cluster_head"):
+                picks[c], size = _clusters(declared[c], store, partial, own)
+                host_bytes += size
         programs = {c: _programs({f: m for f, m in modules.items() if component_of(m) == c}, index,
-                                 tables if c == COMPONENT else plain, pictures.get(c)) for c in order}
+                                 tables if c == COMPONENT else plain, pictures.get(c), picks.get(c))
+                    for c in order}
         policies = {c: policy_of([m for m in modules.values() if component_of(m) == c]) for c in order}
         ropes = [s["attrs"] for steps in programs[COMPONENT].values() for s in steps if s["op"] == "host.rope_tables"]
         one = len({(r["dims"], r.get("base")) for r in ropes}) == 1 and "base" in ropes[0]
@@ -651,11 +679,11 @@ def _pipelines(rope, text_programs, drafters):
     return out
 
 
-def _programs(modules, index, tables, picture=None):
+def _programs(modules, index, tables, picture=None, pick=None):
     """One component's step programs from its lowered modules (by back end key): each stack module's program, after
     the lookups of its token rows in `tables` (or, for a picture encoder, the step `picture` that makes its inputs),
     and, for an entry point whose program gives logits, the head at its
-    rows and sampling."""
+    rows and sampling; or, for a drafter whose head scores clusters of tokens, the host's step `pick` that ends it."""
     heads = {m.metadata["trace"]["seq_len"]: (f, m) for f, m in modules.items()
              if m.metadata["trace"]["entry"] == "head"}
     programs = {}
@@ -677,6 +705,8 @@ def _programs(modules, index, tables, picture=None):
             steps += _steps(head[1], "head", index["calls"][head[0]], index,
                             _binder(head[1].functions[0], f"{name}.head", {"hidden": "h_out"}))
             steps.append({"op": "host.sample", "in": "logits", "out": "next_token"})
+        elif pick is not None:
+            steps.append(pick)
         programs[name] = steps
     return programs
 

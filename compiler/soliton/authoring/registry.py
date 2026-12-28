@@ -29,11 +29,11 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 
 @dataclass(eq=False)
 class ExtraComponent:
-    """A component a family authors from a checkpoint of its own. `build(config, checkpoint)` gives its Component;
-    `guards(main)` its guards, given the main checkpoint's config (a drafter must match its model); `config_levels`
-    as for a family; `quantization(config, checkpoint)` the quantization its loader applies; `tracing` its trace
-    plan; `reference` the distribution of the stock definition its parity tests compare against (`mlx-vlm`), whose
-    installed version source.json records."""
+    """A component a family authors from a checkpoint of its own. `build(config, checkpoint, main)` gives its
+    Component and `guards(main)` its guards, given the main checkpoint's config (a drafter must match its model);
+    `config_levels` as for a family; `quantization(config, checkpoint)` the quantization its loader applies; `tracing`
+    its trace plan; `reference` the distribution of the stock definition its parity tests compare against (`mlx-vlm`),
+    whose installed version source.json records."""
     name: str
     build: Callable
     guards: Callable
@@ -156,7 +156,7 @@ def extra_component(family, name, directory, main):
     config_bytes, config = read_config(directory)
     checkpoint = read_checkpoint(directory)
     passed = check_guards(f"{family.name} {name}", extra.all_guards(main), config, checkpoint)
-    component = extra.build(config, checkpoint)
+    component = extra.build(config, checkpoint, main)
     component.source, component.guards = source_of(directory, config_bytes), passed
     component.quantization = extra.quantization(config, checkpoint)
     component.config_keys = record_keys(extra.config_levels, config)

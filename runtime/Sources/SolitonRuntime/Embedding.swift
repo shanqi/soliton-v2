@@ -13,6 +13,8 @@ final class EmbeddingTable {
     let data: Data
     let tensors: [String: Stored]
     let names: [String]
+    /// The token ids of the table's clusters, one cluster's after another's, where the bundle keeps them beside it.
+    let ordering: Stored?
     let kind: String
     let bits: Int
     let groupSize: Int
@@ -74,6 +76,12 @@ final class EmbeddingTable {
         names = listed.compactMap(\.string)
         guard names.count == listed.count else {
             throw SolitonError.format("\(directory.path): its tensors are not all named by strings")
+        }
+        ordering = try (described["beside"]?.array?.first?.string).map { name in
+            guard let t = tensors[name], t.dtype == "I32", t.shape.count == 1 else {
+                throw SolitonError.format("\(directory.path): no int32 list of token ids \(name) beside the table")
+            }
+            return t
         }
         kind = described["format"]?["kind"]?.string ?? ""
         bits = described["format"]?["bits"]?.int ?? 0
@@ -141,6 +149,67 @@ final class EmbeddingTable {
                 }
             }
         }
+    }
+
+    /// The token, of those of the `clusters` (of `count` of one size), whose row has the highest product with `h`; the
+    /// first of several.
+    func likeliest(of clusters: [Int], among count: Int, given h: [Float]) throws -> Int32 {
+        guard let ordering, h.count == width, count > 0, ordering.shape[0] % count == 0, ordering.shape[0] > 0,
+              clusters.allSatisfy({ $0 >= 0 && $0 < count }) else {
+            throw SolitonError.format("a table with no token ids of \(count) clusters beside it")
+        }
+        let size = ordering.shape[0] / count, nibbles = kind == "affine" && bits == 4 && groupSize % 32 == 0
+        let even = stride(from: 0, to: width, by: 2).map { h[$0] }, odd = stride(from: 1, to: width, by: 2).map { h[$0] }
+        let groups = width / unit, sums = (0..<groups).map { g in h[g * unit..<(g + 1) * unit].reduce(0, +) }
+        var best: (score: Float, token: Int32)?, row = [Float](repeating: 0, count: width)
+        try data.withUnsafeBytes { raw in
+            let base = raw.baseAddress!, ids = base + ordering.offset
+            for c in clusters {
+                for i in c * size..<(c + 1) * size {
+                    let token = Int32(littleEndian: ids.loadUnaligned(fromByteOffset: 4 * i, as: Int32.self))
+                    guard token >= 0, Int(token) < rows else {
+                        throw SolitonError.format("a cluster's token \(token) is outside the table's \(rows) rows")
+                    }
+                    var score: Float = 0
+                    if nibbles {
+                        score = product(base, Int(token), even, odd, sums)
+                    } else {
+                        try row.withUnsafeMutableBufferPointer {
+                            try self.row(Int(token), groups: 0..<groups, into: $0.baseAddress!)
+                        }
+                        for d in 0..<width { score += row[d] * h[d] }
+                    }
+                    if best == nil || score > best!.score { best = (score, token) }
+                }
+            }
+        }
+        guard let best else { throw SolitonError.format("no cluster to pick a token from") }
+        return best.token
+    }
+
+    /// The product of a 4-bit row with a row of floats, given as its even and its odd values and each group's sum: a
+    /// byte holds two codes, the even one low, and a group's codes share their scale and bias.
+    @inline(__always)
+    private func product(_ base: UnsafeRawPointer, _ id: Int, _ even: [Float], _ odd: [Float], _ sums: [Float]) -> Float {
+        let scales = tensors[names[1]]!, biases = tensors[names[2]]!, groups = sums.count, bytes = groupSize / 2
+        let codes = base + tensors[names[0]]!.offset + id * width / 2
+        var total: Float = 0
+        even.withUnsafeBytes { even in
+            odd.withUnsafeBytes { odd in
+                for g in 0..<groups {
+                    var sum = SIMD16<Float>.zero
+                    for b in stride(from: g * bytes, to: (g + 1) * bytes, by: 16) {
+                        let pair = codes.loadUnaligned(fromByteOffset: b, as: SIMD16<UInt8>.self)
+                        let low = SIMD16<Float>(pair & 15), high = SIMD16<Float>(pair &>> 4)
+                        sum += low * even.loadUnaligned(fromByteOffset: 4 * b, as: SIMD16<Float>.self)
+                        sum += high * odd.loadUnaligned(fromByteOffset: 4 * b, as: SIMD16<Float>.self)
+                    }
+                    total += sum.sum() * EmbeddingTable.float(base, scales, id * groups + g)
+                        + sums[g] * EmbeddingTable.float(base, biases, id * groups + g)
+                }
+            }
+        }
+        return total
     }
 
     /// Element `i` of a stored float tensor as float32 (bf16 by its bit pattern).

@@ -1,0 +1,189 @@
+{
+  "format": "soliton-ir",
+  "format_version": 1,
+  "stage": "traced",
+  "metadata": {
+    "family": "gemma4",
+    "model_package": "gemma4",
+    "source": {
+      "repo": "tests/fixtures/gemma4-tiny-4bit",
+      "revision": null
+    },
+    "mlx": "0.32.4",
+    "mlx_lm": "0.32.2",
+    "device_profile": null,
+    "trace": {
+      "device": "gpu",
+      "entry": "decode",
+      "seq_len": 1,
+      "capacity": 32
+    }
+  },
+  "weights": [
+    {
+      "id": "language_model.model.layers.6.input_layernorm.weight",
+      "path": "language_model.model.layers.6.input_layernorm.weight",
+      "shape": [
+        256
+      ],
+      "source_format": {
+        "kind": "fp32"
+      },
+      "target_encoding": null,
+      "content_hash": "sha256:32fb9a5f4497f12930431d77e634eda8db9760a44d84de7a7dfe05ee49abb308"
+    }
+  ],
+  "states": [
+    {
+      "name": "kv_k[4]",
+      "kind": "kv",
+      "shape": [
+        1,
+        1,
+        32,
+        64
+      ],
+      "dtype": "fp32",
+      "capacity": "bucketed",
+      "update": "positional",
+      "window": 12,
+      "owner": "the text"
+    }
+  ],
+  "templates": [
+    {
+      "name": "sliding_shared",
+      "structural_hash": "sha256:733890469dcbadadbd26d10bb083aac0b10279978c5a7a1cc7f1e10c439fe3bc",
+      "function": "block_sliding_shared",
+      "weight_slots": [
+        "input_layernorm.weight",
+        "language_model.model.per_layer_model_projection.weight[rows]",
+        "language_model.model.per_layer_projection_norm.weight",
+        "layer_scalar",
+        "mlp.down_proj.weight",
+        "mlp.gate_proj.weight",
+        "mlp.up_proj.weight",
+        "per_layer_input_gate.weight",
+        "per_layer_projection.weight",
+        "post_attention_layernorm.weight",
+        "post_feedforward_layernorm.weight",
+        "post_per_layer_input_norm.weight",
+        "pre_feedforward_layernorm.weight",
+        "self_attn.o_proj.weight",
+        "self_attn.q_norm.weight",
+        "self_attn.q_proj.weight"
+      ],
+      "instances": [
+        {
+          "name": "layer6",
+          "bindings": {
+            "input_layernorm.weight": "language_model.model.layers.6.input_layernorm.weight",
+            "layer_scalar": "language_model.model.layers.6.layer_scalar",
+            "mlp.down_proj.weight": "language_model.model.layers.6.mlp.down_proj.weight",
+            "mlp.gate_proj.weight": "language_model.model.layers.6.mlp.gate_proj.weight",
+            "mlp.up_proj.weight": "language_model.model.layers.6.mlp.up_proj.weight",
+            "per_layer_input_gate.weight": "language_model.model.layers.6.per_layer_input_gate.weight",
+            "per_layer_projection.weight": "language_model.model.layers.6.per_layer_projection.weight",
+            "post_attention_layernorm.weight": "language_model.model.layers.6.post_attention_layernorm.weight",
+            "post_feedforward_layernorm.weight": "language_model.model.layers.6.post_feedforward_layernorm.weight",
+            "post_per_layer_input_norm.weight": "language_model.model.layers.6.post_per_layer_input_norm.weight",
+            "pre_feedforward_layernorm.weight": "language_model.model.layers.6.pre_feedforward_layernorm.weight",
+            "self_attn.o_proj.weight": "language_model.model.layers.6.self_attn.o_proj.weight",
+            "self_attn.q_norm.weight": "language_model.model.layers.6.self_attn.q_norm.weight",
+            "self_attn.q_proj.weight": "language_model.model.layers.6.self_attn.q_proj.weight",
+            "language_model.model.per_layer_model_projection.weight[rows]": "language_model.model.per_layer_model_projection.weight[384:448]",
+            "language_model.model.per_layer_projection_norm.weight": "language_model.model.per_layer_projection_norm.weight"
+          }
+        },
+        {
+          "name": "layer7",
+          "bindings": {
+            "input_layernorm.weight": "language_model.model.layers.7.input_layernorm.weight",
+            "layer_scalar": "language_model.model.layers.7.layer_scalar",
+            "mlp.down_proj.weight": "language_model.model.layers.7.mlp.down_proj.weight",
+            "mlp.gate_proj.weight": "language_model.model.layers.7.mlp.gate_proj.weight",
+            "mlp.up_proj.weight": "language_model.model.layers.7.mlp.up_proj.weight",
+            "per_layer_input_gate.weight": "language_model.model.layers.7.per_layer_input_gate.weight",
+            "per_layer_projection.weight": "language_model.model.layers.7.per_layer_projection.weight",
+            "post_attention_layernorm.weight": "language_model.model.layers.7.post_attention_layernorm.weight",
+            "post_feedforward_layernorm.weight": "language_model.model.layers.7.post_feedforward_layernorm.weight",
+            "post_per_layer_input_norm.weight": "language_model.model.layers.7.post_per_layer_input_norm.weight",
+            "pre_feedforward_layernorm.weight": "language_model.model.layers.7.pre_feedforward_layernorm.weight",
+            "self_attn.o_proj.weight": "language_model.model.layers.7.self_attn.o_proj.weight",
+            "self_attn.q_norm.weight": "language_model.model.layers.7.self_attn.q_norm.weight",
+            "self_attn.q_proj.weight": "language_model.model.layers.7.self_attn.q_proj.weight",
+            "language_model.model.per_layer_model_projection.weight[rows]": "language_model.model.per_layer_model_projection.weight[448:512]",
+            "language_model.model.per_layer_projection_norm.weight": "language_model.model.per_layer_projection_norm.weight"
+          }
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "block_sliding_shared",
+      "entry": "block",
+      "args": [
+        {
+          "value": "A",
+          "role": "hidden"
+        }
+      ],
+      "results": [
+        {
+          "value": "AP",
+          "role": "hidden_out"
+        }
+      ],
+      "states": [
+        "kv_k[4]",
+        "kv_v[4]"
+      ],
+      "values": [
+        {
+          "id": "A",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        },
+        {
+          "id": "B",
+          "shape": [
+            1,
+            1,
+            256
+          ],
+          "dtype": "fp32",
+          "layout": "std"
+        }
+      ],
+      "ops": [
+        {
+          "id": "op0",
+          "kind": "mlx.RMSNorm",
+          "operands": [
+            "A",
+            "J"
+          ],
+          "results": [
+            "AX"
+          ],
+          "attrs": {
+            "eps": 9.999999974752427e-07
+          },
+          "provenance": {
+            "primitive": "RMSNorm",
+            "params": [
+              "language_model.model.layers.6.input_layernorm.weight"
+            ],
+            "passes": []
+          }
+        }
+      ]
+    }
+  ]
+}

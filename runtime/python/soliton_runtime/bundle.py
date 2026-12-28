@@ -17,13 +17,14 @@ FORMAT, VERSION = "soliton-bundle", 1
 # The fields schema v1 defines for each step op, state kind and pipeline; any other makes the reader refuse the bundle.
 STEP_FIELDS = {op: frozenset({"op", "in", "out", "attrs"}) for op in (
     "host.kv_window", "host.row_mask", "host.conv_select", "host.decay_scale", "host.logits_merge", "host.sample")}
-STEP_FIELDS |= {**dict.fromkeys(("host.embedding_lookup", "host.image_patches"),
+STEP_FIELDS |= {**dict.fromkeys(("host.embedding_lookup", "host.image_patches", "host.cluster_sample"),
                                 frozenset({"op", "table", "in", "out", "attrs"})),
                 "predict": frozenset({"op", "function", "in", "out", "repeat", "states"}),
                 "host.rope_tables": frozenset({"op", "partial_dims", "in", "out", "attrs"}),
                 "host.make_mask": frozenset({"op", "kind", "in", "out", "attrs"}),
                 "host.kv_store": frozenset({"op", "pattern", "in", "out", "attrs"})}
-STATE_FIELDS = {"kv": frozenset({"kind", "layers", "shape_per_layer", "dtype", "buckets", "pattern", "names"}),
+STATE_FIELDS = {"kv": frozenset({"kind", "layers", "shape_per_layer", "dtype", "buckets", "pattern", "names",
+                                 "owner"}),
                 "conv": frozenset({"kind", "layers", "shape_per_layer", "dtype", "update", "names"}),
                 "recurrent": frozenset({"kind", "layers", "shape_per_layer", "dtype", "update", "decay", "scale",
                                         "names"})}
@@ -126,8 +127,8 @@ def named_paths(manifest):
 
 
 def tables(component):
-    """The tables a component's `host.embedding_lookup` steps name, and the positions a `host.image_patches` step
-    reads, each once, in order. A lookup without one reads the
+    """The tables a component's `host.embedding_lookup` steps name, the positions a `host.image_patches` step reads and
+    the clusters of a `host.cluster_sample` step, each once, in order. A lookup without one reads the
     pipeline's embedding; one that scales its rows or takes some of their columns names its table, so that a reader
     that knows neither refuses the step."""
     steps = (s for program in component.get("step_programs", {}).values() for s in program)
