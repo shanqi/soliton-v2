@@ -16,6 +16,7 @@ from test_prototype import (  # noqa: F401 - fixtures
     borrowing,
     drafted,
     gemma4,
+    joined,
     picture_prompt,
     pictured,
     speculating,
@@ -166,12 +167,14 @@ def test_a_staged_prefill_through_two_segments_gives_the_prototypes_logits(lib, 
 
 
 @pytest.mark.parametrize("prefill", [True, False])
-def test_shared_and_windowed_kv_give_the_prototypes_logits(lib, gemma4, prefill):  # noqa: F811
+@pytest.mark.parametrize("family", ["gemma4", "joined"])
+def test_shared_and_windowed_kv_give_the_prototypes_logits(lib, request, family, prefill):
     """The gemma4 bundle (two tables of token rows, KV caches of two shapes, windows of them, blocks that share the
     caches of a segment before theirs): the prototype's tokens and logits, bit for bit, then again after a reset; a
     prompt's chunks go through a segment before the next, so each prefill function loads once, and those of the two
-    segments that own no cache, whose hidden rows no step reads, not at all."""
-    path, _, _ = gemma4
+    segments that own no cache, whose hidden rows no step reads, not at all. The same where a call's windows and new
+    rows are joined."""
+    path = request.getfixturevalue(family)[0]
     want_tokens, want_logits = prototype_run(path, PROMPT, 6, prefill)
     with binding.open(path, units="cpu_only") as bundle, bundle.session() as session:
         for _ in range(2):
@@ -449,7 +452,7 @@ def test_verifying_a_bundle_holds_a_chunk_at_a_time_not_the_bundle(lib, tiny, tm
 
 # ------------------------------------------------------------------------------- the speculative driver (ABI 2)
 
-@pytest.mark.parametrize("family", ["speculating", "borrowing"])
+@pytest.mark.parametrize("family", ["speculating", "borrowing", "joined"])
 def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(lib, request, family):
     """With the bundle's drafter (an MTP head, or one that reads the text's KV caches), with plain decode's own
     continuation as the caller's drafts, and with none: each step emits the drafts the verifier accepted and its token
@@ -493,7 +496,7 @@ def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(
 
 
 @pytest.mark.parametrize("resident", ["all", "verify", "verify_decode"])
-@pytest.mark.parametrize("family", ["speculating", "borrowing"])
+@pytest.mark.parametrize("family", ["speculating", "borrowing", "joined"])
 @pytest.mark.parametrize("drafter", ["bundle", "caller"])
 def test_a_speculative_prompt_in_one_call_gives_what_its_calls_do(lib, request, family, drafter, resident):
     """`prompt` of a speculative session against `prefill` and a first step: the same token with the logits row it is

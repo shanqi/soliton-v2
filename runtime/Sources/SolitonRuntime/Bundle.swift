@@ -333,9 +333,7 @@ public struct Step: Sendable {
             return (Set(namedInputs.map(\.binding)).union(states), Set(namedOutputs.map(\.binding)).union(states))
         }
         var reads = Set(inputs), writes = Set(outputs)
-        if op == "host.kv_store", let cache = inputs.first {
-            writes.insert(cache)                       // written in place, named as its output or not
-        }
+        writes.formUnion(stored)                       // written in place, named as its outputs or not
         if op == "host.sample" {
             reads.insert(Stages.sampler)
             writes.insert(Stages.sampler)
@@ -343,6 +341,9 @@ public struct Step: Sendable {
         if !placeholders.isEmpty { reads.insert(Stages.given) }
         return (reads, writes)
     }
+
+    /// The KV caches a `host.kv_store` step writes: its first input, or as many as its `caches`.
+    var stored: [String] { op == "host.kv_store" ? Array(inputs.prefix(max(1, attrs["caches"]?.int ?? 1))) : [] }
 
     /// The tokens whose rows a lookup takes from the caller.
     var placeholders: Set<Int> {
@@ -537,7 +538,7 @@ public struct BundleManifest: Sendable {
                 if step.op == "host.make_mask" && !HostOps.masks(step.attrs) {
                     out.insert("\(step.op) pattern \(BundleSchema.python(step.attrs["pattern"]))")
                 }
-                if step.op == "host.kv_store" && !(step.outputs.isEmpty || step.outputs == Array(step.inputs.prefix(1))) {
+                if step.op == "host.kv_store" && !(step.outputs.isEmpty || step.outputs == step.stored) {
                     out.insert("host.kv_store results bound to another name than their cache")
                 }
             }

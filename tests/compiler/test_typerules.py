@@ -219,6 +219,11 @@ def test_the_reference_agrees_with_the_rule(kind):
     ("host.make_mask", [S((), "int32")], {"pattern": "readonly_io", "capacity": 8, "chunk": 1, "window": 4},
      "window"),
     ("host.kv_window", [S((1, 8, 1, 6)), S((), "int32")], {"window": 7}, "a window of 7 over 6 columns"),
+    ("host.kv_window", [S((1, 8, 1, 6))], {"window": 4}, "takes a cache and the offset"),
+    ("host.kv_window", [S((1, 8, 1, 6)), S((1, 4, 1, 7)), S((), "int32")], {"window": 4}, "a cache .* beside one"),
+    ("host.kv_store", [S((1, 8, 1, 6)), S((1, 4, 1, 6)), S((1, 11, 1, 2)), S((), "int32")], {"caches": 2},
+     "new columns"),
+    ("host.kv_store", [S((1, 8, 1, 6)), S((1, 8, 1, 2)), S((), "int32")], {"caches": 0}, "a store into 0 caches"),
     ("host.make_mask", [S((), "int32")], {"pattern": "paged", "capacity": 8, "chunk": 1}, "KV pattern 'paged'"),
     ("host.make_mask", [S((), "int32")], {"pattern": "state_blend", "capacity": 4, "chunk": 2, "window": 4},
      "one row after a write"),
@@ -330,3 +335,10 @@ def test_a_lookup_takes_a_range_of_a_tables_columns_and_a_scale():
     for scale in (0.0, -1.0, float("inf"), float("nan")):
         with pytest.raises(ir.TypeRuleError, match="a scale of"):
             ir.infer("host.embedding_lookup", [table, ids], {"scale": scale})
+
+
+def test_a_window_and_a_store_of_several_caches_hold_all_their_channels():
+    caches, at = [S((1, 8, 1, 6)), S((1, 4, 1, 6))], S((), "int32", 3)
+    assert ir.infer("host.kv_window", [*caches, at], {"window": 4}) == [((1, 12, 1, 4), "fp32")]
+    assert ir.infer("host.kv_store", [*caches, S((1, 12, 1, 2)), at], {"caches": 2}) == [
+        ((1, 8, 1, 6), "fp32"), ((1, 4, 1, 6), "fp32")]

@@ -156,9 +156,9 @@ def make_mask(args, attrs):
 @reference("host.kv_window")
 def kv_window(args, attrs):
     """The cache columns of positions offset − W … offset − 1, for `window` W, or with the pattern `state_blend` of
-    offset − W + 1 … offset; zeros before position 0."""
-    cache, w = np.asarray(args[0]), attrs["window"]
-    end = _int(args[1]) + (attrs.get("pattern") == "state_blend")
+    offset − W + 1 … offset; zeros before position 0. Of several caches, one's channels after another's."""
+    cache, w = np.concatenate([np.asarray(a) for a in args[:-1]], 1), attrs["window"]
+    end = _int(args[-1]) + (attrs.get("pattern") == "state_blend")
     rows = cache[..., max(0, end - w):end]
     return [np.concatenate([np.zeros((*cache.shape[:3], w - rows.shape[3]), cache.dtype), rows], -1)]
 
@@ -197,12 +197,14 @@ def conv_select(args, attrs):
 @reference("host.kv_store")
 def kv_store(args, attrs):
     """The `readonly_io` host write: new columns (1, C, 1, S) into the cache (1, C, 1, T) from the offset, skipping
-    padded columns past the length."""
-    cache, new, offset = args[0], args[1], _int(args[2])
-    n = _int(args[3]) if len(args) > 3 else new.shape[3]
-    out = np.array(cache)
-    out[..., offset:offset + n] = new[..., :n]
-    return [out]
+    padded columns past the length; or into `caches` caches, each one's channels of the columns after another's."""
+    count = attrs.get("caches", 1)
+    out, new, offset = [np.array(a) for a in args[:count]], args[count], _int(args[count + 1])
+    n, at = _int(args[count + 2]) if len(args) > count + 2 else new.shape[3], 0
+    for cache in out:
+        cache[..., offset:offset + n] = new[:, at:at + cache.shape[1], :, :n]
+        at += cache.shape[1]
+    return out
 
 
 @reference("host.logits_merge")

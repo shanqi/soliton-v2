@@ -155,12 +155,14 @@ def _mask_known(attrs):
 
 def kv_window(session, args, attrs):
     """The cache columns of positions offset − W … offset − 1, for `window` W, or with the pattern `state_blend` of
-    offset − W + 1 … offset; zeros before position 0."""
-    cache, w = args[0], attrs["window"]
-    end = _int(args[1]) + (attrs.get("pattern") == "state_blend")
-    rows = cache[..., max(0, end - w):end]
-    out = np.zeros((*cache.shape[:3], w), cache.dtype)
-    out[..., w - rows.shape[3]:] = rows
+    offset − W + 1 … offset; zeros before position 0. Of several caches, one's channels after another's."""
+    *caches, offset = args
+    w, end = attrs["window"], _int(offset) + (attrs.get("pattern") == "state_blend")
+    out, at = np.zeros((1, sum(c.shape[1] for c in caches), 1, w), caches[0].dtype), 0
+    for cache in caches:
+        rows = cache[..., max(0, end - w):end]
+        out[:, at:at + cache.shape[1], :, w - rows.shape[3]:] = rows
+        at += cache.shape[1]
     return [out]
 
 
@@ -184,13 +186,17 @@ def conv_select(session, args, attrs):
 
 def kv_store(session, args, attrs):
     """The `readonly_io` write of new columns (1, C, 1, S) into the cache (1, C, 1, T) from the offset, skipping
-    padded columns past the length; in place, as the cache is the session's."""
-    cache, new, offset = args[0], np.asarray(args[1]), _int(args[2])
-    n = _int(args[3]) if len(args) > 3 else new.shape[3]
-    if offset + n > cache.shape[3]:
-        raise BundleError(f"the KV cache holds {cache.shape[3]} positions; writing {n} at {offset} overflows it")
-    cache[..., offset:offset + n] = new[..., :n]
-    return [cache]
+    padded columns past the length; in place, as the cache is the session's. Into `caches` caches, each one's
+    channels of the columns after another's."""
+    count = attrs.get("caches", 1)
+    caches, new, offset = args[:count], np.asarray(args[count]), _int(args[count + 1])
+    n, at = _int(args[count + 2]) if len(args) > count + 2 else new.shape[3], 0
+    if offset + n > caches[0].shape[3]:
+        raise BundleError(f"the KV cache holds {caches[0].shape[3]} positions; writing {n} at {offset} overflows it")
+    for cache in caches:
+        cache[..., offset:offset + n] = new[:, at:at + cache.shape[1], :, :n]
+        at += cache.shape[1]
+    return list(caches)
 
 
 def logits_merge(session, args, attrs):
@@ -325,7 +331,7 @@ def unsupported(component):
                     op == "host.make_mask" and not _mask_known(attrs):
                 out.add(f"{op} pattern {step.get('pattern', attrs.get('pattern'))}")
             if op == "host.kv_store" and not isinstance(step.get("out"), dict) and \
-                    _bindings(step.get("out")) not in ([], _bindings(step.get("in"))[:1]):
+                    _bindings(step.get("out")) not in ([], _stored(step)):
                 out.add("host.kv_store results bound to another name than their cache")   # an alias of it per chunk
     return sorted(out)
 
@@ -345,15 +351,20 @@ def placeholders(step):
     return {p["token"] for p in step.get("attrs", {}).get("placeholders", []) if p.get("reads") is None}
 
 
+def _stored(step):
+    """The KV caches a `host.kv_store` step writes: its first input, or as many as its `caches`."""
+    return _bindings(step.get("in"))[:step.get("attrs", {}).get("caches", 1)]
+
+
 def _footprint(step):
-    """The bindings a step reads and those it writes. A `predict` step's states are both, as are a KV store's cache,
-    which it writes in place whether it names it as its output or not, and the sampler of a `host.sample` step."""
+    """The bindings a step reads and those it writes. A `predict` step's states are both, as are a KV store's caches,
+    which it writes in place whether it names them as its outputs or not, and the sampler of a `host.sample` step."""
     if step["op"] == "predict":
         states = set(step.get("states") or ())
         return set(step["in"].values()) | states, set(step["out"].values()) | states
     reads, writes = set(_bindings(step.get("in"))), set(_bindings(step.get("out")))
     if step["op"] == "host.kv_store":
-        writes.add(_bindings(step["in"])[0])
+        writes.update(_stored(step))
     if step["op"] == "host.sample":
         reads.add(SAMPLER)
         writes.add(SAMPLER)

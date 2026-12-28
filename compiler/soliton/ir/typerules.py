@@ -841,26 +841,42 @@ def conv_select(xs, attrs):
     return [((1, 1, w + s, taps), attrs.get("dtype", "fp16"))]
 
 
+def columns(caches):
+    """The shape (1, C, 1, T) of one or more KV caches of one T and dtype, C all their channels."""
+    b, c, one, t = bc1s(caches[0])
+    for x in caches[1:]:
+        need(bc1s(x)[0] == b and matches((x.shape[3],), (t,)) and x.dtype == caches[0].dtype,
+             f"a cache {list(x.shape)} {x.dtype} beside one {list(caches[0].shape)} {caches[0].dtype}")
+        c = c + x.shape[1] if known(c, x.shape[1]) else None
+    return b, c, one, t
+
+
 @rule("host.kv_store")
 def kv_store(xs, attrs):
-    """The cache (1, C, 1, T), the new columns (1, C, 1, S), the offset and optionally the real length."""
-    cache, new, offset, *length = arity(xs, 3, 4)
-    b, c, _, _ = bc1s(cache)
+    """The cache (1, C, 1, T), the new columns (1, C, 1, S), the offset and optionally the real length; or `caches`
+    caches of one T and dtype, and the new columns of each, one's channels after another's."""
+    n = attrs.get("caches", 1)
+    need(isinstance(n, int) and n >= 1, f"a store into {n!r} caches")
+    arity(xs, n + 2, n + 3)
+    caches, new, offset = xs[:n], xs[n], xs[n + 1]
+    b, c, _, _ = columns(caches)
     need(matches(new.shape, (b, c, 1, new.shape[3])), f"new columns {list(new.shape)} against the cache")
     scalar(offset, "the offset")
-    return [(cache.shape, cache.dtype)]
+    return [(x.shape, x.dtype) for x in caches]
 
 
 @rule("host.kv_window")
 def kv_window(xs, attrs):
     """`window` cache columns, (1, C, 1, window), from the cache (1, C, 1, T) by position: those before the offset
-    (`readonly_io`, the default pattern), or those up to and including it, once it is written (`state_blend`)."""
-    cache, offset = arity(xs, 2)
-    b, c, _, t = bc1s(cache)
+    (`readonly_io`, the default pattern), or those up to and including it, once it is written (`state_blend`). Of
+    several caches of one T and dtype before the offset, their windows, one's channels after another's."""
+    need(len(xs) >= 2, f"takes a cache and the offset, not {len(xs)} operands")
+    *caches, offset = xs
+    b, c, _, t = columns(caches)
     scalar(offset, "the offset")
     need(attrs.get("pattern", "readonly_io") in ("readonly_io", "state_blend"), f"KV pattern {attrs.get('pattern')!r}")
     need(not known(t) or attrs["window"] <= t, f"a window of {attrs['window']} over {t} columns")
-    return [((b, c, 1, attrs["window"]), cache.dtype)]
+    return [((b, c, 1, attrs["window"]), caches[0].dtype)]
 
 
 @rule("host.logits_merge")

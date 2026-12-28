@@ -194,6 +194,10 @@ def lower_options(p):
     p.add_argument("--head-shards", type=int, default=4,
                    help="vocabulary shards of the LM head (default 4, the fastest of 4, 8 and 16 on M5: EXP-0022)")
     p.add_argument("--periods", type=int, default=1, help="schedule periods per segment function (default 1)")
+    p.add_argument("--join-caches", action="store_true",
+                   help="hand each segment its KV cache windows as one input and take its new cache rows as one "
+                        "output, which cuts the host's cost of a call of many blocks; the runtime must take host "
+                        "steps over several caches, as those after 0.2.0 do")
     p.add_argument("--verify-states", action="store_true",
                    help="also lower each verify module as its `states` variant, which returns every row's DeltaNet "
                         "states for a rollback (verify_states_t<T>; ADR-042's experiment S-3)")
@@ -393,7 +397,8 @@ def lower(args):
                     **({"encoder_bits": args.encoder_bits} if args.encoder_bits is not None else {})}
         backend = coreml_backend(args.work, args.checkpoint, statistics, fidelity) if args.backend == "coreml" else None
         stage.lower(args.work, args.mode, args.head_shards, args.periods, backend=backend, int8=int8,
-                    verify_states=args.verify_states, decay=decay, encoder_bits=args.encoder_bits)
+                    verify_states=args.verify_states, decay=decay, encoder_bits=args.encoder_bits,
+                    join_caches=args.join_caches)
     except (OSError, ValueError, LookupError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton lower: {e}", file=sys.stderr)
         return 1
@@ -653,6 +658,7 @@ def convert(args):
                 *(a for w in dict.fromkeys(args.int8 or ()) for a in ("--int8", w)),
                 *(("--encoder-bits", args.encoder_bits) if args.encoder_bits is not None else ()),
                 *(("--calibration", args.calibration) if args.calibration is not None else ()),
+                *(("--join-caches",) if args.join_caches else ()),
                 *(("--verify-states",) if args.verify_states else ()),
                 "--decay", args.decay]
     steps = [("author", COMPILER, "author", ref, "-w", work,

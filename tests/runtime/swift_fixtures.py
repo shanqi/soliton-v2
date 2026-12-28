@@ -104,6 +104,19 @@ def host_ops():
             want = lowered.kv_store([np.array(cache, np.float32), *args[1:]], {})[0].astype(np.float16)
             cases.append(case("host.kv_store", args, {}, [want], ["fp16", new_dtype] + ["int32"] * (len(args) - 2),
                               ["fp16"]))
+    drawn_apart = np.random.default_rng(6)
+    caches = [drawn_apart.standard_normal((1, c, 1, 16)).astype(np.float16) for c in (3, 5, 2)]
+    for offset, given in ((4, {}), (16, {}), (5, {"pattern": "state_blend"})):              # several caches at once
+        args, attrs = [*caches, np.array(offset, np.int32)], {"window": 6, **given}
+        cases.append(case("host.kv_window", args, attrs, lowered.kv_window(args, attrs), ["fp16"] * 3 + ["int32"],
+                          ["fp16"]))
+    for new_dtype, length in (("fp16", None), ("fp16", 3), ("fp32", 3)):
+        new = drawn_apart.standard_normal((1, 10, 1, 5)).astype(np.float16 if new_dtype == "fp16" else np.float32)
+        args, attrs = [*caches, new, np.array(2, np.int32)], {"caches": 3}
+        args += [] if length is None else [np.array([length], np.int32)]
+        want = lowered.kv_store([*(np.array(c, np.float32) for c in caches), *args[3:]], attrs)
+        cases.append(case("host.kv_store", args, attrs, [w.astype(np.float16) for w in want],
+                          ["fp16"] * 3 + [new_dtype] + ["int32"] * (len(args) - 4), ["fp16"] * 3))
     for shard_dtype in ("fp16", "fp32"):
         shards = [rng.standard_normal((1, n, 1, 3)).astype(np.float16 if shard_dtype == "fp16" else np.float32)
                   for n in (5, 7, 4)]

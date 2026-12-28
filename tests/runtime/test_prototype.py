@@ -51,13 +51,14 @@ def tokenizer_files():
 
 
 def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", write=None, pictures=False,
-             assistant=False, **text):
+             assistant=False, lower=(), **text):
     """The tiny checkpoint (`write`'s, or write_tiny's, its text config changed by `text`) packaged as a bundle at KV
     capacity `capacity`, with verify (S = 8), its `states` variant and the head at eight rows when `verify`, with its
     MTP drafter as the `mtp` component (its prefill, extend, draft and bare head) when `drafter`, its own picture
     encoder as the `vision` component (for 72 patches) when `pictures`, the tiny gemma4 drafter as the `assistant`
     component when `assistant`, its DeltaNet states decaying as `decay` says
-    (ADR-052), its functions planned on the CPU (so degraded): the bundle, its workspace and the checkpoint."""
+    (ADR-052) and lowered with the options `lower`, its functions planned on the CPU (so degraded): the bundle, its
+    workspace and the checkpoint."""
     (root / "tiny").mkdir()
     checkpoint = (write or write_tiny)(root / "tiny", mx.bfloat16, **text)
     for name, contents in tokenizer_files().items():
@@ -78,7 +79,8 @@ def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", wri
                  "mtp.head=8") if drafter else ()),
               *((f"assistant.extend=1,{capacity}", f"assistant.draft=1,{capacity}") if assistant else ())]
     assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s))) == 0
-    assert run("lower", work, *(("--verify-states",) if verify else ()), "--decay", decay) == 0     # named: ADR-053
+    options = (*(("--verify-states",) if verify else ()), "--decay", decay, *lower)                 # named: ADR-053
+    assert run("lower", work, *options) == 0
     coreml = work / "lowered" / "coreml"
     index = json.loads((coreml / "functions.json").read_text())
     plan = {"format": "soliton-residency", "format_version": 1, "packages": {
@@ -114,6 +116,17 @@ def gemma4(tmp_path_factory):
     """The tiny gemma4 checkpoint (two segments whose blocks own KV caches, sliding-window ones among them, then two
     whose blocks share those) packaged as a bundle, its workspace, and MLX's model of it in float32."""
     path, work, checkpoint = packaged(tmp_path_factory.mktemp("gemma4"), write=gemma4_configs.write_tiny)
+    model, _ = load_model(checkpoint)
+    model.set_dtype(mx.float32)
+    return path, work, model
+
+
+@pytest.fixture(scope="module")
+def joined(tmp_path_factory):
+    """`borrowing`'s bundle with each call's KV cache windows and new rows joined (`--join-caches`), its workspace, and
+    MLX's model of it in float32."""
+    path, work, checkpoint = packaged(tmp_path_factory.mktemp("joined"), verify=True, assistant=True,
+                                      write=gemma4_configs.write_tiny, lower=("--join-caches",))
     model, _ = load_model(checkpoint)
     model.set_dtype(mx.float32)
     return path, work, model
@@ -191,7 +204,8 @@ class InterpretedSession(prototype.Session):
         super().__init__(runtime)
         self.persistent = {k: v.astype(np.float32) for k, v in self.persistent.items()}
         self.index = json.loads((work / "lowered" / "coreml" / "functions.json").read_text())
-        self.modules = {m: ir.loads((work / "lowered" / "text" / m).read_text()) for m in self.index["calls"]}
+        self.modules = {m: ir.loads((work / "lowered" / "text" / m).read_text()) for m in self.index["calls"]
+                        if "/" not in m}                # another component's, which this session does not run
         store = cli.weight_store(work)
         self.weights = {m: P5.bind(module, store) for m, module in self.modules.items()}
 
@@ -361,6 +375,11 @@ def test_stages_keep_the_order_each_chunk_sees():
         return [[program.index(s) for s in group] for group in prototype.stages(program, {"kv[0]", "kv[1]", "s[0]"})]
 
     assert order() == [[0, 2], [1, 4], [3, 5]]
+    two = [*program[:5], host("host.kv_store", ["kv[1]", "kv[2]", "new1", "position"], ["kv[1]", "kv[2]"])]
+    two[5]["attrs"] = {"caches": 2}                 # one store of two caches: both are KV caches, written with b
+    two[3] = call("b.f", {"x": "h1", "m": "mask", "k": "kv[1]", "k2": "kv[2]"}, {"y": "h2", "n": "new1"})
+    assert [[two.index(s) for s in group] for group in prototype.stages(two, {"kv[0]", "kv[1]", "kv[2]", "s[0]"})] == \
+        [[0, 2], [1, 4], [3, 5]]
     program[3]["in"]["k0"] = "kv[0]"                # b reads the cache stored in a's stage
     assert order() == [[0, 2], [1, 4], [3, 5]]
     program[4]["in"][1] = "new1"                    # b makes the columns: a's next chunk would miss them
@@ -1065,3 +1084,21 @@ def test_core_ml_runs_a_bundle_of_shared_and_windowed_kv_within_fp16s_error(gemm
     errs, agree, margins = errors(model, PROMPT, tokens, logits)
     assert max(errs) < 3e-2 and all(a or m < 2 * e for a, m, e in zip(agree, margins, errs, strict=True)), \
         (errs, agree, margins)
+
+
+def test_a_bundle_of_joined_caches_runs_as_the_one_of_each_apart(gemma4, joined):
+    """Fewer host steps and call ports, over several caches each (P10b); the interpreter's logits the same bits, a
+    prefill's stages the same, and Core ML's logits within its fp16 error of MLX's."""
+    steps = {name: json.loads((path / "manifest.json").read_text())["components"][0]["step_programs"]["decode_t128"]
+             for name, (path, _, _) in (("apart", gemma4), ("joined", joined))}
+    kinds = {name: collections.Counter(s["op"] for s in program) for name, program in steps.items()}
+    assert (kinds["apart"]["host.kv_window"], kinds["joined"]["host.kv_window"]) == (8, 6)
+    assert kinds["joined"]["host.kv_store"] < kinds["apart"]["host.kv_store"] == 12
+    runs = [InterpretedSession(prototype.Runtime(path, "cpu_only"), work) for path, work, _ in (gemma4, joined)]
+    (tokens, want), (again, got) = (session.generate(PROMPT, 6) for session in runs)
+    assert tokens == again
+    np.testing.assert_array_equal(np.stack(got), np.stack(want))
+    assert len(runs[0].staged["prefill_t128", False]) == len(runs[1].staged["prefill_t128", False])
+    tokens, logits = prototype.Session(prototype.Runtime(joined[0], "cpu_only")).generate(PROMPT, 6)
+    errs, agree, margins = errors(joined[2], PROMPT, tokens, logits)
+    assert max(errs) < 3e-2 and all(a or m < 2 * e for a, m, e in zip(agree, margins, errs, strict=True)), errs

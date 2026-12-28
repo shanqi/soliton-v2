@@ -23,6 +23,12 @@ import Testing
     func order() -> [[Int]] { Stages.of(program, persistent: ["kv[0]", "kv[1]", "s[0]"]) }
 
     #expect(order() == [[0, 2], [1, 4], [3, 5]])
+    var two = program                                        // one store of two caches: both KV caches, written with b
+    two[3] = call("b.f", [("x", "h1"), ("m", "mask"), ("k", "kv[1]"), ("k2", "kv[2]")], [("y", "h2"), ("n", "new1")])
+    two[5] = step(0, op: "host.kv_store", inputs: ["kv[1]", "kv[2]", "new1", "position"], outputs: ["kv[1]", "kv[2]"],
+                  attrs: ["caches": .number("2")])
+    #expect(two[5].footprint.writes == ["kv[1]", "kv[2]"])
+    #expect(Stages.of(two, persistent: ["kv[0]", "kv[1]", "kv[2]", "s[0]"]) == [[0, 2], [1, 4], [3, 5]])
     let b = program[3]
     program[3] = call("b.f", [("x", "h1"), ("m", "mask"), ("k", "kv[1]"), ("k0", "kv[0]")],
                       [("y", "h2"), ("n", "new1")])         // b reads the cache stored in a's stage

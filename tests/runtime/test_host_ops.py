@@ -139,6 +139,24 @@ def test_kv_store(offset, length):
     np.testing.assert_array_equal(np.asarray(got[0], np.float32), want[0].astype(np.float16).astype(np.float32))
 
 
+def test_a_window_and_a_store_of_several_caches():
+    """One cache's channels after another's, as each alone; a store writes every cache in place."""
+    rng, at = np.random.default_rng(3), np.array(7, np.int32)
+    caches = [rng.standard_normal((1, c, 1, 16)).astype(np.float16) for c in (3, 5, 2)]
+    for attrs in ({"window": 6}, {"window": 6, "pattern": "state_blend"}):
+        got = prototype.kv_window(FakeSession(), [*caches, at], attrs)
+        same(got, lowered.kv_window([*caches, at], attrs))
+        np.testing.assert_array_equal(got[0], np.concatenate(
+            [prototype.kv_window(FakeSession(), [c, at], attrs)[0] for c in caches], 1))
+    new, lengths = rng.standard_normal((1, 10, 1, 5)).astype(np.float16), np.array([3])
+    mine = [c.copy() for c in caches]
+    got = prototype.kv_store(FakeSession(), [*mine, new, at, lengths], {"caches": 3})
+    same(got, lowered.kv_store([*caches, new, at, lengths], {"caches": 3}))
+    assert len(got) == 3 and all(a is b for a, b in zip(got, mine, strict=True))
+    for g, c, (a, b) in zip(got, caches, ((0, 3), (3, 8), (8, 10)), strict=True):
+        np.testing.assert_array_equal(g, lowered.kv_store([c, new[:, a:b], at, lengths], {})[0])
+
+
 def test_logits_merge_and_greedy_sample():
     rng = np.random.default_rng(2)
     shards = [rng.standard_normal((1, n, 1, 3)).astype(np.float32) for n in (5, 7, 4)]

@@ -255,6 +255,17 @@ func digest(_ tensors: [Tensor]) -> String {
     }
     _ = try HostOps.kvStore([cache, new, try int(5, shape: []), try int(3)])     // three real columns fit
     #expect(throws: SolitonError.self) { _ = try HostOps.kvStore([cache, new, try int(0, shape: []), try int(5)]) }
+    // of several caches: as many channels as they have together, one capacity, and no fewer arguments than it says
+    let other = try Tensor(.float16, [1, 3, 1, 8]), both = try Tensor(.float16, [1, 5, 1, 4]), at = try int(4, shape: [])
+    #expect(try HostOps.kvStore([cache, other, both, at], ["caches": .number("2")]).count == 2)
+    #expect(throws: SolitonError.self) { try HostOps.kvStore([cache, other, new, at], ["caches": .number("2")]) }
+    #expect(throws: SolitonError.self) { try HostOps.kvStore([cache, both, at], ["caches": .number("3")]) }
+    #expect(throws: SolitonError.self) { try HostOps.kvStore([cache, both, at], ["caches": .number("0")]) }
+    let shorter = try Tensor(.float16, [1, 3, 1, 6])
+    #expect(throws: SolitonError.self) { try HostOps.kvStore([cache, shorter, both, at], ["caches": .number("2")]) }
+    #expect(throws: SolitonError.self) {
+        try HostOps.outputs("host.kv_window", [cache, shorter, at], ["window": .number("4")], table: nil)
+    }
 }
 
 /// A KV cache on an IOSurface-backed pixel buffer: contiguous like a page-aligned tensor, the host's writes through its

@@ -42,11 +42,16 @@ enum HostOps {
             guard !overflow else { throw SolitonError.format("a mask of capacity \(t) and chunk \(s)") }
             return [(dtype, [1, attrs["pattern"]?.string == "state_blend" ? t : keys, 1, s])]
         case "host.kv_window":
-            let cache = try arg(args, 0), w = try int(attrs["window"], "window")
+            let cache = try arg(args, 0), w = try int(attrs["window"], "window"), caches = args.dropLast()
             guard cache.shape.count == 4, w > 0, w <= cache.shape[3] else {
                 throw SolitonError.format("a window of \(w) over a KV cache \(cache.shape)")
             }
-            return [(cache.dtype, Array(cache.shape[0..<3]) + [w])]
+            guard caches.dropFirst().allSatisfy({
+                $0.dtype == cache.dtype && $0.shape.count == 4 && $0.shape[0] == 1
+                    && $0.shape[2...] == cache.shape[2...]
+            }) else { throw SolitonError.format("one window over the KV caches \(caches.map(\.shape))") }
+            let channels = caches.dropFirst().reduce(cache.shape[1]) { $0 + $1.shape[1] }
+            return [(cache.dtype, [cache.shape[0], channels, cache.shape[2], w])]
         case "host.row_mask":
             return [(dtype, [1, 1, 1, try int(attrs["chunk"], "chunk")])]
         case "host.conv_select":
@@ -86,7 +91,7 @@ enum HostOps {
         case "host.kv_window": try kvWindow(args, attrs, outputs[0])
         case "host.row_mask": try rowMask(args, attrs, outputs[0])
         case "host.conv_select": try convSelect(args, attrs, outputs[0])
-        case "host.kv_store": return [try kvStore(args)]
+        case "host.kv_store": return try kvStore(args, attrs)
         case "host.logits_merge": logitsMerge(args, outputs[0])
         case "host.sample": try sample(args, outputs[0], env)
         case "host.cluster_sample": try clusterSample(args, attrs, outputs[0], env)
@@ -304,19 +309,24 @@ enum HostOps {
     }
 
     /// The cache columns (1, C, 1, W) of positions offset − W … offset − 1, for `window` W, or with the pattern
-    /// `state_blend` of offset − W + 1 … offset; zeros before position 0.
+    /// `state_blend` of offset − W + 1 … offset; zeros before position 0. The arguments are the caches, one's channels
+    /// after another's, and then the position.
     static func kvWindow(_ args: [Tensor], _ attrs: [String: JSON], _ out: Tensor) throws {
-        let cache = try arg(args, 0), t = cache.shape[3], w = out.shape[3]
-        let at = try arg(args, 1).scalar(), offset = at + (attrs["pattern"]?.string == "state_blend" ? 1 : 0)
+        let t = try arg(args, 0).shape[3], w = out.shape[3]
+        let at = try arg(args, max(1, args.count - 1)).scalar()
+        let offset = at + (attrs["pattern"]?.string == "state_blend" ? 1 : 0)
         guard at >= 0, offset <= t else {
             throw SolitonError.capacity("the KV cache holds \(t) positions; a window that ends at \(offset) is past it")
         }
-        try cache.ensureHostAccess()
-        let rows = cache.count / t, size = cache.byteCount / cache.count, n = min(w, offset)
-        for r in 0..<rows {
-            let to = out.pointer + r * w * size
-            memset(to, 0, (w - n) * size)
-            (to + (w - n) * size).copyMemory(from: cache.pointer + (r * t + offset - n) * size, byteCount: n * size)
+        let size = out.dtype.size, n = min(w, offset)
+        var to = out.pointer
+        for cache in args.dropLast() {
+            try cache.ensureHostAccess()
+            for r in 0..<cache.count / t {
+                memset(to, 0, (w - n) * size)
+                (to + (w - n) * size).copyMemory(from: cache.pointer + (r * t + offset - n) * size, byteCount: n * size)
+                to += w * size
+            }
         }
     }
 
@@ -340,31 +350,52 @@ enum HostOps {
     }
 
     /// The `readonly_io` write of new columns (…, S) into the cache (…, T) from the offset, skipping padded columns
-    /// past the length; in place, as the cache is the session's.
-    static func kvStore(_ args: [Tensor]) throws -> Tensor {
-        let cache = try arg(args, 0), new = try arg(args, 1), offset = try arg(args, 2).scalar()
-        guard let t = cache.shape.last, let s = new.shape.last, cache.shape.dropLast() == new.shape.dropLast() else {
-            throw SolitonError.runtime("a KV store of new columns \(new.shape) into a cache \(cache.shape)")
+    /// past the length; in place, as the cache is the session's. Into `caches` caches, each one's channels of the
+    /// columns after another's.
+    @discardableResult
+    static func kvStore(_ args: [Tensor], _ attrs: [String: JSON] = [:]) throws -> [Tensor] {
+        let count = try attrs["caches"].map { try int($0, "caches") } ?? 1
+        guard count >= 1, count < args.count else {
+            throw SolitonError.format("a KV store into \(count) caches with \(args.count) arguments")
         }
-        let n = args.count > 3 ? try args[3].scalar() : s
+        let caches = args[..<count], cache = args[0], new = args[count], offset = try arg(args, count + 1).scalar()
+        /// The caches' shape but for their capacity, the channels of all of them.
+        func columns() -> [Int]? {
+            if count == 1 { return cache.shape.dropLast() }
+            guard caches.allSatisfy({
+                $0.shape.count == 4 && $0.shape[0] == 1 && $0.shape[2...] == cache.shape[2...]
+            }) else { return nil }
+            return [1, caches.reduce(0) { $0 + $1.shape[1] }, cache.shape[2]]
+        }
+        guard let t = cache.shape.last, let s = new.shape.last, columns() == Array(new.shape.dropLast()) else {
+            throw SolitonError.runtime("a KV store of new columns \(new.shape) into "
+                                       + caches.map { "a cache \($0.shape)" }.joined(separator: ", "))
+        }
+        let n = args.count > count + 2 ? try args[count + 2].scalar() : s
         guard n >= 0 && n <= s && offset >= 0 else {
             throw SolitonError.runtime("a KV store of \(n) of \(s) columns at \(offset)")
         }
         guard offset + n <= t else {
             throw SolitonError.capacity("the KV cache holds \(t) positions; writing \(n) at \(offset) overflows it")
         }
-        guard cache.dtype == .float16 else { throw SolitonError.runtime("a KV cache of \(cache.dtype), not fp16") }
-        try cache.ensureHostAccess()
-        let rows = cache.count / max(t, 1), dst = cache.halves()
-        for r in 0..<rows {
-            switch new.dtype {
-            case .float16:
-                memcpy(dst.baseAddress! + r * t + offset, new.halves().baseAddress! + r * new.rowStride, 2 * n)
-            default:
-                for k in 0..<n { dst[r * t + offset + k] = Float16(new.float(at: r * s + k)) }
+        if let other = caches.first(where: { $0.dtype != .float16 }) {
+            throw SolitonError.runtime("a KV cache of \(other.dtype), not fp16")
+        }
+        var row = 0                                             // of the new columns
+        for cache in caches {
+            try cache.ensureHostAccess()
+            let dst = cache.halves()
+            for r in 0..<cache.count / max(t, 1) {
+                switch new.dtype {
+                case .float16:
+                    memcpy(dst.baseAddress! + r * t + offset, new.halves().baseAddress! + row * new.rowStride, 2 * n)
+                default:
+                    for k in 0..<n { dst[r * t + offset + k] = Float16(new.float(at: row * s + k)) }
+                }
+                row += 1
             }
         }
-        return cache
+        return Array(caches)
     }
 
     /// Shards' logits (1, V_j, 1, S) to (S, V).

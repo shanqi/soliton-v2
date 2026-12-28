@@ -1,8 +1,9 @@
 """Stage 3's IR half (02-workflow.md): each module of the workspace's traced/<component>/ through the passes into
 lowered/<component>/, under the same file name (and a verify module's `states` variant beside it, when asked for). A
 module takes PIPELINE in the fidelity mode, then P10 (a stack's segments and step program, the head's vocabulary
-shards and its program) and the device's precision, and must then pass the verifier, whose Neural Engine rules apply
-to it; a component's entry points must declare every state they share alike. A drafter's modules (a component of kind
+shards and its program), P10b when asked for (a call's cache ports joined) and the device's precision, and must then
+pass the verifier, whose Neural Engine rules apply to it; a component's entry points must declare every state they
+share alike. A drafter's modules (a component of kind
 `draft` in the authored spec: the mtp head, ADR-045) take the stage's mode, without its int8 selectors, and its bare
 head DRAFT_HEAD in every mode: a draft's encodings change how many drafts are accepted, never the text. An encoder's
 modules (a component of kind `encoder`: a picture encoder) take 8 bits a weight where the stage's mode compresses the
@@ -22,7 +23,7 @@ from collections import Counter
 
 from soliton import ir
 
-from . import PIPELINE, layout, linear_attention, partition, precision
+from . import PIPELINE, joining, layout, linear_attention, partition, precision
 from . import weights as P5
 
 COMPONENT = "text"           # the main component; the others' modules name theirs in their metadata
@@ -50,12 +51,14 @@ def unlowered(module):
     return [(k, len(v), v[:2]) for k, v in sorted(left.items())]
 
 
-def lower_module(module, mode, head_shards=1, periods=1, int8=(), variant=None, decay="plain", most=8, policy="ne"):
+def lower_module(module, mode, head_shards=1, periods=1, int8=(), variant=None, decay="plain", most=8, policy="ne",
+                 join_caches=False):
     """One traced module lowered: the passes (P5 in `mode`, the weights the `int8` selectors choose int8-pc, in at
     most `most` bits; P8b's DeltaNet states decaying as `decay` says, ADR-052), the partition and the device's
     precision. Its metadata's `lowering` records a compute `policy` other than the Neural Engine's. `variant`
     "states" lowers a verify module so that it also returns each row's DeltaNet states (P8b's `positions`;
-    ADR-042's S-3), recorded in its metadata's `lowering`, beside a decay other than plain. ValueError for a
+    ADR-042's S-3), recorded in its metadata's `lowering`, beside a decay other than plain; `join_caches` hands each
+    call its KV cache windows, and takes its new cache rows, joined (P10b). ValueError for a
     module traced on the CPU, a variant of another entry point, ops the passes leave that no device runs (named
     with the parameters they read), or a module that fails the verifier."""
     trace = module.metadata.get("trace", {})
@@ -79,7 +82,8 @@ def lower_module(module, mode, head_shards=1, periods=1, int8=(), variant=None, 
     if left:
         raise ValueError("the passes left ops no device runs: " + "; ".join(
             f"{kind} × {n} (e.g. {', '.join(examples)})" for kind, n, examples in left))
-    module = precision.run(partition.run(module, periods))
+    module = partition.run(module, periods)
+    module = precision.run(joining.run(module) if join_caches else module)
     problems = ir.verify(module)
     if problems:
         raise ValueError(f"the lowered module fails the verifier: {'; '.join(problems[:3])}"
@@ -215,11 +219,12 @@ def left_plain(module):
 
 
 def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None, int8=(), verify_states=False,
-          decay="plain", encoder_bits=None):
+          decay="plain", encoder_bits=None, join_caches=False):
     """Stage 3 for the workspace `work` in fidelity mode `mode`, the weights the `int8` selectors choose int8-pc (P5),
     the DeltaNet states decaying as `decay` says (P8b; ADR-052), an encoder's weights in `encoder_bits` bits
     (encoding_of):
-    each head in `head_shards` vocabulary shards, each stack in segments of `periods` schedule periods; with
+    each head in `head_shards` vocabulary shards, each stack in segments of `periods` schedule periods, their calls'
+    KV cache windows and new rows joined with `join_caches` (P10b); with
     `verify_states`, each verify module a second time as its `states` variant (variant_file); then
     `backend(directory, modules)`, if given, writes the back end's output for the lowered modules (by key,
     module_key) into the new lowered/ before it replaces the old. Returns the IR files written. ValueError, before the
@@ -261,7 +266,8 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None,
                 key = module_key(component, name)
                 try:
                     module = lower_module(traced_module, own_mode, head_shards if entry == "head" else 1, periods,
-                                          own_int8, variant, decay, most, POLICIES.get(kinds[component], "ne"))
+                                          own_int8, variant, decay, most, POLICIES.get(kinds[component], "ne"),
+                                          join_caches)
                 except ValueError as e:
                     raise ValueError(f"{key}: {e}") from None
                 (partial / component / name).write_text(ir.dumps(module))
