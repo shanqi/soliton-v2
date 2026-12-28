@@ -304,6 +304,25 @@ def test_a_components_shapes_are_checked_against_its_spec(checkpoint, drafter, t
     assert message in capsys.readouterr().err
 
 
+def test_a_spec_authored_with_other_verify_rows_is_traced_and_lowered_at_them(checkpoint, drafter, tmp_path, capsys):
+    """The stages after the author stage take the rows from the authored spec, with no option of their own: 4 rows for
+    the text's verify, the drafter's extend and their heads, and no 8; the modules lower and pass the verifier."""
+    work = tmp_path / "work"
+    assert run("author", checkpoint, "-w", work, "--component", f"mtp={drafter}", "--verify-rows", "4") == 0
+    spec = authoring.author(checkpoint, components={"mtp": drafter}, verify=4)
+    assert [s[:2] for s in stage.shapes_of(spec)] == [
+        ("decode", 1), ("prefill", 64), ("verify", 4), ("head", 1), ("head", 4), ("mtp.prefill", 64),
+        ("mtp.extend", 4), ("mtp.draft", 1), ("mtp.head", 1), ("mtp.head", 4)]
+    assert run("trace", checkpoint, "-w", work, "--shape", "verify=8,32") == 1
+    assert "verify takes S = 4 new tokens per call, not 8" in capsys.readouterr().err
+    shapes = ("verify=4,32", "head=4", "mtp.extend=4,32", "mtp.head=4")
+    assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s))) == 0
+    for path in ("text/verify@S4,T32", "text/head@S4", "mtp/extend@S4,T32", "mtp/head@S4"):
+        module = ir.loads((work / "traced" / f"{path}.ir.json").read_text())
+        assert module.metadata["trace"]["seq_len"] == 4 and ir.verify(lower_stage.lower_module(module, "exact")) == []
+    assert set(cli.weight_store(work).tensors) == set(cli.weight_store(work, checkpoint).tensors)
+
+
 def test_trace_needs_the_components_the_spec_was_authored_with(checkpoint, drafter, tmp_path):
     work = tmp_path / "work"
     authoring.write_authored(checkpoint, work, components={"mtp": drafter})

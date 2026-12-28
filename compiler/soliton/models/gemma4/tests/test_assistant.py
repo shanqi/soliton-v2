@@ -137,5 +137,14 @@ def test_every_quantization_of_the_drafter_is_authored(tmp_path):
         assert type(assistant.load(d).pre_projection) is (nn.Linear if bits is None else nn.QuantizedLinear)
 
 
+def test_other_verify_rows_leave_the_drafter_s_one_row(component):
+    """Its extend takes the last accepted row alone, however many rows a verify call takes."""
+    main, d, _ = component
+    spec = authoring.author(main, components={assistant.NAME: d}, verify=4)
+    rows = {c.name: {e.name: e.seq_len for e in c.entry_points} for c in spec.components}
+    assert rows == {"text": {"decode": 1, "prefill": 64, "verify": 4, "head": 1},
+                    assistant.NAME: {"extend": 1, "draft": 1}}
+
+
 def test_the_component_names_its_stock_definition():
     assert assistant.DEFINITION == stock.__name__ and ASSISTANT.reference == "mlx-vlm"

@@ -182,7 +182,8 @@ def test_a_conversion_is_the_staged_commands(checkpoint, staged, stand_in, tmp_p
 
 
 def test_every_option_reaches_its_stage(checkpoint, spawned, tmp_path):
-    """Each option on the command line of the stage that takes it: the component to author; the device and the
+    """Each option on the command line of the stage that takes it: the component and the verify rows to author; the
+    device and the
     buckets' shapes to trace; the mode, int8 selectors (once each), calibration, shards, periods, states variant and
     decay to lower; the checkpoint to lower and package; leave to package a degraded bundle."""
     calls, _ = spawned
@@ -207,9 +208,11 @@ def test_every_option_reaches_its_stage(checkpoint, spawned, tmp_path):
                     ref, "--allow-degraded"]),
         (compiler, ["verify", str(out)]), (compiler, ["inspect", str(out)])]
     calls.clear()
-    assert soliton("convert", ref, "-o", out, "-w", work, "--component", "mtp=drafter") == 0
-    assert calls[1] == (compiler, ["author", ref, "-w", str(work), "--component", "mtp=drafter"])
+    assert soliton("convert", ref, "-o", out, "-w", work, "--component", "mtp=drafter", "--verify-rows", "4",
+                   "--join-caches") == 0
+    assert calls[1] == (compiler, ["author", ref, "-w", str(work), "--component", "mtp=drafter", "--verify-rows", "4"])
     assert calls[2] == (compiler, ["trace", ref, "-w", str(work), "--device", "gpu"])     # the spec's shapes
+    assert "--join-caches" in calls[3][1] and "--verify-rows" not in calls[3][1]
 
 
 def test_the_decay_is_two_part_unless_asked_and_always_reaches_the_lowering(checkpoint, spawned, tmp_path):

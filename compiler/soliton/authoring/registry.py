@@ -163,10 +163,34 @@ def extra_component(family, name, directory, main):
     return component
 
 
-def author(directory, family=None, components=None):
+def verifying(spec, rows):
+    """`spec` with `rows` rows a verify call, a token and rows − 1 drafts, in place of its family's number: those of its
+    `verify` entry points, and of the `extend` ones that take a verify call's rows (as many as it, not one that takes
+    the last of them alone). ValueError when it has no verify entry point, or for fewer than two rows."""
+    entries = [e for c in spec.components for e in c.entry_points]
+    own = {e.seq_len for e in entries if e.name == "verify"}
+    if not own:
+        raise ValueError(f"the {spec.family} model package has no verify entry point to give {rows} rows")
+    if rows < 2:
+        raise ValueError(f"a verify call takes a token and at least one draft: 2 rows or more, not {rows}")
+    for e in entries:
+        if e.name in ("verify", "extend") and e.seq_len in own:
+            e.seq_len = rows
+    return spec
+
+
+def verify_rows(authored):
+    """The rows a verify call takes in the spec at `authored` (authored/spec.json), to author its checkpoint again as it
+    was; None when it has no verify entry point."""
+    components = json.loads(pathlib.Path(authored).read_text())["components"]
+    return next((e["seq_len"] for c in components for e in c["entry_points"] if e["name"] == "verify"), None)
+
+
+def author(directory, family=None, components=None, verify=None):
     """The ModelSpec of the checkpoint in `directory`, with a component for each of `components` ({name: directory of
-    its own checkpoint}); GuardError when the family refuses a checkpoint, ValueError when a config.json is not a JSON
-    object or the family authors no such component."""
+    its own checkpoint}) and `verify` rows a verify call (verifying; None for the family's own number); GuardError when
+    the family refuses a checkpoint, ValueError when a config.json is not a JSON object, the family authors no such
+    component or its verify call cannot take such rows."""
     directory = pathlib.Path(directory)
     config_bytes, config = read_config(directory)
     family = family or resolve(config)
@@ -179,7 +203,7 @@ def author(directory, family=None, components=None):
     spec.guards = passed
     spec.config_keys = record_keys(family.config_levels, config)
     spec.components += [extra_component(family, name, d, config) for name, d in sorted((components or {}).items())]
-    return spec
+    return spec if verify is None else verifying(spec, verify)
 
 
 def sha256_file(path):
@@ -221,17 +245,18 @@ def files_of(directory):
             for p in sorted(pathlib.Path(directory).iterdir()) if p.is_file()}
 
 
-def write_authored(directory, work, family=None, components=None):
+def write_authored(directory, work, family=None, components=None, verify=None):
     """Stage 1's artifacts in work/authored/ (02-workflow.md): spec.json; overrides.json, each override and marker
     with its target, reason and parity test; source.json, the checkpoint's repo, revision, file hashes, host files,
     license and MLX definition, and under `components` the same for each component authored from a checkpoint of its
-    own (`components`, {name: directory}). Returns the ModelSpec; FileNotFoundError when a host file is missing.
+    own (`components`, {name: directory}). `verify` as author() takes it; the spec's entry points record it. Returns
+    the ModelSpec; FileNotFoundError when a host file is missing.
     authored/ is built aside and replaces the old one only when the whole stage succeeds, as traced/ and lowered/
     are: a checkpoint that cannot be hashed leaves the old spec.json beside the old source.json, never a new one
     beside a stale one."""
     directory, work = pathlib.Path(directory), pathlib.Path(work)
     family = family or resolve(read_config(directory)[1])
-    spec = author(directory, family, components)
+    spec = author(directory, family, components, verify)
     host = family.host_files(directory) if family.host_files else {}
     out, partial = work / "authored", work / "authored.partial"
     shutil.rmtree(partial, ignore_errors=True)

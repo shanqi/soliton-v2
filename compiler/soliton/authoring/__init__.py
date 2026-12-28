@@ -18,6 +18,7 @@ from .registry import (
     resolve,
     source_of,
     toolchain,
+    verify_rows,
     write_authored,
 )
 from .spec import (
@@ -40,4 +41,4 @@ __all__ = ["FIDELITY_MODES", "FORMAT", "FORMAT_VERSION", "HOST_STAGES", "Checkpo
            "ModelSpec", "Override", "Pipeline", "StateSpec", "UnknownFamily", "author", "check_guards",
            "extra_component",
            "families", "file_digest", "installed", "keys_guard", "license_of", "namespace_with", "read_checkpoint",
-           "record_keys", "register", "resolve", "source_of", "toolchain", "write_authored"]
+           "record_keys", "register", "resolve", "source_of", "toolchain", "verify_rows", "write_authored"]

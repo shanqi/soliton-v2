@@ -20,6 +20,7 @@ from test_prototype import (  # noqa: F401 - fixtures
     picture_prompt,
     pictured,
     speculating,
+    speculating_in_fours,
     speculating_two_part,
     tiny,
     two_segments,
@@ -452,7 +453,7 @@ def test_verifying_a_bundle_holds_a_chunk_at_a_time_not_the_bundle(lib, tiny, tm
 
 # ------------------------------------------------------------------------------- the speculative driver (ABI 2)
 
-@pytest.mark.parametrize("family", ["speculating", "borrowing", "joined"])
+@pytest.mark.parametrize("family", ["speculating", "speculating_in_fours", "borrowing", "joined"])
 def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(lib, request, family):
     """With the bundle's drafter (an MTP head, or one that reads the text's KV caches), with plain decode's own
     continuation as the caller's drafts, and with none: each step emits the drafts the verifier accepted and its token
@@ -537,6 +538,21 @@ def test_a_drafter_that_reads_the_texts_caches_drafts_four_a_step(lib, borrowing
                     assert session.stats()["drafted_tokens"] == step * most
                 stats = session.stats()
                 assert stats["snapshots"] == stats["restores"] == stats["replayed_rows"] == 0
+
+
+def test_a_step_drafts_no_more_than_a_verify_call_takes(lib, speculating_in_fours, joined):  # noqa: F811
+    """Four rows are a token and three drafts: the most a session may ask for, and what the drafter that drafts four of
+    its own accord drafts there."""
+    for path, *_ in (speculating_in_fours, joined):
+        with binding.open(path, units="cpu_only") as bundle:
+            with pytest.raises(binding.SolitonError, match="at most 3 drafts"):
+                bundle.session(driver="speculative", depth=4)
+            for depth in (0, 3):
+                with bundle.session(driver="speculative", depth=depth) as session:
+                    session.prefill(PROMPT[:-1])
+                    token = session.speculate(PROMPT[-1])[-1]
+                    session.speculate(token)
+                    assert session.stats()["drafted_tokens"] == 3
 
 
 def test_generate_without_logits_copies_none_out(lib, speculating, monkeypatch):  # noqa: F811

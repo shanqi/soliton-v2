@@ -65,7 +65,15 @@ def add_author(subparsers):
     p.add_argument("--component", type=component, action="append", metavar="NAME=CHECKPOINT",
                    help="also author component NAME from a checkpoint of its own (a directory or a cached repo id), "
                         "such as mtp=mlx-community/Qwen3.8-27B-MTP-4bit@<revision> for the MTP drafter; repeatable")
+    verify_rows_option(p)
     p.set_defaults(handler=author)
+
+
+def verify_rows_option(p):
+    """The option of `soliton author` that `soliton convert` shares."""
+    p.add_argument("--verify-rows", type=int, metavar="S",
+                   help="rows a verify call takes, the last accepted token and up to S - 1 drafts, instead of the "
+                        "model package's number (8): fewer cost each call less, and allow a shorter draft")
 
 
 def component(text):
@@ -85,7 +93,8 @@ def author(args):
         return 2
     try:
         components = {name: checkpoint_directory(ref) for name, ref in args.component or []}
-        spec = authoring.write_authored(checkpoint_directory(args.checkpoint), args.work, components=components)
+        spec = authoring.write_authored(checkpoint_directory(args.checkpoint), args.work, components=components,
+                                        verify=args.verify_rows)
     except (OSError, ValueError, authoring.UnknownFamily, authoring.GuardError) as e:
         print(f"soliton author: {e}", file=sys.stderr)
         return 1
@@ -233,7 +242,7 @@ def weight_store(work, checkpoint=None):
         source = json.loads(authored.read_text())["source"]
         checkpoint = f"{source['repo']}@{source['revision']}" if source.get("revision") else source["repo"]
     directory, components = checkpoint_directory(checkpoint), authored_components(work)
-    spec = authoring.author(directory, components=components)
+    spec = authoring.author(directory, components=components, verify=authoring.verify_rows(authored))
     if authored.read_text() != spec.dumps():
         raise ValueError(f"{directory} is not the checkpoint {authored} was authored from, or its spec has changed: "
                          "re-run soliton author and soliton trace")
@@ -580,6 +589,7 @@ def add_convert(subparsers):
     p.add_argument("--component", type=component, action="append", metavar="NAME=CHECKPOINT",
                    help="also convert component NAME from a checkpoint of its own, as soliton author takes it "
                         "(repeatable)")
+    verify_rows_option(p)
     p.add_argument("--buckets", type=capacities, metavar="T[,T…]",
                    help="the KV capacities to trace each entry point that has one at (default: the spec's)")
     p.add_argument("--device", choices=["gpu", "cpu"], default="gpu", help="the device MLX traces on")
@@ -662,7 +672,8 @@ def convert(args):
                 *(("--verify-states",) if args.verify_states else ()),
                 "--decay", args.decay]
     steps = [("author", COMPILER, "author", ref, "-w", work,
-              *(a for name, target in args.component or [] for a in ("--component", f"{name}={target}"))),
+              *(a for name, target in args.component or [] for a in ("--component", f"{name}={target}")),
+              *(("--verify-rows", args.verify_rows) if args.verify_rows is not None else ())),
              ("trace", COMPILER, "trace", ref, "-w", work, "--device", args.device,
               *(("--buckets", ",".join(map(str, args.buckets))) if args.buckets is not None else ())),
              ("lower", COMPILER, "lower", work, *lowering, "--checkpoint", ref),

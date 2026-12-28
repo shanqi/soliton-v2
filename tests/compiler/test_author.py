@@ -9,6 +9,7 @@ import jsonschema
 import pytest
 
 from soliton import authoring, cli
+from soliton.authoring import registry
 from soliton.authoring.registry import installed_version
 from soliton.models.qwen3_5 import host_files
 from soliton.models.qwen3_5.tests.configs import real, tiny_drafter, write_tiny, write_tiny_drafter
@@ -212,6 +213,43 @@ def test_a_component_from_a_checkpoint_of_its_own_is_authored_beside_the_text(ti
     assert "components" not in json.loads((plain / "authored" / "source.json").read_text())
 
 
+def test_a_verify_call_takes_the_rows_asked_for(tiny_pair, tmp_path, capsys):
+    """`--verify-rows 4`: the text's verify entry point and the drafter's extend, which takes a verify call's rows, in 4
+    rows each instead of the family's 8; the rest of the spec, and the spec without the option, as they are."""
+    main, drafter = tiny_pair
+    specs = []
+    for name, asked in (("plain", ()), ("eight", ("--verify-rows", "8")), ("four", ("--verify-rows", "4"))):
+        assert run("author", main, "-w", tmp_path / name, "--component", f"mtp={drafter}", *asked) == 0
+        specs.append(json.loads((tmp_path / name / "authored" / "spec.json").read_text()))
+        assert authoring.verify_rows(tmp_path / name / "authored" / "spec.json") == (4 if name == "four" else 8)
+    assert "verify(S=4)" in capsys.readouterr().out
+    plain, eight, four = specs
+    jsonschema.validate(four, SCHEMA)
+    assert plain == eight != four
+    changed = [(c["name"], e["name"], e["seq_len"])
+               for c, own in zip(four["components"], plain["components"], strict=True)
+               for e, was in zip(c["entry_points"], own["entry_points"], strict=True) if e != was]
+    assert changed == [("text", "verify", 4), ("mtp", "extend", 4)]
+    for c in four["components"]:
+        for e in c["entry_points"]:
+            e["seq_len"] = 8 if e["name"] in ("verify", "extend") else e["seq_len"]
+    assert four == plain
+
+
+def test_rows_no_verify_call_takes_are_refused(tiny_pair, tmp_path, capsys):
+    main, _ = tiny_pair
+    for rows in ("1", "0", "-4"):
+        assert run("author", main, "-w", tmp_path / "w", "--verify-rows", rows) == 1
+        assert f"2 rows or more, not {rows}" in capsys.readouterr().err
+    assert not (tmp_path / "w").exists()
+    spec = authoring.author(main)
+    spec.components[0].entry_points = [e for e in spec.components[0].entry_points if e.name != "verify"]
+    with pytest.raises(ValueError, match="qwen3_5 model package has no verify entry point to give 4 rows"):
+        registry.verifying(spec, 4)
+    (tmp_path / "spec.json").write_text(spec.dumps())
+    assert authoring.verify_rows(tmp_path / "spec.json") is None
+
+
 def test_component_refusals_end_in_a_message(tiny_pair, tmp_path, capsys):
     main, drafter = tiny_pair
     work = tmp_path / "work"
@@ -234,8 +272,6 @@ def test_a_failed_author_leaves_the_old_authored_whole(tmp_path, monkeypatch):
     """authored/ is built aside and renamed: when the checkpoint cannot be hashed (a file that goes unreadable, an
     interrupt) the old spec.json stays beside the old source.json, never a new spec beside a stale source; a later
     author replaces both."""
-    from soliton.authoring import registry
-
     (tmp_path / "tiny").mkdir()
     checkpoint = write_tiny(tmp_path / "tiny")
     work = tmp_path / "w"

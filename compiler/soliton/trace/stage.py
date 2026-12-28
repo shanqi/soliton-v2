@@ -17,7 +17,7 @@ from mlx.utils import tree_flatten
 from mlx_lm.utils import load_model
 
 from soliton import ir
-from soliton.authoring import author, resolve
+from soliton.authoring import author, resolve, verify_rows
 from soliton.authoring.registry import read_config
 
 from . import replay
@@ -387,10 +387,10 @@ def trace(directory, work, shapes=None, device="gpu", check=True, log=print, com
     directory, work = pathlib.Path(directory), pathlib.Path(work)
     components = {name: pathlib.Path(d) for name, d in (components or {}).items()}
     family = resolve(read_config(directory)[1])
-    spec = author(directory, family, components)
     authored = work / "authored" / "spec.json"
     if not authored.is_file():
         raise FileNotFoundError(f"{authored} is missing: run soliton author first")
+    spec = author(directory, family, components, verify_rows(authored))
     if authored.read_text() != spec.dumps():
         raise ValueError(f"{authored} differs from the checkpoint's spec now (with the components given: "
                          f"{', '.join(components) or 'none'}): re-run soliton author")

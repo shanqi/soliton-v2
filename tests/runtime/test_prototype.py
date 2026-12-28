@@ -53,7 +53,8 @@ def tokenizer_files():
 def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", write=None, pictures=False,
              assistant=False, lower=(), **text):
     """The tiny checkpoint (`write`'s, or write_tiny's, its text config changed by `text`) packaged as a bundle at KV
-    capacity `capacity`, with verify (S = 8), its `states` variant and the head at eight rows when `verify`, with its
+    capacity `capacity`, with verify (S = 8, or `verify` rows where it is a number, as `--verify-rows` gives them), its
+    `states` variant and the head at as many rows when `verify`, with its
     MTP drafter as the `mtp` component (its prefill, extend, draft and bare head) when `drafter`, its own picture
     encoder as the `vision` component (for 72 patches) when `pictures`, the tiny gemma4 drafter as the `assistant`
     component when `assistant`, its DeltaNet states decaying as `decay` says
@@ -70,13 +71,16 @@ def packaged(root, capacity=128, verify=False, drafter=False, decay="plain", wri
     if assistant:
         (root / "drafter").mkdir()
         gemma4_configs.write_assistant(root / "drafter", mx.float16)
+    rows = 8 if verify is True else verify
     assert run("author", checkpoint, "-w", work, *(("--component", f"mtp={root / 'drafter'}") if drafter else ()),
+               *(("--verify-rows", str(rows)) if verify and verify is not True else ()),
                *(("--component", f"vision={checkpoint}") if pictures else ()),
                *(("--component", f"assistant={root / 'drafter'}") if assistant else ())) == 0
     shapes = [f"decode=1,{capacity}", f"prefill=64,{capacity}", "head=1",
-              *((f"verify=8,{capacity}", "head=8") if verify else ()), *(("vision.encode=72",) if pictures else ()),
-              *((f"mtp.prefill=64,{capacity}", f"mtp.extend=8,{capacity}", f"mtp.draft=1,{capacity}", "mtp.head=1",
-                 "mtp.head=8") if drafter else ()),
+              *((f"verify={rows},{capacity}", f"head={rows}") if verify else ()),
+              *(("vision.encode=72",) if pictures else ()),
+              *((f"mtp.prefill=64,{capacity}", f"mtp.extend={rows or 8},{capacity}", f"mtp.draft=1,{capacity}",
+                 "mtp.head=1", f"mtp.head={rows or 8}") if drafter else ()),
               *((f"assistant.extend=1,{capacity}", f"assistant.draft=1,{capacity}") if assistant else ())]
     assert run("trace", checkpoint, "-w", work, *(a for s in shapes for a in ("--shape", s))) == 0
     options = (*(("--verify-states",) if verify else ()), "--decay", decay, *lower)                 # named: ADR-053
@@ -123,9 +127,9 @@ def gemma4(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def joined(tmp_path_factory):
-    """`borrowing`'s bundle with each call's KV cache windows and new rows joined (`--join-caches`), its workspace, and
-    MLX's model of it in float32."""
-    path, work, checkpoint = packaged(tmp_path_factory.mktemp("joined"), verify=True, assistant=True,
+    """`borrowing`'s bundle with each call's KV cache windows and new rows joined (`--join-caches`) and four rows a
+    verify call (`--verify-rows 4`), its workspace, and MLX's model of it in float32."""
+    path, work, checkpoint = packaged(tmp_path_factory.mktemp("joined"), verify=4, assistant=True,
                                       write=gemma4_configs.write_tiny, lower=("--join-caches",))
     model, _ = load_model(checkpoint)
     model.set_dtype(mx.float32)
@@ -158,6 +162,14 @@ def speculating(tmp_path_factory):
     """The tiny checkpoint packaged with verify, its `states` variant and the head at eight rows, and its MTP drafter:
     a `speculative` pipeline names the text and the drafter (ABI 2, ADR-048). The bundle and its workspace."""
     path, work, _ = packaged(tmp_path_factory.mktemp("speculating"), verify=True, drafter=True)
+    return path, work
+
+
+@pytest.fixture(scope="module")
+def speculating_in_fours(tmp_path_factory):
+    """`speculating`'s bundle with four rows a verify call and an extend call (`--verify-rows 4`): the bundle and its
+    workspace."""
+    path, work, _ = packaged(tmp_path_factory.mktemp("speculating_in_fours"), verify=4, drafter=True)
     return path, work
 
 
