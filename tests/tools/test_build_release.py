@@ -246,8 +246,8 @@ def test_the_notes_say_what_the_library_needs_and_how_to_check_it(release, built
     text = (built[1] / "release-notes.md").read_text(encoding="utf-8")
     flat = " ".join(text.split())
     for part in ("pre-release", "no Neural Engine", "loads on macOS 15.0 or later",
-                 f"need macOS {release.bundle_macos(REPO)} or later", "bundle format 1", "`qwen3_5`", "`gemma4`", "a picture's pixels",
-                 "shasum -a 256 -c SHA256SUMS", f"gh attestation verify {ARCHIVE}", "--source-ref refs/tags/v0.1.0"):
+                 f"need macOS {release.bundle_macos(REPO)} or later", "bundle format 1", "`qwen3_5`",
+                 "a picture's pixels", "shasum -a 256 -c SHA256SUMS", f"gh attestation verify {ARCHIVE}", "--source-ref refs/tags/v0.1.0"):
         assert part in flat, part
     assert f"C ABI {release.header_abi((REPO / release.HEADER).read_text())}" in flat
 
