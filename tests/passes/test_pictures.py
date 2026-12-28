@@ -133,9 +133,10 @@ def test_an_encoder_takes_8_bits_unless_asked_for_4(traced, mode, bits, encoding
     assert len([f for f in module.functions if f.entry != "encode"]) == 1                 # one package's one function
 
 
-@pytest.mark.parametrize("mode, bits", [("fp16", None), ("int8-pc", 8), ("lut4-g16-pc", 4)])
+@pytest.mark.parametrize("mode, bits", [("fp16", None), ("int8-pc", 8), ("lut4-g16-pc", 4), ("exact", None)])
 def test_the_encoder_runs_on_the_cpu_as_the_interpreter_does(traced, mode, bits):
-    """Its one function, emitted in float32: attention by Core ML's own operation, projections as matrix products."""
+    """Its one function, emitted in float32: attention by Core ML's own operation, and projections as matrix products,
+    but for exact codes', which are grouped convs."""
     module = lowered(traced, "/pictures", mode, bits)
     weights, data = P5.bind(module, traced["store/pictures"]), given(traced["encode/pictures"][0])
     f, instance = module.functions[1], module.templates[0].instances[0].name
@@ -146,7 +147,7 @@ def test_the_encoder_runs_on_the_cpu_as_the_interpreter_does(traced, mode, bits)
            for op in b.operations]
     assert ops.count("scaled_dot_product_attention") == 2 and "softmax" not in ops
     convs = sum(op.kind == "ne.conv1x1" for op in f.ops)          # matrix products, as the GPU computes them faster
-    assert convs and ops.count("linear") == convs and "conv" not in ops
+    assert convs and (ops.count("linear"), ops.count("conv") > 0) == ((0, True) if mode == "exact" else (convs, False))
     got = model.predict({n: inputs[p.value] for p, n in zip(f.args, coreml.names(f.args), strict=True)})
     np.testing.assert_allclose(got[coreml.output_names(f)[0]], want, rtol=0, atol=2e-5 * float(np.abs(want).max()))
 

@@ -272,12 +272,15 @@ class ByRows:
     the MIL value in that order, C (1, C, 1, S) as (1, 1, S, C) and D (1, H, D, S) as (1, H, S, D). A conv makes the
     first and attention the second; a reshape between channels and heads goes from one to the other, and an elementwise
     op, a reduction, a slice or a concat of such a value stays in its order. Anything else reads the value in the IR's
-    order (`columns`), transposed once. Of a function of the Neural Engine's, nothing."""
+    order (`columns`), transposed once. Of a function of the Neural Engine's, nothing, nor of one with grouped convs
+    (exact codes, whose biases go with their groups' sums): on macOS 27.3.1 Core ML computes a sum over groups that lies
+    between two transposes wrong, on any device, where the function has summed over the same axis before."""
     C, D = (0, 2, 3, 1), (0, 1, 3, 2)
 
     def __init__(self, module, f, values):
-        self.values, self.held, self.on = values, {}, \
-            module.metadata.get("lowering", {}).get("compute_policy", "ne") == "gpu"
+        self.values, self.held = values, {}
+        self.on = module.metadata.get("lowering", {}).get("compute_policy", "ne") == "gpu" and \
+            all(op.kind != "ne.grouped_conv1x1" for op in f.ops)
         others = {o for op in f.ops for i, o in enumerate(op.operands) if op.kind != "ne.conv1x1" or i != 1}
         # the weights read as (O, I) matrices: those that 1x1 convs alone read, as their weights
         self.matrices = {op.operands[1] for op in f.ops if self.on and op.kind == "ne.conv1x1" and
