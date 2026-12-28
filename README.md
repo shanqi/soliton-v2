@@ -44,14 +44,15 @@ rungs. The rungs' state, as `compiler/soliton/models/qwen3_5/__init__.py` record
 Beside the contract's family, `compiler/soliton/models/gemma4/` holds Gemma 4's text decoder (E2B's shape:
 per-layer embeddings, sliding-window and full attention, KV caches that blocks share). Its tiny random config
 converts, and both runtimes run its bundle on Core ML's CPU within fp16's error of MLX. The 4-bit E2B checkpoint
-converts with every function `ne_planned`; it has not been traced or evaluated on a macOS its bundle supports yet. So
-does the text model of the checkpoint Google trained for mobile, once written as an MLX checkpoint with the limits its
-projections were trained with (`soliton` has no converter for that yet).
+converts with every function `ne_planned`, and so does the text model of the checkpoint Google trained for mobile, once
+written as an MLX checkpoint with the limits its projections were trained with (`soliton` has no converter for that
+yet). Time profiles of both on an M5 Max with macOS 27.3.1 show Neural Engine requests, and no GPU work, while they read
+a prompt and while they write. `soliton placement`'s own trace and the eval gates have not been run on them there.
 
 Its picture encoder is a component of its own, which the GPU runs, as attention over thousands of patches at once is an
 order of magnitude faster there: `--component vision=<checkpoint>` adds it, with 8 bits a weight or, with
 `--encoder-bits 4`, 4, given a checkpoint that stores the encoder quantized. E2B's converts with its function planned
-wholly on the GPU, and has not been evaluated on a macOS its bundle supports either. Both runtimes make a prompt's rows
+wholly on the GPU, where the same profiles show it run; it has no eval gate yet. Both runtimes make a prompt's rows
 of a picture; in the C interface, `soliton_encode_picture` gives them and `soliton_prefill_rows` takes them. `soliton
 run` takes text alone, and neither audio nor the drafter is supported.
 

@@ -18,15 +18,15 @@ SUPPORT = [
      "runtime, and the Swift runtime with the prototype"),
     ("Gemma 4 E2B 4-bit (mlx-community/gemma-4-e2b-it-4bit)", "decode, prefill, verify, head",
      "exact, int8-pc, lut4-g32, lut4-g16-pc",
-     "converted, every function planned on the Neural Engine at L1 (ne_planned); not traced there, and not evaluated "
-     "on a macOS its bundle supports"),
+     "converted, every function planned on the Neural Engine at L1 (ne_planned); time profiles on macOS 27.3.1 show "
+     "Neural Engine requests while it reads and writes; not evaluated on a macOS its bundle supports"),
     ("Gemma 4 E2B trained for mobile (google/gemma-4-E2B-it-qat-mobile-ct), its text model written as an MLX "
      "checkpoint with its projections' limits", "decode, prefill, verify, head", "lut4-g16-pc",
      "as the 4-bit checkpoint, each weight in the 2, 4 or 8 bits it was trained with; `soliton` has no converter to "
      "that MLX checkpoint yet"),
     ("the picture encoder of the mobile checkpoint, written as an MLX checkpoint, the vision component", "encode",
      "lut4-g16-pc, with 8 or 4 bits a weight", "converted, its function planned on the GPU, the component's compute "
-     "policy, at L1; not evaluated on a macOS its bundle supports"),
+     "policy, at L1, and run there in time profiles on macOS 27.3.1; not evaluated on a macOS its bundle supports"),
     ("tiny random picture encoder (2 layers, 72 patches), the vision component", "encode", "exact, fp16, int8-pc, "
      "lut4-g16-pc", "authoring, parity with mlx-vlm and pass tests; its function run by Core ML on the CPU"),
 ]
