@@ -46,6 +46,9 @@ public final class Tensor {
     public let dtype: DType
     public let shape: [Int]
     public let count: Int
+    /// Elements from one row (of the last dimension) to the next: as many as a row has, or more where a call's result
+    /// lies on a surface whose rows are padded (`surface(_:padded:)`). `float(at:)` counts the elements alone.
+    let rowStride: Int
     public private(set) var pointer: UnsafeMutableRawPointer
     let array: MLMultiArray?
     let surface: CVPixelBuffer?
@@ -68,6 +71,7 @@ public final class Tensor {
         self.dtype = dtype
         self.shape = shape
         count = elements
+        rowStride = shape.last ?? 1
         let bytes = max(size, 1)
         let rounded = (bytes + Tensor.alignment - 1) / Tensor.alignment * Tensor.alignment
         var memory: UnsafeMutableRawPointer?
@@ -94,8 +98,9 @@ public final class Tensor {
     }
 
     /// A zeroed fp16 tensor on an IOSurface-backed pixel buffer (OneComponent16Half, the last dimension its width),
-    /// or nil where the buffer would not hold the tensor contiguously (a padded row, a rank below 2).
-    public static func surface(_ shape: [Int]) -> Tensor? {
+    /// or nil where the buffer would not hold the tensor contiguously (a padded row, a rank below 2). With `padded`, a
+    /// row may be: that is how the Neural Engine lays out narrow rows, so it can write a result there itself.
+    public static func surface(_ shape: [Int], padded: Bool = false) -> Tensor? {
         guard shape.count >= 2, let width = shape.last, width > 0, shape.allSatisfy({ $0 > 0 }) else { return nil }
         var elements = 1
         for d in shape {
@@ -108,13 +113,17 @@ public final class Tensor {
         let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
         guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_OneComponent16Half, attributes,
                                   &buffer) == kCVReturnSuccess, let buffer,
-              CVPixelBufferGetBytesPerRow(buffer) == width * 2 else { return nil }
-        let array = MLMultiArray(pixelBuffer: buffer, shape: shape.map { NSNumber(value: $0) })
-        guard array.strides.map(\.intValue) == strides(shape), array.dataType == .float16 else { return nil }
-        return Tensor(surface: buffer, array: array, shape: shape)
+              case let bytes = CVPixelBufferGetBytesPerRow(buffer), bytes == width * 2 || padded && bytes % 2 == 0 else {
+            return nil
+        }
+        let array = MLMultiArray(pixelBuffer: buffer, shape: shape.map { NSNumber(value: $0) }), row = bytes / 2
+        guard array.strides.map(\.intValue) == strides(shape.dropLast() + [row]), array.dataType == .float16 else {
+            return nil
+        }
+        return Tensor(surface: buffer, array: array, shape: shape, rowStride: row)
     }
 
-    private init?(surface: CVPixelBuffer, array: MLMultiArray, shape: [Int]) {
+    private init?(surface: CVPixelBuffer, array: MLMultiArray, shape: [Int], rowStride: Int) {
         guard CVPixelBufferLockBaseAddress(surface, []) == kCVReturnSuccess else { return nil }
         guard let base = CVPixelBufferGetBaseAddress(surface) else {
             CVPixelBufferUnlockBaseAddress(surface, [])
@@ -123,11 +132,12 @@ public final class Tensor {
         dtype = .float16
         self.shape = shape
         count = shape.reduce(1, *)
+        self.rowStride = rowStride
         pointer = base
         self.array = array
         self.surface = surface
         lockedForHost = true
-        memset(base, 0, count * 2)
+        memset(base, 0, extent * 2)
     }
 
     deinit {
@@ -143,6 +153,8 @@ public final class Tensor {
     /// stays with the device from call to call, and whatever does touch it (a snapshot, a reset) takes it back first
     /// (`ensureHostAccess`); a KV cache is taken back after every call, for the host's store.
     var isCarriedState = false
+    /// Whether it holds a KV cache, which a call that takes it on a surface is handed without a copy (`kvHandOvers`).
+    var isCache = false
 
     /// Hands a surface tensor to the device for a call: the host lock released, so that the call sees the host's
     /// writes. A page-aligned tensor needs nothing. Returns whether it released the lock.
@@ -203,6 +215,19 @@ public final class Tensor {
 
     public var byteCount: Int { count * dtype.size }
 
+    /// Whether the elements lie one after another.
+    var isContiguous: Bool { shape.isEmpty || rowStride == shape[shape.count - 1] }
+
+    /// How many elements the memory holds, the padding of its rows among them.
+    private var extent: Int { isContiguous ? count : count / shape[shape.count - 1] * rowStride }
+
+    /// Where element `i` lies in the memory.
+    @inline(__always)
+    func place(of i: Int) -> Int {
+        guard let width = shape.last, rowStride != width else { return i }
+        return i / width * rowStride + i % width
+    }
+
     static func strides(_ shape: [Int]) -> [Int] {
         var strides = [Int](repeating: 1, count: shape.count)
         for i in stride(from: shape.count - 2, through: 0, by: -1) { strides[i] = strides[i + 1] * shape[i + 1] }
@@ -213,8 +238,9 @@ public final class Tensor {
         UnsafeMutableBufferPointer(start: pointer.assumingMemoryBound(to: Float.self), count: count)
     }
 
+    /// The memory's halves, the padding of its rows among them where it is not contiguous.
     public func halves() -> UnsafeMutableBufferPointer<Float16> {
-        UnsafeMutableBufferPointer(start: pointer.assumingMemoryBound(to: Float16.self), count: count)
+        UnsafeMutableBufferPointer(start: pointer.assumingMemoryBound(to: Float16.self), count: extent)
     }
 
     public func ints() -> UnsafeMutableBufferPointer<Int32> {
@@ -235,11 +261,12 @@ public final class Tensor {
         return n
     }
 
-    public func zero() { memset(pointer, 0, byteCount) }
+    public func zero() { memset(pointer, 0, extent * dtype.size) }
 
     /// Element `i` as a Float, whatever the dtype.
-    func float(at i: Int) -> Float {
-        switch dtype {
+    func float(at element: Int) -> Float {
+        let i = place(of: element)
+        return switch dtype {
         case .float16: Float(halves()[i])
         case .float32: floats()[i]
         case .int32: Float(ints()[i])
@@ -260,14 +287,14 @@ enum StridedCopy {
         let type = try DType(array.dataType)
         let strides = array.strides.map(\.intValue)
         array.withUnsafeBytes { raw in
-            if type == tensor.dtype, let runs = runs(tensor.shape, strides) {
+            if type == tensor.dtype, tensor.isContiguous, let runs = runs(tensor.shape, strides) {
                 for (dst, src, n) in runs {
                     memcpy(tensor.pointer + dst * type.size, raw.baseAddress! + src * type.size, n * type.size)
                 }
                 return
             }
-            walk(tensor.shape, strides) { dst, src in
-                convert(from: raw.baseAddress!, type, src, to: tensor.pointer, tensor.dtype, dst)
+            walk(tensor.shape, strides) { i, src in
+                convert(from: raw.baseAddress!, type, src, to: tensor.pointer, tensor.dtype, tensor.place(of: i))
             }
         }
     }
@@ -277,14 +304,14 @@ enum StridedCopy {
         let type = try DType(array.dataType)
         let strides = array.strides.map(\.intValue)
         array.withUnsafeMutableBytes { raw, _ in
-            if type == tensor.dtype, let runs = runs(tensor.shape, strides) {
+            if type == tensor.dtype, tensor.isContiguous, let runs = runs(tensor.shape, strides) {
                 for (src, dst, n) in runs {
                     memcpy(raw.baseAddress! + dst * type.size, tensor.pointer + src * type.size, n * type.size)
                 }
                 return
             }
-            walk(tensor.shape, strides) { src, dst in
-                convert(from: tensor.pointer, tensor.dtype, src, to: raw.baseAddress!, type, dst)
+            walk(tensor.shape, strides) { i, dst in
+                convert(from: tensor.pointer, tensor.dtype, tensor.place(of: i), to: raw.baseAddress!, type, dst)
             }
         }
     }

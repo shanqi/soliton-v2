@@ -210,6 +210,68 @@ def test_a_pictures_rows_and_answer_are_the_prototypes(lib, pictured, size):  # 
             bundle.picture_rows(0, 5)
 
 
+def near(got, want):
+    """Whether logits are as near as the prefill program's row of a token is to the decode program's: the tiny models'
+    fp16 rounds the two up to 8% of the largest logit apart."""
+    return float(np.abs(got - want).max()) < 0.12 * float(np.abs(want).max())
+
+
+@pytest.mark.parametrize("resident", ["all", "verify"])
+@pytest.mark.parametrize("family", ["tiny", "gemma4", "two_segments"])
+def test_a_prompt_in_one_call_gives_what_its_calls_do(lib, request, family, resident):
+    """`prompt` against `prefill` of all but the last token and `decode` of that one, for prompts that fill chunks and
+    end inside them, and for a second one that goes on from the first: the same position, a token that is its logits'
+    largest, and logits as near as the two programs' rows of one token are, there and in the steps after it. With every
+    function held, a last token that shares a chunk takes fewer calls; without, the calls are the same ones and give
+    the same bits."""
+    path = request.getfixturevalue(family)
+    path = path if family == "two_segments" else path[0]
+    ids = [int(t) for t in np.random.default_rng(6).integers(2, 1024, 240)]
+    with binding.open(path, units="cpu_only", resident=resident) as bundle, bundle.session() as plain, \
+            bundle.session() as session:
+        for n, m in ((79, 5), (65, 1), (64, 40), (1, 2), (2, 66)):
+            for s in (plain, session):
+                s.reset()
+            for part in (ids[:n], ids[n:n + m]):
+                before = [s.stats()["predictions"] for s in (plain, session)]
+                plain.prefill(part[:-1])
+                want, _ = plain.decode(part[-1])
+                token = session.prompt(part)
+                got, calls = session.logits(), [s.stats()["predictions"] - b
+                                                for s, b in zip((plain, session), before, strict=True)]
+                assert token == session.sample() == int(np.argmax(got)) and session.position == plain.position
+                shorter = resident == "all" and (len(part) - 1) % 64 != 0
+                assert calls[1] < calls[0] if shorter else calls[1] == calls[0], (n, m, calls)
+                assert near(got, want) if shorter else resident == "all" or np.array_equal(got, want), (n, m)
+            for token in ids[-3:]:
+                assert near(session.decode(token)[0], plain.decode(token)[0]), (n, m)
+        with pytest.raises(binding.SolitonError, match="SOLITON_E_INVALID"):
+            session.prompt([])
+        with pytest.raises(ValueError, match="rows of shape"):
+            session.prompt([3], rows=np.zeros(4, np.float32))
+
+
+@pytest.mark.parametrize("resident", ["all", "verify"])
+def test_a_pictures_prompt_in_one_call_gives_what_its_calls_do(lib, pictured, resident):  # noqa: F811
+    """`prompt` of a picture's rows and the text around them against `prefill` and `decode`; one that ends in a
+    placeholder, or gives other rows than its placeholders take, is refused with the session as it was."""
+    path, picture = pictured[0], drawn(*PICTURE_SIZES[0])
+    with binding.open(path, units="cpu_only", resident=resident) as bundle, bundle.session() as plain, \
+            bundle.session() as session:
+        for s in (plain, session):
+            s.prepare()
+        rows = bundle.encode_picture(picture)
+        ids = picture_prompt(len(rows))
+        plain.prefill(ids[:-1], rows=rows)
+        want, token = plain.decode(ids[-1])
+        last = next(i for i in reversed(range(len(ids))) if ids[i] == max(ids, key=ids.count))
+        for bad, given in ((ids[:last + 1], rows), (ids, rows[1:]), (ids, rows[:, 1:])):
+            with pytest.raises(binding.SolitonError, match="SOLITON_E_INVALID"):
+                session.prompt(bad, rows=given)
+            assert session.position == 0
+        assert session.prompt(ids, rows=rows) == token and near(session.logits(), want)
+
+
 @pytest.mark.parametrize("family", ["two_segments", "gemma4"])
 def test_a_runtime_that_holds_all_it_loads_loads_each_function_once(lib, request, family):
     """`resident="all"`, on a bundle whose functions share conv and recurrent states and on one of KV caches alone: the
@@ -428,6 +490,35 @@ def test_every_token_a_speculative_session_emits_is_its_verifiers_greedy_choice(
                 assert runs[0][0] == runs[1][0] and same(runs[0][1], runs[1][1])
             with bundle.session(driver="speculative", drafter=drafter) as other:
                 assert other.generate(PROMPT, 24, drafts=drafts)[0] == runs[0][0][:24]
+
+
+@pytest.mark.parametrize("resident", ["all", "verify", "verify_decode"])
+@pytest.mark.parametrize("family", ["speculating", "borrowing"])
+@pytest.mark.parametrize("drafter", ["bundle", "caller"])
+def test_a_speculative_prompt_in_one_call_gives_what_its_calls_do(lib, request, family, drafter, resident):
+    """`prompt` of a speculative session against `prefill` and a first step: the same token with the logits row it is
+    chosen from, the same tokens after it, drafts as good (the bundle's drafter has the prompt's last row either way),
+    and the same again after a reset."""
+    path = request.getfixturevalue(family)[0]
+    with binding.open(path, units="cpu_only", resident=resident) as bundle:
+        streams = []
+        for whole in (False, True, True):
+            with bundle.session(driver="speculative", drafter=drafter) as session:
+                for _ in range(2):
+                    session.reset()
+                    session.prepare()
+                    if whole:
+                        tokens = [session.prompt(PROMPT)]
+                        assert int(np.argmax(session.logits())) == tokens[0]
+                    else:
+                        session.prefill(PROMPT[:-1])
+                        tokens = list(session.speculate(PROMPT[-1]))
+                    assert len(tokens) == 1 and session.position == len(PROMPT)
+                    while len(tokens) < 24:
+                        tokens += session.speculate(tokens[-1])
+                    stats = session.stats()
+                    streams.append((tokens[:24], stats["emitted_tokens"], stats["accepted_tokens"]))
+        assert all(s == streams[0] for s in streams), streams
 
 
 def test_a_drafter_that_reads_the_texts_caches_drafts_four_a_step(lib, borrowing):  # noqa: F811

@@ -170,7 +170,8 @@ final class CoreMLCallSite: CallSite {
     let options: MLPredictionOptions
     let conversions: [(Tensor, Tensor)]
     let outputs: [(String, Tensor)]
-    /// The IOSurface-backed KV caches among the inputs, handed to the device for the call and counted (`handOvers`).
+    /// The IOSurface-backed inputs that the host writes, handed to the device for the call; the KV caches among them are
+    /// counted (`handOvers`).
     let surfaces: [Tensor]
     /// The IOSurface-backed states the call takes and those it returns, which stay with the device after it.
     let states: [Tensor]
@@ -193,8 +194,36 @@ final class CoreMLCallSite: CallSite {
             for i in 0..<source.count { HostOps.store(converted, i, source.float(at: i)) }
         }
         for tensor in states { tensor.releaseToDevice() }
-        let result = try Tensor.handedToDevice(surfaces, released: &handOvers) { try predict(state) }
-        for (port, tensor) in outputs {                 // an output Core ML did not write to its backing
+        handOvers = surfaces.count { $0.isCache && $0.isLockedForHost }
+        var released = 0
+        try keep(Tensor.handedToDevice(surfaces, released: &released) { try predict(state) })
+    }
+
+    /// Runs `sites` at once, calls without states or conversions none of which reads what another writes: the device goes
+    /// from one to the next without waiting for the host in between.
+    static func run(_ sites: [CoreMLCallSite]) throws {
+        var surfaces: [Tensor] = [], released = 0
+        for site in sites {
+            for tensor in site.states { tensor.releaseToDevice() }
+            site.handOvers = site.surfaces.count { $0.isCache && $0.isLockedForHost }
+            for tensor in site.surfaces where !surfaces.contains(where: { $0 === tensor }) { surfaces.append(tensor) }
+        }
+        nonisolated(unsafe) let calls = sites
+        var made = [Result<MLFeatureProvider, Error>?](repeating: nil, count: sites.count)
+        try Tensor.handedToDevice(surfaces, released: &released) {
+            made.withUnsafeMutableBufferPointer { made in
+                nonisolated(unsafe) let made = made
+                DispatchQueue.concurrentPerform(iterations: calls.count) { i in
+                    made[i] = Result { try calls[i].predict(nil) }
+                }
+            }
+        }
+        for (site, result) in zip(sites, made) { try site.keep(result!.get()) }
+    }
+
+    /// The results Core ML gave elsewhere than in their backings, copied there.
+    private func keep(_ result: MLFeatureProvider) throws {
+        for (port, tensor) in outputs {
             guard let array = result.featureValue(for: port)?.multiArrayValue else {
                 throw SolitonError.runtime("\(function.key): no output \(port)")
             }

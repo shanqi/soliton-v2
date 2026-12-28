@@ -291,7 +291,7 @@ public final class Session {
     /// set (ADR-047), so that its verify and drafter programs do not release one another's functions.
     var holding: Set<String> = []
     /// The last prefill's time, when it was one chunk by the prefill program and no decode step has followed it yet.
-    private var stagedPrefill: UInt64?
+    var stagedPrefill: UInt64?
     /// Persistent bindings held on the host (KV caches), by binding.
     var persistent: [String: Tensor] = [:]
     let persistentNames: Set<String>
@@ -300,12 +300,24 @@ public final class Session {
     var spares: [String: Tensor] = [:]
     var groups: [Group: Held] = [:]
     var staged: [String: [[Int]]] = [:]
+    /// How a program goes on from a prefill's last row, by the two programs (nil where it cannot).
+    var continuations: [String: Continuation?] = [:]
     /// Each program's kept bindings (its single chunk's) and call sites, reused from run to run.
     var frames: [String: [String: Tensor]] = [:]
     /// A step whose function returns states has two, one for each of the two sets of tensors its calls alternate on.
     var sites: [SiteKey: [Site]] = [:]
-    /// The last decode step's logits (V,) and sampled token.
-    public private(set) var logits: Tensor?
+    /// The last decode step's logits (V,) and sampled token. The logits are merged from their shards when first asked
+    /// for (`unmerged`).
+    public var logits: Tensor? {
+        if let decoded { merge(decoded) }
+        return decoded
+    }
+    private var decoded: Tensor?
+    /// Logits a run left in their shards, as a greedy sampler picks its tokens there: a tensor not yet written, and the
+    /// shards `merge` writes it from, which hold until their program's next run.
+    private var unmerged: [(logits: Tensor, shards: [Tensor])] = []
+    /// The merges of a program that a greedy session leaves undone: steps whose logits only `host.sample` reads.
+    private var deferrable: [String: Set<Int>] = [:]
     public private(set) var nextToken: Int32?
     private var predictNanos: UInt64 = 0
     /// The states a later call does not write over: every state but the KV caches, whose columns at and past a call's
@@ -402,14 +414,14 @@ public final class Session {
         if let rows { try check(rows, for: ids, of: name) }
         let start = Clock.now()
         defer { stats.lastPrefillNanos = Clock.now() - start }
-        logits = nil
+        decoded = nil
         nextToken = nil
         stagedPrefill = nil
         guard let program = bundle.programs[name], rows != nil || !byDecodeSteps(ids.count) else {
             let stream = sampler.stream
             defer {                                      // the decode program's draws and logits are not the session's,
                 sampler.stream = stream                  // even when a step fails
-                logits = nil
+                decoded = nil
                 nextToken = nil
             }
             for token in ids {
@@ -470,7 +482,7 @@ public final class Session {
                 let n = part.count { tokens.contains(Int($0)) }, width = given.shape[1]
                 if n > 0 {
                     let rows = try Tensor(.float32, [n, width])
-                    for i in 0..<n * width { rows.floats()[i] = given.floats()[taken * width + i] }
+                    rows.pointer.copyMemory(from: given.floats().baseAddress! + taken * width, byteCount: 4 * n * width)
                     chunks[chunks.count - 1][Stages.given] = rows
                 }
                 taken += n
@@ -506,6 +518,15 @@ public final class Session {
     public func decode(_ token: Int32) throws -> (logits: Tensor, next: Int32) {
         runtime.lock.lock()
         defer { runtime.lock.unlock() }
+        let next = try advance(token)
+        return (logits!, next)
+    }
+
+    /// `decode`, its logits left in their shards until `logits` asks for them: the next token.
+    @discardableResult
+    public func advance(_ token: Int32) throws -> Int32 {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
         let start = Clock.now(), loads = stats.loads, prefill = stagedPrefill
         stagedPrefill = nil
         predictNanos = 0
@@ -518,10 +539,11 @@ public final class Session {
         } else if let prefill {
             runtime.costs[programName("decode"), default: PrefillCosts()].record(staged: prefill + stats.lastDecodeNanos)
         }
-        return out
+        return out.next
     }
 
-    /// The decode program's run on `token` at the session's position, which it advances.
+    /// The decode program's run on `token` at the session's position, which it advances: its logits (`merge` writes
+    /// them) and the next token.
     @discardableResult
     func step(_ token: Int32) throws -> (logits: Tensor, next: Int32) {
         try room(1)
@@ -532,11 +554,16 @@ public final class Session {
         tokens.ints()[0] = token
         positions.ints()[0] = Int32(position)
         let out = try run(name, [["tokens": tokens, "position": positions]], keep: true)[0]
+        position += 1
+        return try took(out, of: name)
+    }
+
+    /// What a run of the decode program `name` gave, as the session's last step.
+    func took(_ out: [String: Tensor], of name: String) throws -> (logits: Tensor, next: Int32) {
         guard let logits = out["logits"], logits.dtype == .float32, let next = out["next_token"], next.count == 1 else {
             throw SolitonError.runtime("\(name) gives no float32 logits and one next token")
         }
-        position += 1
-        self.logits = logits
+        decoded = logits
         nextToken = next.ints()[0]
         return (logits, next.ints()[0])
     }
@@ -568,7 +595,8 @@ public final class Session {
         sampler.reseed()
         stagedPrefill = nil
         position = 0
-        logits = nil
+        decoded = nil
+        unmerged = []
         nextToken = nil
         stats = SessionStats()
     }
@@ -650,12 +678,13 @@ public final class Session {
     /// hidden rows); the functions the session is `holding` stay resident beside the run's own eager ones. Returns
     /// each chunk's bindings, the persistent ones included. A run that fails in or after a call that writes a state
     /// other than a KV cache leaves the session part-way, and no run starts on such a session.
-    func run(_ name: String, _ chunks: [[String: Tensor]], keep: Bool, keeping: Set<String> = [])
+    /// With `only`, those of the program's steps alone run, on what the chunk gives of the others' results.
+    func run(_ name: String, _ chunks: [[String: Tensor]], keep: Bool, keeping: Set<String> = [], only: [Int]? = nil)
         throws -> [[String: Tensor]] {
         try intact()
         var changed = false
         do {
-            return try steps(name, chunks, keep: keep, keeping: keeping, changed: &changed)
+            return try steps(name, chunks, keep: keep, keeping: keeping, only: only, changed: &changed)
         } catch {
             if changed { leavePartWay(error) }
             throw error
@@ -664,16 +693,27 @@ public final class Session {
 
     /// `run`'s steps; `changed` is set before the first of them that writes a state other than a KV cache.
     private func steps(_ name: String, _ chunks: [[String: Tensor]], keep: Bool, keeping: Set<String>,
-                       changed: inout Bool) throws -> [[String: Tensor]] {
+                       only: [Int]? = nil, changed: inout Bool) throws -> [[String: Tensor]] {
         guard let program = bundle.programs[name] else { throw SolitonError.invalid("no step program \(name)") }
-        let reuse = keep && chunks.count == 1
         try runtime.hold(eager(name).union(holding))
         let key = keep ? name : ([name] + keeping.sorted()).joined(separator: " needed for ")
         if staged[key] == nil {
             let made = keep ? Array(program.indices) : Stages.needed(program, kept: persistentNames.union(keeping))
             staged[key] = Stages.of(made.map { program[$0] }, persistent: persistentNames).map { $0.map { made[$0] } }
         }
-        let stages = staged[key]!
+        let stages = only.map { [$0] } ?? staged[key]!
+        // Stages save loads and releases. With every function loaded and none to release, a run whose chunks' bindings
+        // nothing keeps takes chunk after chunk instead, each in the last one's tensors and call sites.
+        let called = stages.joined().compactMap { program[$0].function }
+        let reuse = keep ? chunks.count == 1
+            : keeping.isEmpty && !chunks.isEmpty && called.allSatisfy {
+                runtime.host.loaded[$0] != nil && (runtime.residency == .all || bundle.functions[$0]?.load != .onDemand)
+            }
+        if reuse && chunks.count > 1 {
+            return try chunks.flatMap {
+                try steps(name, [$0], keep: keep, keeping: keeping, changed: &changed)
+            }
+        }
         var order: [(stage: Int, chunk: Int, step: Int)] = []
         for (n, group) in stages.enumerated() {
             for c in chunks.indices { order += group.map { (n, c, $0) } }
@@ -699,7 +739,9 @@ public final class Session {
         }
         if sequence.allSatisfy({ runtime.host.loaded[$0] != nil }) { begins = [:] }
         var local = keep ? chunks : chunks.map { $0.filter { last[$0.key] != nil || keeping.contains($0.key) } }
-        if reuse { local[0] = (frames[name] ?? [:]).merging(chunks[0]) { $1 } }
+        if reuse { local[0] = (frames[key] ?? [:]).merging(chunks[0]) { $1 } }
+        let unread = sampler.params.isGreedy && runtime.hostOverride == nil ? merges(of: name, program) : []
+        var ready: [Call] = []                                  // calls made already, together with an earlier step's
         for (i, (n, c, s)) in order.enumerated() {
             let step = program[s]
             let results: [(String, Tensor)]
@@ -710,10 +752,19 @@ public final class Session {
                         try load(step.function!)
                         try loadAhead(sequence, from: k)
                     }
-                    results = try predict(step, program: name, &local[c], cached: reuse, changed: &changed)
+                    if ready.isEmpty && reuse && begins.isEmpty {       // one chunk, every function loaded
+                        let steps = order[i...].lazy.map { program[$0.step] }
+                        let n = Stages.together(steps, persistent: persistentNames)
+                        if n > 1 {
+                            ready = try steps.prefix(n).map { try call($0, program: name, local[c], cached: true) }
+                            try run(ready)
+                        }
+                    }
+                    results = ready.isEmpty ? try predict(step, program: name, &local[c], cached: reuse, changed: &changed)
+                        : ready.removeFirst().results
                     if released.contains(i) { try runtime.host.release([step.function!]) }
                 } else {
-                    results = try host(step, &local[c])
+                    results = try host(step, &local[c], merges: !unread.contains(s))
                 }
             } catch let e as SolitonError {
                 throw e.within("component \(bundle.component): step \(s) of \(name) (\(step.function ?? step.op))")
@@ -722,11 +773,14 @@ public final class Session {
                 if snapshotBindings.contains(b) { changed = true }
                 try assign(b, r, &local[c])
             }
-            if !keep && (i + 1 == order.count || order[i + 1].stage != n || order[i + 1].chunk != c) {
+            if !reuse && !keep && (i + 1 == order.count || order[i + 1].stage != n || order[i + 1].chunk != c) {
                 for b in local[c].keys where (last[b] ?? -1) <= n && !keeping.contains(b) { local[c][b] = nil }
             }
         }
-        if reuse { frames[name] = local[0] }
+        if reuse {
+            frames[key] = keep ? local[0] : local[0].filter { chunks[0][$0.key] == nil }
+            if !keep { local[0] = [:] }                         // the tensors are the next chunk's, not the caller's
+        }
         return local.map { $0.merging(persistent) { a, _ in a } }
     }
 
@@ -747,6 +801,7 @@ public final class Session {
         let surface = dtype == .float16 && runtime.kvBuffers == .surface
         let tensor = try (surface ? Tensor.surface(shape) : nil) ?? Tensor(dtype, shape)
         tensor.isCarriedState = spec.kind != "kv"
+        tensor.isCache = spec.kind == "kv"
         persistent[binding] = tensor
         return tensor
     }
@@ -759,6 +814,7 @@ public final class Session {
         if let t = spares[binding] { return t }
         let t = try (state.isSurface ? Tensor.surface(shape) : nil) ?? Tensor(dtype, shape)
         t.isCarriedState = state.isCarriedState
+        t.isCache = state.isCache
         spares[binding] = t
         return t
     }
@@ -778,10 +834,15 @@ public final class Session {
             return
         }
         try target.ensureHostAccess()
+        try tensor.ensureHostAccess()
         guard target.shape == tensor.shape else {
             throw SolitonError.runtime("a \(tensor.shape) result for state \(binding) of shape \(target.shape)")
         }
         if target.dtype == tensor.dtype {
+            guard tensor.isContiguous else {
+                for i in 0..<tensor.count { HostOps.store(target, i, tensor.float(at: i)) }
+                return
+            }
             target.pointer.copyMemory(from: tensor.pointer, byteCount: tensor.byteCount)
         } else {
             for i in 0..<tensor.count { HostOps.store(target, i, tensor.float(at: i)) }
@@ -790,17 +851,43 @@ public final class Session {
 
     /// The output tensor a step keeps for `binding`, reused when it has the shape and dtype asked and is none of the
     /// step's arguments (a result bound to a state is written to a tensor of its own, then into the state's).
-    func output(_ binding: String, _ dtype: DType, _ shape: [Int], _ local: [String: Tensor], besides args: [Tensor])
-        throws -> Tensor {
+    func output(_ binding: String, _ dtype: DType, _ shape: [Int], _ local: [String: Tensor], besides args: [Tensor],
+                surface: Bool = false, padded: Bool = false) throws -> Tensor {
         if !persistentNames.contains(binding), let t = local[binding], t.dtype == dtype, t.shape == shape,
            !args.contains(where: { $0 === t }) {
             return t
         }
-        return try Tensor(dtype, shape)
+        return try (surface && dtype == .float16 ? Tensor.surface(shape, padded: padded) : nil) ?? Tensor(dtype, shape)
     }
 
-    func host(_ step: Step, _ local: inout [String: Tensor]) throws -> [(String, Tensor)] {
+    /// The merges among a program's steps whose logits its `host.sample` steps alone read.
+    private func merges(of name: String, _ program: [Step]) -> Set<Int> {
+        if let known = deferrable[name] { return known }
+        let found = Set(program.indices.filter { i in
+            guard program[i].op == "host.logits_merge", let out = program[i].outputs.first else { return false }
+            return !persistentNames.contains(out)
+                && program.allSatisfy { $0.op == "host.sample" || !$0.footprint.reads.contains(out) }
+        })
+        deferrable[name] = found
+        return found
+    }
+
+    /// Writes logits a run left in their shards.
+    func merge(_ logits: Tensor) {
+        guard let i = unmerged.firstIndex(where: { $0.logits === logits }) else { return }
+        HostOps.logitsMerge(unmerged.remove(at: i).shards, logits)
+    }
+
+    func host(_ step: Step, _ local: inout [String: Tensor], merges: Bool = true) throws -> [(String, Tensor)] {
         let args = try step.inputs.map { try value($0, local) }
+        if step.op == "host.sample", let logits = args.first, let i = unmerged.firstIndex(where: { $0.logits === logits }) {
+            if let picked = Sampler.argmax(of: unmerged[i].shards) {
+                let next = try output(step.outputs[0], .int32, [picked.count], local, besides: args)
+                for (k, token) in picked.enumerated() { next.ints()[k] = token }
+                return [(step.outputs[0], next)]
+            }
+            merge(logits)
+        }
         for tensor in args { try tensor.ensureHostAccess() }
         if let results = try runtime.hostOverride?(self, step, args) { return Array(zip(step.outputs, results)) }
         let table = step.table.map { runtime.tables[$0] } ?? runtime.table
@@ -809,7 +896,18 @@ public final class Session {
             throw SolitonError.format("\(step.op) gives \(shapes.count) outputs; the step binds \(step.outputs.count)")
         }
         let outputs = try zip(step.outputs + Array(repeating: "", count: max(0, shapes.count - step.outputs.count)),
-                              shapes).map { try output($0, $1.0, $1.1, local, besides: args) }
+                              shapes).map {
+            // a KV cache's window is as a cache is: the device reads it where the host wrote it
+            try output($0, $1.0, $1.1, local, besides: args,
+                       surface: step.op == "host.kv_window" && runtime.kvBuffers == .surface)
+        }
+        if step.op == "host.logits_merge" {
+            unmerged.removeAll { $0.logits === outputs[0] }
+            if !merges {
+                unmerged.append((outputs[0], args))
+                return [(step.outputs[0], outputs[0])]
+            }
+        }
         let env = HostOps.Environment(table: table, given: local[Stages.given]) { [sampler] in sampler.draw($0) }
         let results = try HostOps.run(step.op, args, step.attrs, into: outputs, env)
         if step.namesOutputs && results.count != step.outputs.count {
@@ -822,6 +920,21 @@ public final class Session {
     /// states, which the call may have written even when it fails (`changed`).
     func predict(_ step: Step, program: String, _ local: inout [String: Tensor], cached: Bool, changed: inout Bool)
         throws -> [(String, Tensor)] {
+        let call = try self.call(step, program: program, local, cached: cached)
+        if call.state != nil { changed = true }
+        try run([call])
+        return call.results
+    }
+
+    /// A `predict` step's call, bound to its tensors.
+    private struct Call {
+        let key: String
+        let site: CallSite
+        let state: FunctionState?
+        let results: [(String, Tensor)]
+    }
+
+    private func call(_ step: Step, program: String, _ local: [String: Tensor], cached: Bool) throws -> Call {
         let key = step.function!
         let (function, generation) = try load(key)
         let state = step.states.isEmpty ? nil : try mlState(key, step.states, function)
@@ -832,7 +945,8 @@ public final class Session {
                 throw SolitonError.runtime("\(key) has no output \(p.port)")
             }
             let tensor = try persistentNames.contains(p.binding) ? spare(p.binding, dtype, shape)
-                : output(p.binding, dtype, shape, local, besides: Array(inputs.values))
+                : output(p.binding, dtype, shape, local, besides: Array(inputs.values),
+                         surface: runtime.kvBuffers == .surface, padded: true)
             outputs[p.port] = tensor
             results.append((p.binding, tensor))
         }
@@ -852,17 +966,26 @@ public final class Session {
                     + bound.prefix(alternates ? 1 : 0)
             }
         }
-        let interval = runtime.signposter.beginInterval("predict", id: runtime.signposter.makeSignpostID(), "\(key)")
+        return Call(key: key, site: site, state: state, results: results)
+    }
+
+    /// Runs `calls`: one, or several that may run at once (`Stages.together`), as Core ML's do.
+    private func run(_ calls: [Call]) throws {
+        let intervals = calls.map {
+            runtime.signposter.beginInterval("predict", id: runtime.signposter.makeSignpostID(), "\($0.key)")
+        }
         let start = Clock.now()
         defer {
             predictNanos += Clock.now() - start
-            stats.predictions += 1
-            stats.kvHandOvers += site.handOvers
-            runtime.signposter.endInterval("predict", interval)
+            stats.predictions += calls.count
+            stats.kvHandOvers += calls.reduce(0) { $0 + $1.site.handOvers }
+            for interval in intervals { runtime.signposter.endInterval("predict", interval) }
         }
-        if state != nil { changed = true }
-        try site.run(state: state)
-        return results
+        if calls.count > 1, let sites = calls.map(\.site) as? [CoreMLCallSite], sites.allSatisfy(\.conversions.isEmpty) {
+            try CoreMLCallSite.run(sites)
+        } else {
+            for call in calls { try call.site.run(state: call.state) }
+        }
     }
 
     /// The MLState of the states `bindings` in the function's package, made by the first function to use them: zero,

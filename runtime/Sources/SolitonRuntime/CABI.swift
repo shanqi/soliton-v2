@@ -193,34 +193,44 @@ public func soliton_prefill(_ s: OpaquePointer?, _ tokens: UnsafePointer<Int32>?
     }
 }
 
+/// The caller's `n_rows` rows of `width` floats for `n` tokens, copied; nil for none.
+private func rowsGiven(_ rows: UnsafePointer<Float>?, _ n_rows: Int, _ width: Int, for n: Int, to call: String) throws
+    -> Tensor? {
+    guard n_rows >= 0, width >= 0, rows != nil || n_rows == 0 else { throw SolitonError.invalid("\(call): no rows") }
+    let (count, overflow) = n_rows.multipliedReportingOverflow(by: width)
+    guard !overflow, n_rows <= n else {
+        throw SolitonError.invalid("\(call): \(n_rows) rows of width \(width) for \(n) tokens")
+    }
+    guard let rows, n_rows > 0 else { return nil }
+    let copy = try Tensor(.float32, [n_rows, width])
+    copy.pointer.copyMemory(from: rows, byteCount: 4 * count)
+    return copy
+}
+
 @c @implementation
 public func soliton_prefill_rows(_ s: OpaquePointer?, _ tokens: UnsafePointer<Int32>?, _ n: Int,
                                  _ rows: UnsafePointer<Float>?, _ n_rows: Int, _ width: Int) -> soliton_status {
     call {
         let h = try handle(s)
         guard n >= 0, tokens != nil || n == 0 else { throw SolitonError.invalid("soliton_prefill_rows: no tokens") }
-        guard n_rows >= 0, width >= 0, rows != nil || n_rows == 0 else {
-            throw SolitonError.invalid("soliton_prefill_rows: no rows")
-        }
         let ids = n == 0 ? [] : Array(UnsafeBufferPointer(start: tokens, count: n))
-        let (count, overflow) = n_rows.multipliedReportingOverflow(by: width)
-        guard !overflow, n_rows <= n else {
-            throw SolitonError.invalid("soliton_prefill_rows: \(n_rows) rows of width \(width) for \(n) tokens")
-        }
-        var given: Tensor?
-        if let rows, n_rows > 0 {
-            let copy = try Tensor(.float32, [n_rows, width])
-            copy.pointer.copyMemory(from: rows, byteCount: 4 * count)
-            given = copy
-        }
-        if let given {
-            if let speculation = h.speculation { try speculation.prefill(ids, rows: given) }
-            else { try h.session.prefill(ids, rows: given) }
-        } else if let speculation = h.speculation {
-            try speculation.prefill(ids)
-        } else {
-            try h.session.prefill(ids)
-        }
+        let given = try rowsGiven(rows, n_rows, width, for: n, to: "soliton_prefill_rows")
+        if let speculation = h.speculation { try speculation.prefill(ids, rows: given) }
+        else { try h.session.prefill(ids, rows: given) }
+    }
+}
+
+@c @implementation
+public func soliton_prompt(_ s: OpaquePointer?, _ tokens: UnsafePointer<Int32>?, _ n: Int,
+                           _ rows: UnsafePointer<Float>?, _ n_rows: Int, _ width: Int,
+                           _ out_token: UnsafeMutablePointer<Int32>?) -> soliton_status {
+    call {
+        let h = try handle(s)
+        guard n >= 1, let tokens else { throw SolitonError.invalid("soliton_prompt: no tokens") }
+        guard let out_token else { throw SolitonError.invalid("soliton_prompt: out_token must not be NULL") }
+        let ids = Array(UnsafeBufferPointer(start: tokens, count: n))
+        let given = try rowsGiven(rows, n_rows, width, for: n, to: "soliton_prompt")
+        out_token.pointee = try h.speculation?.prompt(ids, rows: given) ?? h.session.prompt(ids, rows: given)
     }
 }
 
@@ -264,7 +274,7 @@ public func soliton_decode(_ s: OpaquePointer?, _ token: Int32) -> soliton_statu
         guard h.speculation == nil else {
             throw SolitonError.invalid("soliton_decode: a speculative session steps by soliton_speculate")
         }
-        try h.session.decode(token)
+        try h.session.advance(token)
     }
 }
 

@@ -31,6 +31,46 @@ import Testing
     }
 }
 
+/// Each row's token picked in its shards is the one picked from the merged rows, wherever the largest and its copies
+/// fall, in shards whose elements lie one after another and in surfaces whose rows are padded, whatever the padding
+/// holds; a row of minus infinity gives its first token, and a NaN, or shards of another form, nothing.
+@Test func aTokenPickedInTheShardsIsTheMergedRows() throws {
+    var stream = Stream(5)
+    for s in [1, 2, 4, 8] {
+        for (trial, widths) in [[1], [7, 5], [1500, 1024, 37], [4096, 4097], [2049, 640]].enumerated() {
+            for padded in [false, true] {
+                let shards = try widths.map { width in
+                    let shard = padded ? try #require(Tensor.surface([1, width, 1, s], padded: true))
+                        : try Tensor(.float16, [1, width, 1, s])
+                    shard.halves().update(repeating: .nan)
+                    for k in 0..<width {
+                        for i in 0..<s {                        // many equal values; the last row has none to pick
+                            shard.halves()[k * shard.rowStride + i] = s > 1 && i == s - 1 ? -.infinity
+                                : Float16((stream.uniform() * 30).rounded()) - 40
+                        }
+                    }
+                    return shard
+                }
+                #expect(!padded || !shards[0].isContiguous, "a row of \(s) halves is padded")
+                func merged() throws -> [Int32] {
+                    let out = try HostOps.outputs("host.logits_merge", shards, [:], table: nil).map { try Tensor($0.0, $0.1) }
+                    let rows = try HostOps.run("host.logits_merge", shards, [:], into: out, greedy)[0], n = rows.count / s
+                    return (0..<s).map { Sampler.argmax(UnsafeBufferPointer(rebasing: rows.floats()[$0 * n..<($0 + 1) * n])) }
+                }
+                #expect(try Sampler.argmax(of: shards) == merged(), "\(widths) of \(s), padded: \(padded)")
+                let last = shards[shards.count - 1], at = (last.shape[1] - 1) * last.rowStride
+                last.halves()[at] = 100
+                #expect(try Sampler.argmax(of: shards) == merged(), "\(widths) of \(s), the last score, padded: \(padded)")
+                last.halves()[stream.int(0..<last.shape[1]) * last.rowStride + stream.int(0..<s)] = .nan
+                #expect(Sampler.argmax(of: shards) == nil, "trial \(trial)")
+            }
+        }
+    }
+    #expect(Sampler.argmax(of: []) == nil)
+    #expect(Sampler.argmax(of: [try Tensor(.float16, [1, 9, 1, 3])]) == nil)
+    #expect(Sampler.argmax(of: [try Tensor(.float32, [1, 9, 1, 1])]) == nil)
+}
+
 @Test func aSamplerDrawsFromTheTokensItKeeps() {
     var stream = Stream(0)
     let logits = (0..<200).map { _ in Float(stream.uniform() * 6 - 3) }

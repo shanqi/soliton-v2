@@ -15,7 +15,7 @@ import pathlib
 
 import numpy as np
 
-ABI_VERSION = 4
+ABI_VERSION = 5
 STATUS = {1: "SOLITON_E_INVALID", 2: "SOLITON_E_IO", 3: "SOLITON_E_FORMAT", 4: "SOLITON_E_UNSUPPORTED_OS",
           5: "SOLITON_E_RESIDENCY", 6: "SOLITON_E_RUNTIME", 7: "SOLITON_E_CAPACITY", 8: "SOLITON_E_MEMORY"}
 UNITS = {"cpu_and_ne": 0, "cpu_only": 1}
@@ -103,6 +103,8 @@ def library(path=None):
         "soliton_prefill": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t]),
         "soliton_prefill_rows": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
                                           ctypes.c_size_t, ctypes.c_size_t]),
+        "soliton_prompt": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
+                                    ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(i32)]),
         "soliton_picture_rows": (status, [handle, ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
                                           ctypes.POINTER(ctypes.c_size_t)]),
         "soliton_encode_picture": (status, [handle, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_size_t,
@@ -213,6 +215,18 @@ class Session:
             raise ValueError(f"rows of shape {rows.shape}, not (n, D)")
         given = rows.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         _check(self.lib, self.lib.soliton_prefill_rows(self.handle, tokens, len(ids), given, *rows.shape))
+
+    def prompt(self, ids, rows=None):
+        """The whole prompt `ids` into the states: the token after it, whose step `logits` and `sample` then describe
+        (ABI 5). `rows` as in `prefill`."""
+        ids, out = np.ascontiguousarray(ids, np.int32), ctypes.c_int32()
+        rows = np.zeros((0, 0), np.float32) if rows is None else np.ascontiguousarray(rows, np.float32)
+        if rows.ndim != 2:
+            raise ValueError(f"rows of shape {rows.shape}, not (n, D)")
+        tokens = ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        given = rows.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if len(rows) else None
+        _check(self.lib, self.lib.soliton_prompt(self.handle, tokens, len(ids), given, *rows.shape, ctypes.byref(out)))
+        return out.value
 
     def decode(self, token):
         """One decode step of `token`: (logits (V,) float32, a copy; the next token)."""

@@ -34,6 +34,20 @@ public enum Stages {
         return made.reversed()
     }
 
+    /// How many of `steps`, from the first on, are calls that may run at once: without states, writing no persistent
+    /// binding, and none reading or writing what another writes (the shards of an LM head, say).
+    static func together(_ steps: some Sequence<Step>, persistent: Set<String>) -> Int {
+        var written = persistent, count = 0
+        for step in steps {
+            let (reads, writes) = step.footprint
+            guard step.isPredict, step.states.isEmpty, writes.isDisjoint(with: written),
+                  reads.isDisjoint(with: written.subtracting(persistent)) else { break }
+            written.formUnion(writes)
+            count += 1
+        }
+        return count
+    }
+
     /// The stages of `steps`, as lists of their indices into `steps`.
     public static func of(_ steps: [Step], persistent: Set<String>) -> [[Int]] {
         let footprints = steps.map(\.footprint)

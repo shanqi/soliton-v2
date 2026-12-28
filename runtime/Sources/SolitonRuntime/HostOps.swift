@@ -113,7 +113,8 @@ enum HostOps {
     /// Writes `values(i)` to element `i` of `out` in its dtype, rounding a Double once (to fp16 directly, as NumPy's
     /// `astype` from float64).
     @inline(__always)
-    static func store(_ out: Tensor, _ i: Int, _ value: Double) {
+    static func store(_ out: Tensor, _ element: Int, _ value: Double) {
+        let i = out.place(of: element)
         switch out.dtype {
         case .float16: out.halves()[i] = Float16(value)
         case .float32: out.floats()[i] = Float(value)
@@ -122,7 +123,8 @@ enum HostOps {
     }
 
     @inline(__always)
-    static func store(_ out: Tensor, _ i: Int, _ value: Float) {
+    static func store(_ out: Tensor, _ element: Int, _ value: Float) {
+        let i = out.place(of: element)
         switch out.dtype {
         case .float16: out.halves()[i] = Float16(value)
         case .float32: out.floats()[i] = value
@@ -161,26 +163,55 @@ enum HostOps {
         guard let table = env.table else { throw SolitonError.runtime("no embedding table") }
         let ids = try arg(args, 0), s = ids.count, columns = try columns(attrs, of: table)
         let scale = Float(try attrs["scale"].map { try double($0, "scale") } ?? 1)
-        let groups = table.groups(covering: columns), skipped = columns.lowerBound - groups.lowerBound * table.unit
-        var row = [Float](repeating: 0, count: groups.count * table.unit)
         let stands = try placeholders(attrs)
-        var next = 0
+        var rows: [Int?] = [], given: [Int] = []            // each column's row of the table, or nil and the caller's
+        rows.reserveCapacity(s)
         for j in 0..<s {
-            var id = try ids.integer(at: j)
+            let id = try ids.integer(at: j)
             if let stand = stands[id] {
                 if let other = stand {
-                    id = other
-                } else if let given = env.given, next < given.shape[0] {
-                    guard given.shape == [given.shape[0], columns.count] else {
-                        throw SolitonError.runtime("given rows \(given.shape) for a lookup of \(columns.count) columns")
+                    rows.append(other)
+                    continue
+                }
+                if let taken = env.given, given.count < taken.shape[0] {
+                    guard taken.shape == [taken.shape[0], columns.count] else {
+                        throw SolitonError.runtime("given rows \(taken.shape) for a lookup of \(columns.count) columns")
                     }
-                    for d in 0..<columns.count { store(out, d * s + j, given.float(at: next * columns.count + d)) }
-                    next += 1
+                    rows.append(nil)
+                    given.append(j)
                     continue
                 }
             }
+            rows.append(id)
+        }
+        if let taken = env.given, !given.isEmpty { place(taken, at: given, in: out) }
+        guard given.count < s else { return }
+        if table.gathers && out.dtype == .float16 {
+            try table.gather(rows, columns: columns, scale: scale, into: out.halves().baseAddress!, stride: s)
+            return
+        }
+        let groups = table.groups(covering: columns), skipped = columns.lowerBound - groups.lowerBound * table.unit
+        var row = [Float](repeating: 0, count: groups.count * table.unit)
+        for case let (j, id?) in rows.enumerated() {
             try row.withUnsafeMutableBufferPointer { try table.row(id, groups: groups, into: $0.baseAddress!) }
             for d in 0..<columns.count { store(out, d * s + j, row[skipped + d] * scale) }
+        }
+    }
+
+    /// The first rows of `given` (n, D), in order, as the columns `columns` of `out` (1, D, 1, S).
+    private static func place(_ given: Tensor, at columns: [Int], in out: Tensor) {
+        let width = given.shape[1], s = out.shape[3]
+        guard given.dtype == .float32, out.dtype == .float16 else {
+            for (n, j) in columns.enumerated() {
+                for d in 0..<width { store(out, d * s + j, given.float(at: n * width + d)) }
+            }
+            return
+        }
+        let from = given.floats(), to = out.halves()
+        for block in stride(from: 0, to: width, by: 64) {       // a block of columns of every row at a time stays in cache
+            for (n, j) in columns.enumerated() {
+                for d in block..<min(block + 64, width) { to[d * s + j] = Float16(from[n * width + d]) }
+            }
         }
     }
 
@@ -245,15 +276,30 @@ enum HostOps {
                                       + "for \(s) rows")
         }
         if attrs["pattern"]?.string == "state_blend" {
-            for j in 0..<t { store(out, j, (window == nil ? j <= offset : j >= t - 1 - offset) ? Float(0) : masked) }
+            let seen = min(max(offset + 1, 0), t)
+            fill(out, 0..<t, masked)
+            fill(out, window == nil ? 0..<seen : t - seen..<t, 0)
             return
         }
-        for j in 0..<(t + s) {
-            for i in 0..<s {
-                let real = j < t ? (window == nil ? j < offset : j >= t - offset) : (j - t <= i && j - t < length)
-                let keep = real && (window == nil || j > i)         // key j is position offset − W + j
-                store(out, j * s + i, keep ? Float(0) : masked)
-            }
+        // The cache's columns are read by every query alike, but for the window's first, then the chunk's own rows.
+        let seen = min(max(offset, 0), t), columns = window == nil ? 0..<seen : t - seen..<t
+        fill(out, 0..<(t + s) * s, masked)
+        fill(out, columns.lowerBound * s..<columns.upperBound * s, 0)
+        if window != nil {                                       // key j is position offset − W + j
+            for j in columns.clamped(to: 0..<min(s, t)) { fill(out, j * s + j..<(j + 1) * s, masked) }
+        }
+        for j in 0..<max(0, min(s, length)) {
+            fill(out, (t + j) * s + j..<(t + j) * s + (window == nil ? s : min(s, t + j)), 0)
+        }
+    }
+
+    /// The elements `range` of `out` set to `value`.
+    static func fill(_ out: Tensor, _ range: Range<Int>, _ value: Float) {
+        guard !range.isEmpty else { return }
+        switch out.dtype {
+        case .float16: out.halves()[range].update(repeating: Float16(value))
+        case .float32: out.floats()[range].update(repeating: value)
+        case .int32: out.ints()[range].update(repeating: saturating(value))
         }
     }
 
@@ -313,8 +359,7 @@ enum HostOps {
         for r in 0..<rows {
             switch new.dtype {
             case .float16:
-                let src = new.halves()
-                for k in 0..<n { dst[r * t + offset + k] = src[r * s + k] }
+                memcpy(dst.baseAddress! + r * t + offset, new.halves().baseAddress! + r * new.rowStride, 2 * n)
             default:
                 for k in 0..<n { dst[r * t + offset + k] = Float16(new.float(at: r * s + k)) }
             }
@@ -327,8 +372,8 @@ enum HostOps {
         let s = out.shape[0], v = out.shape[1]
         var start = 0
         for shard in args {
-            let width = shard.shape[1]
-            if s == 1 && shard.dtype == .float16 && out.dtype == .float32 {
+            let width = shard.shape[1], row = shard.rowStride
+            if s == 1 && row == 1 && shard.dtype == .float16 && out.dtype == .float32 {
                 let src = shard.halves(), dst = out.floats()
                 for k in 0..<width { dst[start + k] = Float(src[k]) }
             } else if shard.dtype == .float16 && out.dtype == .float32 {
@@ -336,7 +381,7 @@ enum HostOps {
                 let src = shard.halves(), dst = out.floats()
                 for block in stride(from: 0, to: width, by: 1024) {
                     for i in 0..<s {
-                        for k in block..<min(block + 1024, width) { dst[i * v + start + k] = Float(src[k * s + i]) }
+                        for k in block..<min(block + 1024, width) { dst[i * v + start + k] = Float(src[k * row + i]) }
                     }
                 }
             } else {

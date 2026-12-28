@@ -1,3 +1,4 @@
+import CoreML
 import CoreVideo
 import CryptoKit
 import Foundation
@@ -81,6 +82,87 @@ var greedy: HostOps.Environment { HostOps.Environment(table: nil) { Sampler.argm
         }
         #expect(throws: SolitonError.self) { try HostOps.run(op, args, attrs, into: [out], alone) }
     }
+}
+
+/// A table of random codes, scales and biases, with `clusters` beside it where asked: ids in a random order.
+func affineTable(_ scratch: Scratch, rows: Int, width: Int, bits: Int, groupSize: Int, clusters: Bool, seed: UInt64) throws
+    -> EmbeddingTable {
+    var stream = Stream(seed), data = Data()
+    let groups = width / groupSize, words = width * bits / 32
+    func put<T>(_ value: T) { withUnsafeBytes(of: value) { data.append(contentsOf: $0) } }
+    var offsets = [0]
+    for _ in 0..<rows * words { put(UInt32(truncatingIfNeeded: stream.state.next()).littleEndian) }
+    offsets.append(data.count)
+    for part in 0..<2 {
+        for _ in 0..<rows * groups { put((Float16(stream.uniform()) / 8 - (part == 0 ? 0 : 0.5)).bitPattern.littleEndian) }
+        offsets.append(data.count)
+    }
+    var ids = Array(0..<Int32(rows))
+    for i in ids.indices.reversed() { ids.swapAt(i, stream.int(0..<i + 1)) }
+    for id in ids { put(id.littleEndian) }
+    offsets.append(data.count)
+    func entry(_ name: String, _ dtype: String, _ shape: [Int], _ i: Int) -> String {
+        #""\#(name)": {"dtype": "\#(dtype)", "shape": \#(shape), "data_offsets": [\#(offsets[i]), \#(offsets[i + 1])]}"#
+    }
+    let header = "{" + [entry("e", "U32", [rows, words], 0), entry("s", "F16", [rows, groups], 1),
+                        entry("b", "F16", [rows, groups], 2), entry("ids", "I32", [rows], 3)].joined(separator: ", ") + "}"
+    var file = Data()
+    withUnsafeBytes(of: UInt64(header.utf8.count).littleEndian) { file.append(contentsOf: $0) }
+    try scratch.write("t/embedding.safetensors", file + Data(header.utf8) + data)
+    try scratch.write("t/embedding.json", #"{"format": {"kind": "affine", "bits": \#(bits), "group_size": \#(groupSize)}, "#
+                      + #""tensors": ["e", "s", "b"]\#(clusters ? #", "beside": ["ids"]"# : "")}"#)
+    return try EmbeddingTable(directory: scratch.url.appendingPathComponent("t"))
+}
+
+/// The rows a table of few-valued codes gathers are its dequantized rows, scaled in float32 and rounded once, bit for
+/// bit: whole rows and columns that start and end inside a group or a word, each id in its own column.
+@Test func gatheredRowsAreTheDequantizedOnes() throws {
+    for (bits, groupSize) in [(2, 64), (4, 64), (4, 32), (4, 8)] {
+        let scratch = try Scratch()
+        let table = try affineTable(scratch, rows: 50, width: 256, bits: bits, groupSize: groupSize, clusters: false, seed: 9)
+        #expect(table.gathers)
+        for (columns, scale) in [(0..<256, Float(16)), (64..<128, 1), (3..<4, 0.7), (37..<201, 39.191837)] {
+            let ids = [7, 0, 49, 7, 13], out = try Tensor(.float16, [1, columns.count, 1, ids.count + 1])
+            out.halves().update(repeating: 5)
+            try table.gather(ids + [nil], columns: columns, scale: scale, into: out.halves().baseAddress!, stride: ids.count + 1)
+            var row = [Float](repeating: 0, count: 256)
+            for (j, id) in ids.enumerated() {
+                try row.withUnsafeMutableBufferPointer { try table.row(id, groups: 0..<256 / groupSize, into: $0.baseAddress!) }
+                let got = (0..<columns.count).map { out.halves()[$0 * 6 + j].bitPattern }
+                #expect(got == columns.map { Float16(row[$0] * scale).bitPattern }, "\(bits) bits, \(columns), row \(id)")
+            }
+            #expect((0..<columns.count).allSatisfy { out.halves()[$0 * 6 + 5] == 5 }, "a nil id's column is left as it is")
+        }
+        #expect(throws: SolitonError.self) {
+            try table.gather([50], columns: 0..<4, scale: 1, into: try Tensor(.float16, [4]).halves().baseAddress!, stride: 1)
+        }
+    }
+}
+
+/// A 4-bit table's pick among clusters is the token of the highest product, as computed one value at a time.
+@Test func aPickAmongClustersIsTheHighestProducts() throws {
+    let scratch = try Scratch()
+    let table = try affineTable(scratch, rows: 512, width: 128, bits: 4, groupSize: 64, clusters: true, seed: 4)
+    var stream = Stream(8)
+    for trial in 0..<20 {
+        let h = (0..<128).map { _ in Float(stream.uniform()) - 0.5 }, clusters = [3, 60, 17, 5 + trial]
+        let ids = try #require(table.ordering), size = 512 / 64
+        let token = try table.likeliest(of: clusters, among: 64, given: h)
+        var row = [Float](repeating: 0, count: 128)
+        func score(_ id: Int) throws -> Double {
+            try row.withUnsafeMutableBufferPointer { try table.row(id, groups: 0..<2, into: $0.baseAddress!) }
+            return zip(row, h).reduce(0) { $0 + Double($1.0) * Double($1.1) }
+        }
+        let order = table.data.withUnsafeBytes { raw in
+            clusters.flatMap { c in
+                (c * size..<(c + 1) * size).map { Int(raw.loadUnaligned(fromByteOffset: ids.offset + 4 * $0, as: Int32.self)) }
+            }
+        }
+        let scores = try order.map { (try score($0), $0) }, best = scores.max { $0.0 < $1.0 }!
+        #expect(order.contains(Int(token)))
+        #expect(try score(Int(token)) > best.0 - 1e-4, "trial \(trial)")       // float32 sums, in another order
+    }
+    #expect(throws: SolitonError.self) { _ = try table.likeliest(of: [64], among: 64, given: [Float](repeating: 0, count: 128)) }
 }
 
 /// Shards wider than the blocks the merge reads by, of any number of rows: score k of row i of a shard (1, V_j, 1, S)
@@ -199,6 +281,39 @@ func digest(_ tensors: [Tensor]) -> String {
     #expect(throws: SolitonError.self) { _ = try Tensor(.float16, [1, 1 << 62, 1, 16]) }
     // The tiny bundle's caches (the binding's tests) and the 27B's get surfaces.
     #expect(Tensor.surface([1, 128, 1, 128])?.isSurface == true && Tensor.surface([1, 1024, 1, 8192])?.isSurface == true)
+}
+
+/// A surface whose rows are padded, as the Neural Engine lays out narrow ones: its elements are counted, read, copied,
+/// zeroed and merged without the padding, and a KV cache stored from it holds what it does from contiguous memory.
+@Test func aPaddedSurfaceReadsAsItsElements() throws {
+    #expect(Tensor.surface([1, 6, 1, 3]) == nil)
+    let t = try #require(Tensor.surface([1, 6, 1, 3], padded: true)), plain = try Tensor(.float16, [1, 6, 1, 3])
+    #expect(t.count == 18 && t.rowStride > 3 && !t.isContiguous && t.halves().count == 6 * t.rowStride)
+    t.halves().update(repeating: 77)
+    for i in 0..<18 {
+        HostOps.store(t, i, Float(i))
+        plain.halves()[i] = Float16(i)
+    }
+    #expect((0..<18).allSatisfy { t.halves()[$0 / 3 * t.rowStride + $0 % 3] == Float16($0) } && t.halves()[3] == 77)
+    #expect((0..<18).map { t.float(at: $0) } == (0..<18).map(Float.init))
+    let copy = try Tensor(.float16, [1, 6, 1, 3]).copy(from: t)
+    #expect(Array(copy.halves()) == Array(plain.halves()))
+    let array = try MLMultiArray(shape: [1, 6, 1, 3], dataType: .float16)
+    for i in 0..<18 { array[i] = NSNumber(value: 40 - i) }
+    try StridedCopy.copy(array, into: t)
+    #expect((0..<18).map { t.float(at: $0) } == (0..<18).map { Float(40 - $0) })
+    let back = try MLMultiArray(shape: [1, 6, 1, 3], dataType: .float16)
+    try StridedCopy.copy(t, into: back)
+    #expect((0..<18).allSatisfy { back[$0].intValue == 40 - $0 })
+    for i in 0..<18 { plain.halves()[i] = Float16(40 - i) }
+    let caches = try [t, plain].map { new in
+        let cache = try Tensor(.float16, [1, 6, 1, 8])
+        _ = try HostOps.kvStore([cache, new, try int(2, shape: [])])
+        return Array(cache.halves())
+    }
+    #expect(caches[0] == caches[1])
+    t.zero()
+    #expect(t.halves().allSatisfy { $0 == 0 })
 }
 
 /// A call holds its surface inputs unlocked (Core ML sees the host's writes), and every one is locked for the host

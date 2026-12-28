@@ -170,6 +170,7 @@ final class ProgramDrafter: Drafter {
             throw SolitonError.runtime("drafter \(name): hidden rows \(t.shape) where (1, \(width), 1, S) and a column "
                                        + "below S are expected (column \(column))")
         }
+        try t.ensureHostAccess()
     }
 
     /// A pair's hidden row into column `column` of the (1, D, 1, S) tensor `t`.
@@ -183,7 +184,7 @@ final class ProgramDrafter: Drafter {
             let w = source.shape[3]
             if source.dtype == .float16 && t.dtype == .float16 {
                 let src = source.halves(), dst = t.halves()
-                for d in 0..<width { dst[d * s + column] = src[d * w + c] }
+                for d in 0..<width { dst[d * t.rowStride + column] = src[d * source.rowStride + c] }
             } else {
                 for d in 0..<width { HostOps.store(t, d * s + column, source.float(at: d * w + c)) }
             }
@@ -372,6 +373,7 @@ final class CacheDrafter: Drafter {
             throw SolitonError.runtime("drafter \(name): hidden rows \(rows.shape) where (1, \(row.count), 1, S) and a "
                                        + "column below S are expected (column \(column))")
         }
+        try rows.ensureHostAccess()
         let s = rows.shape[3]
         for d in 0..<row.count { HostOps.store(row, d, rows.float(at: d * s + column)) }
     }
@@ -447,7 +449,11 @@ public final class Speculation {
     /// Whether the next step takes a prompt's last token (none has run since the session began, reset or prefilled).
     private var fresh = true
     /// The last step's rows of logits, row `row` on of its `(S, V)` tensor, one per emitted token.
-    public private(set) var logits: (tensor: Tensor, row: Int, count: Int)?
+    public var logits: (tensor: Tensor, row: Int, count: Int)? {
+        if let emitted { session.merge(emitted.tensor) }
+        return emitted
+    }
+    private var emitted: (tensor: Tensor, row: Int, count: Int)?
     /// The last token the last step emitted.
     public private(set) var lastToken: Int32?
     /// The tokens a step ends at (none by default): one the verifier chooses is the last the step emits, and a draft
@@ -546,7 +552,7 @@ public final class Speculation {
     /// A prefill past its checks.
     private func fill(_ ids: [Int32], given: Tensor? = nil) throws {
         try settle()
-        logits = nil
+        emitted = nil
         lastToken = nil
         fresh = true
         guard !ids.isEmpty else { return }
@@ -586,6 +592,35 @@ public final class Speculation {
             }
             try drafter?.accept(TargetRows(position: first, tokens: ids, hidden: hidden))
         }
+    }
+
+    /// The whole of a prompt into the states in as few calls as the programs allow, and the token after it; nil, with
+    /// nothing done but rows replayed, where they allow no fewer.
+    func whole(_ ids: [Int32], _ given: Tensor?) throws -> Int32? {
+        try settle()
+        let start = Clock.now(), first = session.position, name = decode ?? verify
+        session.holding = resident
+        let asked = drafter == nil ? [] : [ProgramDrafter.hiddenOut]
+        guard let out = try session.read(ids, given: given, to: name, keeping: Set(["logits", "next_token"] + asked)) else {
+            return nil
+        }
+        session.stats.lastPrefillNanos = Clock.now() - start
+        guard let next = out["next_token"], next.count >= 1, let l = out["logits"], l.dtype == .float32 else {
+            throw SolitonError.runtime("\(name) gives no float32 logits and next tokens")
+        }
+        if let drafter {
+            guard let h = out[ProgramDrafter.hiddenOut] else {
+                throw SolitonError.runtime("\(name) gives no hidden rows (\(ProgramDrafter.hiddenOut)) for the drafter")
+            }
+            try drafter.accept(TargetRows(position: first + ids.count - 1, tokens: [ids.last!], hidden: [(h, 0)]))
+        }
+        fresh = false
+        if decode != nil { _ = try session.took(out, of: name) }
+        emitted = (l, 0, 1)
+        lastToken = next.ints()[0]
+        session.stats.speculativeSteps += 1
+        session.stats.emittedTokens += 1
+        return next.ints()[0]
     }
 
     /// One call of the verify program over `tokens` (1 to S rows, the rest padding) at `at`: its bindings, valid until
@@ -648,7 +683,7 @@ public final class Speculation {
     /// A step past its checks.
     private func emit(_ token: Int32, _ given: [Int32]?, _ limit: Int) throws -> [Int32] {
         let start = Clock.now()
-        logits = nil
+        self.emitted = nil
         lastToken = nil
         let p = session.position
         defer { session.stats.lastSpeculateNanos = Clock.now() - start }
@@ -666,7 +701,7 @@ public final class Speculation {
                 }
                 try drafter.accept(TargetRows(position: p, tokens: [token], hidden: [(h, 0)]))
             }
-            logits = (l, 0, 1)
+            self.emitted = (l, 0, 1)
             lastToken = next
             session.stats.speculativeSteps += 1
             session.stats.emittedTokens += 1
@@ -709,7 +744,7 @@ public final class Speculation {
             try drafter.accept(TargetRows(position: p, tokens: [token] + drafts[0..<a],
                                           hidden: (0...a).map { (h, off + $0) }))
         }
-        logits = (out["logits"]!, off, a + 1)
+        self.emitted = (out["logits"]!, off, a + 1)
         lastToken = emitted.last
         session.stats.speculativeSteps += 1
         session.stats.draftedTokens += drafts.count
@@ -726,7 +761,7 @@ public final class Speculation {
         try drafter?.reset()
         replay = []
         fresh = true
-        logits = nil
+        emitted = nil
         lastToken = nil
         session.holding = resident
     }

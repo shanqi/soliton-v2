@@ -13,6 +13,9 @@ step program calls, as a MIL program whose one function is `main`.
 - `ne.attention` is MIL's `scaled_dot_product_attention`, which takes rows of values where the IR has columns and
   divides the scores by √D itself: transposes about it, and the queries times √D · scale. Its mask is written out for
   every query, as Core ML's operation wants it.
+- In a module whose compute policy is the GPU's (a picture encoder's), a function is written over rows of channels, as
+  the GPU computes it in about 0.6 of the time (ByRows): a 1x1 conv is the matrix product it is (`linear`), and what
+  lies between products and attention follows their layout. The IR's (1, C, 1, S) and convs are the Neural Engine's.
 - Each other `ne.*` op is one MIL op, with three exceptions for Core ML's CPU runtime (coremltools 9.0, macOS 27.2,
   EXP-0031): simple ops over constants are computed here, a matmul's operand that derives from constants alone is
   transposed before the matmul rather than by it (`matmul` of a constant y with transpose_y crashed or computed wrong),
@@ -29,6 +32,8 @@ step program calls, as a MIL program whose one function is `main`.
   for bit and as fast (EXP-0040), so a table of 32 rows is written twice, as two of 16.
 
 The check (step 1.5): the float32 program run on the CPU equals the interpreter."""
+from dataclasses import replace
+
 import coremltools as ct
 import numpy as np
 from coremltools.converters.mil import Builder as mb
@@ -116,6 +121,7 @@ def emit(module, name, weights, instance=None, precision="fp16", states="io"):
     float_type, float_np = (types.fp16, np.float16) if precision == "fp16" else (types.fp32, np.float32)
     rebind = module.rebinding(name, instance) if instance is not None else {}
     formats = {w.id: w.source_format for w in module.weights}
+    rows = ByRows(module, f, values)
     held = {p.value for p in f.args if p.state is not None and kinds.get(p.state) in CORE_ML_STATES and
             states == "mlstate"}
     if held and precision != "fp16":
@@ -143,21 +149,22 @@ def emit(module, name, weights, instance=None, precision="fp16", states="io"):
         if bound not in weights:
             raise EmitError(f"{name}: no data for weight {bound} (constant {vid})")
         data, fmt = weights[bound], formats.get(v.weight)
+        matrix = (lambda x: x[:, :, 0, 0]) if vid in rows.matrices else (lambda x: x)  # (O, I, 1, 1) as (O, I)
         if v.const.get("exact") == "codes":
-            kernel, scale = views.exact_codes(v, data, fmt)
+            kernel, scale = map(matrix, views.exact_codes(v, data, fmt))
             storage = types.np_int4_dtype if v.dtype == "int4" else np.int8
             return mb.constexpr_blockwise_shift_scale(data=kernel.astype(storage), scale=scale.astype(float_np),
                                                       name=f"w_{len(env)}")
         if v.dtype == "int8" and "exact" not in v.const:
-            codes, scale = views.scaled(v, data)
+            codes, scale = map(matrix, views.scaled(v, data))
             return mb.constexpr_blockwise_shift_scale(data=codes.astype(np.int8), scale=scale.astype(float_np),
                                                       name=f"w_{len(env)}")
         if v.dtype in INDICES:
-            indices, tables = views.palettized(v, data)
+            indices, tables = map(matrix, views.palettized(v, data))
             if tables.shape[0] * CPU_FAULTY_LUT_ROWS == indices.shape[0]:
                 tables = np.repeat(tables, 2, axis=0)           # each table twice, one per 16 rows (EXP-0040)
             return _lookup(indices, tables.astype(float_np), INDICES[v.dtype], f"w_{len(env)}")
-        return views.dense(v, data, fmt).astype(float_np)
+        return matrix(views.dense(v, data, fmt)).astype(float_np)
 
     written = [p.state for p in f.results if p.state is not None and any(q.state == p.state and q.value in held
                                                                           for q in f.args)]
@@ -172,6 +179,8 @@ def emit(module, name, weights, instance=None, precision="fp16", states="io"):
                 func.inputs[n]
 
         def get(vid):
+            if vid not in env and vid in rows.held:
+                env[vid] = rows.columns(vid)
             if vid not in env:
                 if values[vid].const is None:
                     raise EmitError(f"{name}: {vid} is read before it is defined")
@@ -179,6 +188,8 @@ def emit(module, name, weights, instance=None, precision="fp16", states="io"):
                 derived.add(vid)
             return env[vid]
         for i, op in enumerate(f.ops):              # every op named, so no name MIL makes up can shadow an input
+            if rows.emit(op, get, derived, name, f"v{i}"):
+                continue
             args = [get(o) for o in op.operands]
             fixed = [o in derived for o in op.operands]
             env[op.results[0]] = _op(op, args, name, f"v{i}", fixed)
@@ -243,8 +254,8 @@ def _transposed(x, name):
 
 
 def _attention(args, scale, name):
-    """`ne.attention` over (1, H, D, S) values as MIL's scaled_dot_product_attention over (1, H, S, D) ones."""
-    q, k, v = (_transposed(x, f"{name}_{n}") for x, n in zip(args[:3], "qkv", strict=True))
+    """`ne.attention` over (1, H, S, D) values, the IR's (1, H, D, S) transposed, as MIL's operation."""
+    q, k, v = args[:3]
     _, _, rows, dims = q.shape
     if scale * dims ** 0.5 != 1.0:
         q = mb.mul(x=q, y=(np.float32 if q.dtype == types.fp32 else np.float16)(scale * dims ** 0.5), name=f"{name}_qs")
@@ -253,7 +264,103 @@ def _attention(args, scale, name):
         given = args[3].shape[2]
         mask = {"attn_mask": args[3] if given == rows else mb.tile(x=args[3], reps=[1, 1, rows, 1],
                                                                   name=f"{name}_mask")}
-    return _transposed(mb.scaled_dot_product_attention(query=q, key=k, value=v, **mask, name=f"{name}_rows"), name)
+    return mb.scaled_dot_product_attention(query=q, key=k, value=v, **mask, name=name)
+
+
+class ByRows:
+    """A function of the GPU's as programs over rows of channels: `held` maps a value to a permutation of its axes and
+    the MIL value in that order, C (1, C, 1, S) as (1, 1, S, C) and D (1, H, D, S) as (1, H, S, D). A conv makes the
+    first and attention the second; a reshape between channels and heads goes from one to the other, and an elementwise
+    op, a reduction, a slice or a concat of such a value stays in its order. Anything else reads the value in the IR's
+    order (`columns`), transposed once. Of a function of the Neural Engine's, nothing."""
+    C, D = (0, 2, 3, 1), (0, 1, 3, 2)
+
+    def __init__(self, module, f, values):
+        self.values, self.held, self.on = values, {}, \
+            module.metadata.get("lowering", {}).get("compute_policy", "ne") == "gpu"
+        others = {o for op in f.ops for i, o in enumerate(op.operands) if op.kind != "ne.conv1x1" or i != 1}
+        # the weights read as (O, I) matrices: those that 1x1 convs alone read, as their weights
+        self.matrices = {op.operands[1] for op in f.ops if self.on and op.kind == "ne.conv1x1" and
+                         values[op.operands[1]].weight is not None and len(values[op.operands[1]].shape) == 4} - \
+            others - {p.value for p in f.results}
+
+    def columns(self, vid):
+        """A held value in the IR's order."""
+        perm, x = self.held[vid]
+        return mb.transpose(x=x, perm=list(np.argsort(perm)), name=f"{x.name}_columns")
+
+    def _in(self, vid, perm, get):
+        """Value `vid` in the order `perm`: a constant's data, a held value, or the value transposed (and then held);
+        None where it has no such order (another rank, a compressed constant)."""
+        if vid in self.held and self.held[vid][0] == perm:
+            return self.held[vid][1]
+        x = get(vid)
+        if isinstance(x, np.ndarray):
+            return x if x.ndim == 0 else np.ascontiguousarray(np.transpose(x, perm)) if x.ndim == 4 else None
+        if self.values[vid].const is not None or len(x.shape) != 4:
+            return None
+        y = mb.transpose(x=x, perm=list(perm), name=f"{x.name}_rows_{''.join(map(str, perm))}")
+        if vid not in self.held:
+            self.held[vid] = (perm, y)
+        return y
+
+    def emit(self, op, get, derived, where, name):
+        """Whether the op is written over rows here, its result held."""
+        if not self.on or all(o in derived for o in op.operands):
+            return False
+        out = self._rows(op, get, where, name)
+        if out is None:
+            return False
+        perm, x = out
+        want = tuple(self.values[op.results[0]].shape[a] for a in perm)
+        if tuple(x.shape) != want:
+            raise EmitError(f"{where}: op {op.id} ({op.kind}) emits rows of shape {tuple(x.shape)}, the IR declares "
+                            f"{want}")
+        self.held[op.results[0]] = out
+        return True
+
+    def _rows(self, op, get, where, name):
+        k, a, xs = op.kind, op.attrs, op.operands
+        if k == "ne.conv1x1" and xs[1] in self.matrices:
+            bias = {"bias": np.asarray(get(xs[2])).reshape(-1)} if len(xs) > 2 else {}
+            return self.C, mb.linear(x=self._in(xs[0], self.C, get), weight=get(xs[1]), **bias, name=name)
+        if k == "ne.attention":
+            mask = [get(xs[3])] if len(xs) > 3 else []
+            return self.D, _attention([self._in(x, self.D, get) for x in xs[:3]] + mask, a["scale"], name)
+        order = next((self.held[x][0] for x in xs if x in self.held), None)
+        if order is None:
+            return None
+        if k == "ne.reshape":
+            return self._reshaped(xs[0], tuple(a["shape"]), name)
+        if k in BINARY or k in UNARY or k == "ne.rsqrt":
+            attrs = a
+        elif k in REDUCE and a.get("keep_dims", True):
+            attrs = {**a, "axes": [order.index(x % 4) for x in a["axes"]]}
+        elif k == "ne.concat":
+            attrs = {**a, "axis": order.index(a["axis"] % 4)}
+        elif k == "ne.slice":
+            attrs = {**a, **{n: [a[n][x] for x in order] for n in ("begin", "end", "stride") if a.get(n)}}
+        else:
+            return None
+        args = [self._in(x, order, get) for x in xs]
+        if any(x is None for x in args):
+            return None
+        return order, _op(replace(op, attrs=attrs), args, where, name)
+
+    def _reshaped(self, vid, shape, name):
+        """Channels split into heads, or heads joined into channels; None for any other reshape."""
+        order, x = self.held[vid]
+        source = tuple(self.values[vid].shape)
+        if len(shape) != 4 or source[0] != 1 or shape[0] != 1 or source[3] != shape[3]:
+            return None
+        if order == self.C and source[2] == 1:
+            _, heads, dims, rows = shape
+            split = mb.reshape(x=x, shape=[1, rows, heads, dims], name=f"{name}_split")
+            return self.D, mb.transpose(x=split, perm=[0, 2, 1, 3], name=name)
+        if order == self.D and shape[2] == 1:
+            joined = mb.transpose(x=x, perm=[0, 2, 1, 3], name=f"{name}_joined")
+            return self.C, mb.reshape(x=joined, shape=[1, 1, shape[3], shape[1]], name=name)
+        return None
 
 
 def _op(op, args, where, name, fixed=None):
@@ -286,7 +393,8 @@ def _op(op, args, where, name, fixed=None):
         return mb.conv(x=args[0], weight=args[1], groups=a.get("groups", 1), name=name,
                        **({"bias": bias} if bias is not None else {}))
     if k == "ne.attention":
-        return _attention(args, a["scale"], name)
+        turned = [_transposed(x, f"{name}_{n}") for x, n in zip(args[:3], "qkv", strict=True)]
+        return _transposed(_attention([*turned, *args[3:]], a["scale"], f"{name}_rows"), name)
     if k == "ne.softmax":
         return mb.softmax(x=args[0], axis=a["axis"], name=name)
     if k == "ne.reshape":

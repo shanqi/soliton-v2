@@ -109,7 +109,13 @@ extension Tensor {
         guard other.dtype == dtype, other.shape == shape else {
             throw SolitonError.runtime("a copy of a \(other.dtype) \(other.shape) tensor into a \(dtype) \(shape) one")
         }
-        if other !== self { pointer.copyMemory(from: other.pointer, byteCount: byteCount) }
+        guard other !== self else { return self }
+        guard isContiguous && other.isContiguous else {
+            try other.ensureHostAccess()
+            for i in 0..<count { HostOps.store(self, i, other.float(at: i)) }
+            return self
+        }
+        pointer.copyMemory(from: other.pointer, byteCount: byteCount)
         return self
     }
 }

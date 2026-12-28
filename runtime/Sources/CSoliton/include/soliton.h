@@ -22,7 +22,9 @@
  * ABI 4 keeps every call of ABI 3 as it was and adds soliton_prefill_rows, a prompt that holds something other than
  * text (a picture, say) as rows the caller gives, and soliton_picture_rows and soliton_encode_picture, which make a
  * picture's rows by the bundle's picture encoder. The caller's drafts given with a prompt's last token are now verified
- * beside it: ABI 2 and 3 verified none there and gave one token. A caller that gives none there steps as before. */
+ * beside it: ABI 2 and 3 verified none there and gave one token. A caller that gives none there steps as before.
+ *
+ * ABI 5 keeps every call of ABI 4 as it was and adds soliton_prompt, a whole prompt to its first token in one call. */
 #ifndef SOLITON_H
 #define SOLITON_H
 
@@ -33,7 +35,7 @@
 extern "C" {
 #endif
 
-#define SOLITON_ABI_VERSION 4u
+#define SOLITON_ABI_VERSION 5u
 
 typedef enum {
     SOLITON_OK = 0,
@@ -207,6 +209,15 @@ soliton_status soliton_prefill(soliton_session* s, const int32_t* tokens, size_t
  * rows (`n_rows` 0) it is soliton_prefill, where a placeholder has its own row of the embedding table. */
 soliton_status soliton_prefill_rows(soliton_session* s, const int32_t* tokens, size_t n, const float* rows,
                                     size_t n_rows, size_t width);
+
+/* ABI 5. The whole of a prompt into the states and `*out_token`, the token after it: soliton_prefill_rows of all but the
+ * last token (or soliton_prefill, with `n_rows` 0), then that token's step, soliton_decode or a soliton_speculate that
+ * emits one token, whose logits and token soliton_logits and soliton_sample then give. Where the bundle's programs allow
+ * it, the prefill program reads the last token too and only the rest of its step runs: fewer calls for the same tokens,
+ * whose logits differ by the two programs' rounding. A prompt that ends in a placeholder is refused. Fails as the calls
+ * it stands for do. */
+soliton_status soliton_prompt(soliton_session* s, const int32_t* tokens, size_t n, const float* rows, size_t n_rows,
+                              size_t width, int32_t* out_token);
 
 /* ABI 4. The rows a picture of `width` x `height` pixels takes in a prompt, as many as the placeholder tokens that
  * stand for it, and the floats of each: what the bundle's picture encoder (its component of kind `encoder`) makes of

@@ -72,3 +72,18 @@ import Testing
     program.append(host("host.sample", ["h_out"], ["t"]))
     #expect(Stages.needed(program, kept: ["kv[0]"]) == [0, 1, 2, 3, 4, 5])
 }
+
+@Test func callsThatReadNothingOfOneAnotherRunTogether() {
+    func call(_ function: String, _ inputs: [(String, String)], _ outputs: [(String, String)],
+              states: [String] = []) -> Step {
+        step(0, op: "predict", function: function, named: inputs, out: outputs, states: states)
+    }
+    func together(_ steps: [Step]) -> Int { Stages.together(steps, persistent: ["kv[0]", "s[0]"]) }
+    let heads = (0..<3).map { call("head_0\($0).f", [("x", "h"), ("k", "kv[0]")], [("y", "logits\($0)")]) }
+    let merge = step(0, op: "host.logits_merge", inputs: ["logits0", "logits1", "logits2"], outputs: ["logits"])
+    #expect(together(heads) == 3 && together(heads + [merge]) == 3 && together([merge] + heads) == 0)
+    #expect(together([heads[0], call("b.f", [("x", "logits0")], [("y", "h1")]), heads[1]]) == 1)    // reads the first's
+    #expect(together([heads[0], call("b.f", [("x", "h")], [("y", "logits0")])]) == 1)               // writes it again
+    #expect(together([heads[0], heads[1], call("b.f", [("x", "h")], [("y", "s[0]")])]) == 2)        // writes a state
+    #expect(together([call("b.f", [("x", "h")], [("y", "h1")], states: ["s[0]"]), heads[0]]) == 0)  // holds one
+}
