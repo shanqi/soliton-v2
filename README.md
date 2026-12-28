@@ -180,7 +180,7 @@ Three numbers say what fits together. `release.json` in the archive holds them:
 |---|---|---|
 | version, `0.x.y` | the tag, and the library's own version (`otool -L`) | every release. `x` rises when the ABI or the bundle format does, or when a call behaves differently; `y` for anything else |
 | C ABI | `soliton_abi_version()`, `SOLITON_ABI_VERSION` | the interface grows. Earlier calls, option fields and status codes keep working, so a program built against an older header runs on a newer library |
-| bundle format | `format_version` in a bundle's manifest | an older library could not read the bundle. A library reads the format it names and refuses any other |
+| bundle format | `format_version` in a bundle's manifest | an older library could read the bundle wrongly. A library reads the format it names and refuses any other; it also refuses, by name, a step or a field it does not know, at the same number |
 
 The archive's C interface is what `soliton.h` declares. The library also exports Swift symbols, which are not a part
 of it and may change in any release.
@@ -196,9 +196,9 @@ maintainer publishes. The files of a tag carry a build attestation, which the re
 ## License
 
 Soliton is licensed under the Apache License, Version 2.0: see `LICENSE` and `NOTICE`.
-`THIRD_PARTY_NOTICES.md` lists the third-party material in this repository (the MTP head that follows
-mlx-vlm's, four Qwen model configurations, and the Python 3.13.7 texts that `soliton eval` reads) with its
-licenses.
+`THIRD_PARTY_NOTICES.md` lists the third-party material in this repository (the MTP head, the picture encoder and
+the drafter that follow mlx-vlm's, four Qwen model configurations, and the Python 3.13.7 texts that `soliton eval`
+reads) with its licenses.
 
 ## Acknowledgments
 

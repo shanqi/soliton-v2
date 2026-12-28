@@ -217,8 +217,8 @@ been run on a Mac that has one.
 - The library loads on macOS {facts["min_macos"]} or later. The bundles written by this version's compiler need
   macOS {macos} or later.
 - C ABI {facts["abi"]}, bundle format {facts["bundle_format"]}.
-- Model families the compiler converts: {listed}. The interface takes and returns token ids: text only, and the
-  tokenizer stays with the caller.
+- Model families the compiler converts: {listed}. The interface takes and returns token ids, and takes a picture's
+  pixels for a bundle with a picture encoder; the tokenizer and the reading of picture files stay with the caller.
 - The library's signature is ad hoc. Sign it with your own identity when you ship it inside an app.
 
 To check a download, in the folder that holds the files:
