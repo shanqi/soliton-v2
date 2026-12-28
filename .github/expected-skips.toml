@@ -13,8 +13,8 @@ python-checkpoints = []
 
 [[python-passes]]
 reason = "runs a back-end package on Core ML, which crashes the interpreter here: this is a virtual machine"
-count = 4
-why = "one test's four variants, in conftest.py's CRASH_ON_CORE_ML: Core ML ends the process in them on the runner, at macOS 27.0.1 as below it"
+count = 5
+why = "one test's five variants, in conftest.py's CRASH_ON_CORE_ML: Core ML ends the process in them on the runner, at macOS 27.0.1 as below it"
 
 [[python-compiler]]
 reason = "needs a Neural Engine for Core ML to plan on"
