@@ -48,12 +48,12 @@ converts with every function `ne_planned`; it has not been traced or evaluated o
 does the text model of the checkpoint Google trained for mobile, once written as an MLX checkpoint with the limits its
 projections were trained with (`soliton` has no converter for that yet).
 
-Its picture encoder is a component of its own, which the GPU runs, as attention over thousands of patches at once is
-an order of magnitude faster there: `--component vision=<checkpoint>` adds it, with 8 bits a weight or, with
-`--encoder-bits 4`, 4. E2B's converts with its function planned wholly on the GPU, and has not been evaluated on a
-macOS its bundle supports either. Both runtimes make a prompt's rows of a picture; in the C interface,
-`soliton_encode_picture` gives them and `soliton_prefill_rows` takes them. `soliton run` takes text alone, and neither
-audio nor the drafter is supported.
+Its picture encoder is a component of its own, which the GPU runs, as attention over thousands of patches at once is an
+order of magnitude faster there: `--component vision=<checkpoint>` adds it, with 8 bits a weight or, with
+`--encoder-bits 4`, 4, given a checkpoint that stores the encoder quantized. E2B's converts with its function planned
+wholly on the GPU, and has not been evaluated on a macOS its bundle supports either. Both runtimes make a prompt's rows
+of a picture; in the C interface, `soliton_encode_picture` gives them and `soliton_prefill_rows` takes them. `soliton
+run` takes text alone, and neither audio nor the drafter is supported.
 
 Three gates differ from the contract's first draft. Each change was the maintainer's, and the trust lock
 (`tools/trust-policy.lock`) records its approval:

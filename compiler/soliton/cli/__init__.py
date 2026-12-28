@@ -186,7 +186,7 @@ def lower_options(p):
                    help="the bits of an encoder component's weights (a picture encoder's), whatever the mode: 8, a "
                         "symmetric int8 code with a scale per row, its default in the modes that compress weights; "
                         "or 4, a table of 16 entries per 16 channels with a scale per row, half the size and less "
-                        "exact")
+                        "exact; refused for an encoder whose checkpoint stores it unquantized")
     p.add_argument("--calibration", type=pathlib.Path,
                    help="a lut4 mode's calibration statistics: a safetensors file of each projection's input mean "
                         "squares by weight path (format soliton-calibration), which its tables are weighted by; "

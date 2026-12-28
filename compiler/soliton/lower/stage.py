@@ -197,6 +197,23 @@ def encoding_of(kind, entry, mode, int8, encoder_bits=None):
     return (DRAFT_HEAD if entry == "head" else mode), (), 8
 
 
+def left_plain(module):
+    """A sentence on a traced encoder most of whose matrices the checkpoint stores unquantized, which P5 leaves in fp16
+    in every mode as it re-encodes MLX affine weights alone; None for one it compresses. Matrices of fewer than
+    P5.MIN_ROWS rows, which stay fp16 anyway, do not count."""
+    size = Counter()
+    count = Counter()
+    for w in module.weights:
+        if len(w.shape) == 2 and w.shape[0] >= P5.MIN_ROWS:
+            affine = w.source_format["kind"] == "affine"
+            size[affine] += w.shape[0] * w.shape[1] * (32 // w.source_format["bits"] if affine else 1)
+            count[affine] += 1
+    if size[False] <= size[True]:
+        return None
+    return (f"the checkpoint stores {count[False]} of the encoder's {count.total()} matrices unquantized, and they "
+            "stay fp16: Soliton re-encodes quantized weights, so quantize the encoder's checkpoint first")
+
+
 def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None, int8=(), verify_states=False,
           decay="plain", encoder_bits=None):
     """Stage 3 for the workspace `work` in fidelity mode `mode`, the weights the `int8` selectors choose int8-pc (P5),
@@ -208,7 +225,8 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None,
     module_key) into the new lowered/ before it replaces the old. Returns the IR files written. ValueError, before the
     back end runs, for traced modules of another authored spec than the workspace's (check_spec), a selector that
     chooses no weight in any of the main component's modules, `verify_states` without a traced verify module, or
-    `encoder_bits` without an encoder."""
+    `encoder_bits` without an encoder or for one whose checkpoint stores it unquantized (left_plain), which a mode that
+    compresses weights only logs."""
     work = pathlib.Path(work)
     main = work / "traced" / COMPONENT
     found = components_of(work / "traced")
@@ -232,6 +250,12 @@ def lower(work, mode="exact", head_shards=4, periods=1, log=print, backend=None,
             entry = traced_module.metadata.get("trace", {}).get("entry")
             own_mode, own_int8, most = encoding_of(kinds[component], entry, mode, int8, encoder_bits)
             chose.update(P5.selected(traced_module, own_int8).values())
+            compressed = kinds[component] == ENCODER and own_mode not in ("exact", "fp16")
+            plain = left_plain(traced_module) if compressed else None
+            if plain and encoder_bits is not None:
+                raise ValueError(f"{encoder_bits} bits for an encoder's weights: {plain}")
+            if plain:
+                log(f"{component}: {plain}")
             for variant, name in [(None, path.name)] + ([("states", variant_file(path.name, "states"))]
                                                         if verify_states and entry == "verify" else []):
                 key = module_key(component, name)

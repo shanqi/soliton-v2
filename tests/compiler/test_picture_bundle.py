@@ -104,6 +104,21 @@ def test_the_encoder_s_weights_take_8_bits_or_the_4_asked_for(made, tmp_path):
     assert index["fidelity"]["encoder_bits"] == 4
 
 
+def test_an_encoder_stored_unquantized_is_never_said_to_be_compressed(tmp_path, capsys):
+    """Its matrices stay fp16 whatever the mode: the bits asked for are refused, and without them the log says so."""
+    checkpoint, work = write_pictures(tmp_path, mx.bfloat16, bits=None), tmp_path / "w"
+    assert run("author", checkpoint, "-w", work, "--component", f"vision={checkpoint}") == 0
+    assert run("trace", checkpoint, "-w", work, *(a for s in SHAPES for a in ("--shape", s))) == 0
+    capsys.readouterr()
+    for bits in ("8", "4"):
+        assert run("lower", work, "--mode", "lut4-g16-pc", "--backend", "none", "--encoder-bits", bits) == 1
+        said = capsys.readouterr().err
+        assert f"{bits} bits for an encoder's weights: the checkpoint stores" in said and "quantize" in said
+        assert not (work / "lowered").exists()
+    assert run("lower", work, "--mode", "lut4-g16-pc", "--backend", "none") == 0
+    assert "matrices unquantized, and they stay fp16" in capsys.readouterr().out
+
+
 def test_an_encoder_planned_elsewhere_makes_the_bundle_degraded(made, tmp_path, capsys):
     work = made[0]
     assert package(work, tmp_path / "off.soliton", residency(work, "neural_engine")) == 1
