@@ -4,6 +4,7 @@
 # packages built), `why` what makes that right
 # there. A run that skips nothing is an empty list. A change of these numbers is a change of what CI tests.
 # `fast` is the checks job's tests, `swift-*` the Swift job's two packages, `python-*` the parts of the Python tests.
+# The release workflow holds its run of the runtime's tests, on a release build, to `swift-runtime` too.
 # `python-checkpoints` runs on a checkpoint CI downloads for it: a skip there means the checkpoint was not found.
 
 fast = []

@@ -9,7 +9,7 @@ PY       := $(VENV)/bin/python
 PACKAGES := -e "compiler[dev,mtp]" -e "runtime/python[prototype]" -e "harness[dev]"
 PYTEST_ARGS ?=
 
-.PHONY: all env build check check-binaries test test-python test-swift lock clean
+.PHONY: all env build check check-binaries test test-python test-swift release lock clean
 
 all: build check check-binaries test
 
@@ -52,6 +52,11 @@ test-python: env
 test-swift:
 	$(SWIFT) test --package-path runtime
 	$(SWIFT) test --package-path harness/driver
+
+# The runtime library's release files, checked, in out/release/$(VERSION): `make release VERSION=0.1.0`. It publishes
+# nothing; .github/workflows/release.yml runs the same tool for a tag.
+release:
+	$(PYTHON) tools/build_release.py --version "$(VERSION)"
 
 # Re-resolve every dependency from the pyproject.toml files and rewrite the lock.
 lock:
