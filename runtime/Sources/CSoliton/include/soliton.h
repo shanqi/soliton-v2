@@ -302,9 +302,11 @@ soliton_status soliton_reset(soliton_session* s);
  * as if it had read no more, and goes on from there by any call. So a prompt that begins as the last one did need only
  * be given from where the two part, a picture's rows before that included, and a caller that cuts an answer short goes
  * on from the last token it keeps. No model runs. What comes after is what a session that has read those tokens alone
- * gives, but for the rounding soliton_prompt names where that one reads them in other calls. A step's last emitted
- * token is not in the states yet: after a step from `token` at position p that emitted n tokens, the session is at
- * p + n, and going back to p + k keeps `token` and the first k - 1 of them.
+ * gives, but for the rounding soliton_prompt names where that one reads them in other calls: a prompt read again from
+ * where a call of its first read began, or from a whole number of the bundle's prefill chunks after that, gives what
+ * reading all of it anew gives, bit for bit; from any other position its tokens fall into other chunks. A step's last
+ * emitted token is not in the states yet: after a step from `token` at position p that emitted n tokens, the session is
+ * at p + n, and going back to p + k keeps `token` and the first k - 1 of them.
  * The logits and the token of the last step are gone, as after a prefill. The stop tokens stay, the sampler's stream
  * goes on where it was and soliton_stats goes on counting, at position 0 too: soliton_reset is what begins anew. The
  * bundle's drafter goes back with the session. It drafts again from the next step where `position` keeps a token that

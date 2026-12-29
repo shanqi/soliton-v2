@@ -752,6 +752,31 @@ def test_a_session_that_goes_back_goes_on_as_one_that_read_no_more(lib, gemma4, 
                     assert a[1] == b[1] and np.array_equal(a[0], b[0]), kept
 
 
+@pytest.mark.parametrize("family, how", [("gemma4", {}), ("borrowing", {"driver": "speculative", "drafter": "bundle"}),
+                                         ("joined", {"driver": "speculative", "drafter": "bundle"})])
+def test_a_prompt_read_again_from_a_chunks_start_is_a_fresh_read(lib, request, family, how):
+    """A second prompt that begins as the first one did, read from the last whole chunk (64 tokens) the two share: its
+    token, its logits and the step after it are, bit for bit, those of a session that reads all of it."""
+    second = PROMPT[:70] + [int(t) for t in np.random.default_rng(9).integers(2, 1024, 12)]
+    path = request.getfixturevalue(family)[0]
+    with binding.open(path, units="cpu_only", resident="all") as bundle, bundle.session(**how) as session, \
+            bundle.session(**how) as fresh:
+        for s in (session, fresh):                                      # each function loaded, so the same calls run
+            s.prepare()
+            s.prompt(PROMPT[:3])
+            s.reset()
+        session.prompt(PROMPT)
+        session.rewind(64)
+        token = session.prompt(second[64:])
+        assert token == fresh.prompt(second) and session.position == fresh.position == len(second)
+        assert np.array_equal(session.logits(), fresh.logits())
+        if how:
+            assert list(session.speculate(token)) == list(fresh.speculate(token))
+        else:
+            assert session.decode(token)[1] == fresh.decode(token)[1]
+        assert np.array_equal(session.logits(), fresh.logits())
+
+
 @pytest.mark.parametrize("resident", ["all", "verify"])
 @pytest.mark.parametrize("family", ["borrowing", "joined"])
 def test_a_speculative_session_that_goes_back_takes_its_drafter_along(lib, request, family, resident):
