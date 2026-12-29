@@ -10,7 +10,8 @@ recipe):
 Nothing is quantized here: every weight keeps the integer code it was trained with, in 2, 4 or 8 bits, and its scale;
 only the form changes. A code q of b bits, −2^(b−1) ≤ q < 2^(b−1), times its row's scale s is MLX's affine form with
 the code q + 2^(b−1), the scale s in every group of 64 and the bias −2^(b−1)·s. The scales of the 8-bit activations
-become the limits of limits.py."""
+become the limits of limits.py. One matrix is not kept bit for bit: the picture encoder's last projection, which Google
+stores in float32 beside a bfloat16 encoder, is rounded to bfloat16."""
 import json
 import pathlib
 import shutil

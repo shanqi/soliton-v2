@@ -172,7 +172,8 @@ soliton run out/qwen3.5-0.8b.soliton --prompt "The Neural Engine is" --max-token
 
 Google trained Gemma 4 E2B for mobile in 2, 4 and 8 bits, with a drafter to match, and publishes it in formats that
 `soliton convert` does not read. `python -m soliton.models.gemma4.mobile` writes them as MLX checkpoints, each weight
-with the code and the scale it was trained with; nothing is quantized again. All the sources are public:
+with the code and the scale it was trained with; nothing is quantized again. Only the picture encoder's last projection,
+which Google stores in float32, is rounded, to bfloat16 like the rest of the encoder. All the sources are public:
 
 | Source, at a pinned revision | What is used | Size | License |
 |---|---|---|---|
