@@ -144,6 +144,13 @@ def pictured(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
+def pictured_joined(tmp_path_factory):
+    """`joined`'s kind of bundle, of a checkpoint that reads pictures, with its picture encoder as a third component."""
+    return packaged(tmp_path_factory.mktemp("pictured_joined"), verify=4, assistant=True, pictures=True,
+                    write=gemma4_configs.write_pictures, lower=("--join-caches",))
+
+
+@pytest.fixture(scope="module")
 def drafted(tmp_path_factory):
     """The tiny checkpoint packaged with its MTP drafter as a second component, which no ABI 1 pipeline runs."""
     path, work, _ = packaged(tmp_path_factory.mktemp("drafted"), drafter=True)

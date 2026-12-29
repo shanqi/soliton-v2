@@ -15,7 +15,7 @@ import pathlib
 
 import numpy as np
 
-ABI_VERSION = 5
+ABI_VERSION = 6
 STATUS = {1: "SOLITON_E_INVALID", 2: "SOLITON_E_IO", 3: "SOLITON_E_FORMAT", 4: "SOLITON_E_UNSUPPORTED_OS",
           5: "SOLITON_E_RESIDENCY", 6: "SOLITON_E_RUNTIME", 7: "SOLITON_E_CAPACITY", 8: "SOLITON_E_MEMORY"}
 UNITS = {"cpu_and_ne": 0, "cpu_only": 1}
@@ -105,6 +105,9 @@ def library(path=None):
                                           ctypes.c_size_t, ctypes.c_size_t]),
         "soliton_prompt": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
                                     ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(i32)]),
+        "soliton_prompt_drafts": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
+                                           ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(i32), ctypes.c_size_t,
+                                           ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]),
         "soliton_picture_rows": (status, [handle, ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
                                           ctypes.POINTER(ctypes.c_size_t)]),
         "soliton_encode_picture": (status, [handle, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_size_t,
@@ -227,6 +230,22 @@ class Session:
         given = rows.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if len(rows) else None
         _check(self.lib, self.lib.soliton_prompt(self.handle, tokens, len(ids), given, *rows.shape, ctypes.byref(out)))
         return out.value
+
+    def prompt_drafts(self, ids, drafts, rows=None, max_tokens=64):
+        """`prompt` with the caller's `drafts` of the first tokens after `ids`, for a speculative session with either
+        drafter (ABI 6): the drafts the verifier accepted and its token after them, at most `max_tokens` tokens. Those
+        that do not fit beside the prompt's last token are left out."""
+        ids, drafts = np.ascontiguousarray(ids, np.int32), np.ascontiguousarray(drafts, np.int32)
+        out, n, p32 = np.zeros(max(1, int(max_tokens)), np.int32), ctypes.c_size_t(), ctypes.POINTER(ctypes.c_int32)
+        rows = np.zeros((0, 0), np.float32) if rows is None else np.ascontiguousarray(rows, np.float32)
+        if rows.ndim != 2:
+            raise ValueError(f"rows of shape {rows.shape}, not (n, D)")
+        given = rows.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if len(rows) else None
+        _check(self.lib, self.lib.soliton_prompt_drafts(
+            self.handle, ids.ctypes.data_as(p32), len(ids), given, *rows.shape,
+            drafts.ctypes.data_as(p32) if len(drafts) else None, len(drafts), out.ctypes.data_as(p32), int(max_tokens),
+            ctypes.byref(n)))
+        return [int(t) for t in out[:n.value]]
 
     def decode(self, token):
         """One decode step of `token`: (logits (V,) float32, a copy; the next token)."""

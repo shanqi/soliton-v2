@@ -19,6 +19,7 @@ from test_prototype import (  # noqa: F401 - fixtures
     joined,
     picture_prompt,
     pictured,
+    pictured_joined,
     speculating,
     speculating_in_fours,
     speculating_two_part,
@@ -523,6 +524,192 @@ def test_a_speculative_prompt_in_one_call_gives_what_its_calls_do(lib, request, 
                     stats = session.stats()
                     streams.append((tokens[:24], stats["emitted_tokens"], stats["accepted_tokens"]))
         assert all(s == streams[0] for s in streams), streams
+
+
+def right_drafts(session, ids, n):
+    """The `n` tokens after `ids` that `session`'s verify rows choose, each after those before it. A row's logits do not
+    depend on the drafts after it, so these are right as drafts, bit for bit, where a stream of steps that groups its
+    rows otherwise may part from them: the tiny models' two largest logits are at times nearer than rounding."""
+    tokens = []
+    while len(tokens) < n:
+        session.reset()
+        tokens = session.prompt_drafts(ids, [*tokens, 0], max_tokens=len(tokens) + 2)[:len(tokens) + 1]
+    return tokens
+
+
+@pytest.mark.parametrize("resident", ["all", "verify", "verify_decode"])
+@pytest.mark.parametrize("family", ["speculating", "borrowing", "joined"])
+def test_a_prompts_drafts_leave_what_a_prefill_of_those_accepted_does(lib, request, family, resident):
+    """`prompt_drafts`, on a session with the bundle's drafter and on one with the caller's, for drafts that are right,
+    right up to one, wrong from the first, more than fit, and none: it emits the right ones and a token after them, each
+    the largest of its row of logits, and counts the drafts and the accepted. The states are then bit for bit those of
+    the calls it stands for: a prefill of the prompt and the accepted drafts where the prefill program reads its last
+    token, with no call more than without drafts, and a prefill and a step with the drafts elsewhere. A step and a
+    second prompt after it show it, by their logits."""
+    path, ids = request.getfixturevalue(family)[0], PROMPT
+    most, ahead = 3 if family == "joined" else 7, resident == "all" and family != "speculating"
+    with binding.open(path, units="cpu_only", resident=resident) as bundle, \
+            bundle.session(driver="speculative", drafter="caller", depth=most) as by_calls, \
+            bundle.session(driver="speculative", drafter="caller") as caller, \
+            bundle.session(driver="speculative", drafter="bundle") as drafter:
+        for s in (by_calls, caller, drafter):
+            s.prepare()
+        right = right_drafts(by_calls, ids, most + 1)
+        by_calls.reset()
+        first = by_calls.prompt(ids)
+        calls, prefilled = (by_calls.stats()[k] for k in ("predictions", "prefill_tokens"))
+        wrong = [(t + 1) % 1024 for t in right]
+        for drafts, a in ((right[:3], 3), ([right[0], wrong[1], right[2]], 1), (wrong[:3], 0),
+                          ([*right[:most], 5, 6, 7], most), ([], 0)):
+            by_calls.reset()
+            if ahead and drafts:
+                by_calls.prefill(ids + right[:a])
+            else:
+                by_calls.prefill(ids[:-1])
+                by_calls.speculate(ids[-1], drafts)
+            second = by_calls.speculate(right[a], [11, 12], logits=True)[1][0]
+            by_calls.reset()
+            for s in (caller, drafter):
+                s.reset()
+                tokens = s.prompt_drafts(ids, drafts)
+                rows, stats = s.logits().reshape(len(tokens), -1), s.stats()
+                assert tokens == (right[:a + 1] if drafts else [first])
+                assert [int(np.argmax(r)) for r in rows] == tokens and s.sample() == tokens[-1]
+                assert s.position == stats["position"] == len(ids) + a
+                assert stats["drafted_tokens"] == min(len(drafts), most) and stats["accepted_tokens"] == a
+                assert stats["emitted_tokens"] == a + 1 and stats["speculative_steps"] == 1
+                assert not ahead or (stats["predictions"], stats["prefill_tokens"]) == (calls, prefilled)
+                emitted, rows = s.speculate(right[a], [11, 12] if s is caller else None, logits=True)
+                assert (np.array_equal(rows[0], second) if drafts else near(rows[0], second)) and len(emitted) >= 1
+                assert s.stats()["drafted_tokens"] > stats["drafted_tokens"]        # the drafter goes on from there
+            if drafts:
+                lasts = []
+                for s in (by_calls, caller):
+                    s.reset()
+                    if s is caller:
+                        s.prompt_drafts(ids, drafts)
+                    elif ahead:
+                        s.prefill(ids + right[:a])
+                    else:
+                        s.prefill(ids[:-1])
+                        s.speculate(ids[-1], drafts)
+                    lasts.append((s.prompt([right[a], *ids[:9]]), s.logits()))
+                assert lasts[0][0] == lasts[1][0] and np.array_equal(lasts[0][1], lasts[1][1])
+
+
+@pytest.mark.parametrize("resident", ["all", "verify"])
+def test_a_wrong_draft_beside_a_prompts_last_token_leaves_nothing_behind(lib, joined, resident):  # noqa: F811
+    """The step after a prompt whose second draft was wrong is bit for bit the same whatever that draft was."""
+    with binding.open(joined[0], units="cpu_only", resident=resident) as bundle, \
+            bundle.session(driver="speculative", drafter="caller") as session:
+        session.prepare()
+        right, runs = right_drafts(session, PROMPT, 2), []
+        for wrong in (1, 513):
+            session.reset()
+            assert session.prompt_drafts(PROMPT, [right[0], (right[1] + wrong) % 1024, 5]) == right
+            runs.append((session.logits(), *session.speculate(right[1], [11, 12], logits=True)))
+    assert runs[0][1] == runs[1][1] and all(np.array_equal(runs[0][i], runs[1][i]) for i in (0, 2))
+
+
+@pytest.mark.parametrize("resident", ["all", "verify"])
+def test_a_prompts_drafts_take_the_rows_its_last_chunk_has_left(lib, borrowing, resident):  # noqa: F811
+    """Where the prefill reads the prompt's last token, the drafts past its chunk are left out and add no call; a last
+    token that begins a chunk of its own, or that verify reads, has verify's rows beside it."""
+    with binding.open(borrowing[0], units="cpu_only", resident=resident) as bundle, \
+            bundle.session(driver="speculative") as session:
+        session.prepare()
+        session.prompt(PROMPT[:2])                                      # loads the prefill's functions too
+        for n, room in ((60, 4), (63, 1), (64, 0), (65, 7), (66, 7)):
+            session.reset()
+            session.prompt(PROMPT[:n])
+            calls = session.stats()["predictions"]
+            session.reset()
+            tokens, stats = session.prompt_drafts(PROMPT[:n], [3] * 9), session.stats()
+            assert stats["drafted_tokens"] == (room if resident == "all" else 7) and stats["predictions"] == calls, n
+            assert session.position == n + len(tokens) - 1 and tokens[:-1] == [3] * stats["accepted_tokens"], n
+
+
+@pytest.mark.parametrize("resident", ["all", "verify"])
+@pytest.mark.parametrize("family", ["speculating", "joined"])
+def test_a_prompts_drafts_end_at_a_stop_token_the_room_asked_for_and_the_capacity(lib, request, family, resident):
+    """A draft that is a stop token is emitted last, right ones after it dropped, and what follows is bit for bit what
+    follows a wrong draft there; `max_tokens` bounds what the call emits; and no draft is read past the KV capacity."""
+    path, capacity = request.getfixturevalue(family)[0], 128
+    with binding.open(path, units="cpu_only", resident=resident) as bundle, \
+            bundle.session(driver="speculative", drafter="caller") as session:
+        session.prepare()
+        ids = next(ids for ids in ([(t + k) % 1024 for t in PROMPT] for k in range(20))
+                   if len(set(right_drafts(session, ids, 2))) == 2)
+        right, after = right_drafts(session, ids, 3), []
+        for stop, second in (([right[1]], right[1]), ([], (right[1] + 1) % 1024)):
+            session.reset()
+            session.stop_tokens(stop)
+            assert session.prompt_drafts(ids, [right[0], second, right[2]]) == right[:2]
+            assert session.position == len(ids) + 1 and session.stats()["accepted_tokens"] == 1
+            after.append(session.speculate(right[1], [11, 12], logits=True)[1][0])
+        assert np.array_equal(*after)
+        for room in (1, 2):
+            session.reset()
+            tokens = session.prompt_drafts(ids, right, max_tokens=room)
+            assert len(tokens) == room and session.position == len(ids) + room - 1
+            assert session.stats()["drafted_tokens"] == room - 1 and tokens[:-1] == right[:room - 1]
+        ids = (ids * 2)[:capacity - 2]
+        right = right_drafts(session, ids, 3)
+        session.reset()
+        assert session.prompt_drafts(ids, [*right, 5, 6]) == right and session.position == capacity
+        assert session.stats()["drafted_tokens"] == 2
+        with pytest.raises(binding.SolitonError, match="SOLITON_E_CAPACITY"):
+            session.prompt_drafts([5], [6])
+
+
+@pytest.mark.parametrize("resident", ["all", "verify"])
+def test_a_pictures_prompt_takes_drafts_beside_its_last_token(lib, pictured_joined, resident):  # noqa: F811
+    """After a picture's rows as after text, on a session with the bundle's drafter: right drafts and wrong ones; and a
+    placeholder among them ends them, as it stands for no text."""
+    path, picture = pictured_joined[0], drawn(*PICTURE_SIZES[0])
+    with binding.open(path, units="cpu_only", resident=resident) as bundle, \
+            bundle.session(driver="speculative") as session:
+        rows = bundle.encode_picture(picture)
+        ids = picture_prompt(len(rows))
+        placeholder, right, after = max(ids, key=ids.count), [], {}
+        session.prepare()
+        while len(right) < 4:
+            session.reset()
+            right = session.prompt_drafts(ids, [*right, 0], rows=rows, max_tokens=len(right) + 2)[:len(right) + 1]
+        for drafts, taken, a in ((right[:3], 3, 3), ([right[0], (right[1] + 1) % 1024, 5], 3, 1),
+                                 ([right[0], placeholder, 5], 1, 1)):
+            session.reset()
+            tokens, stats = session.prompt_drafts(ids, drafts, rows=rows), session.stats()
+            assert tokens == right[:a + 1] and session.position == len(ids) + a
+            assert stats["drafted_tokens"] == taken and stats["accepted_tokens"] == a
+            row = session.speculate(tokens[-1], logits=True)[1][0]
+            assert np.array_equal(after.setdefault(a, row), row)
+
+
+def test_a_prompts_drafts_are_refused_where_nothing_verifies_them(lib, joined):  # noqa: F811
+    """An autoregressive session refuses drafts, with nothing changed, and without any gives what `prompt` does; a call
+    that fails past its checks leaves the session part-way, as a step does, until a reset."""
+    with binding.open(joined[0], units="cpu_only", resident="all") as bundle:
+        with bundle.session() as session:
+            session.prepare()
+            with pytest.raises(binding.SolitonError, match="autoregressive") as e:
+                session.prompt_drafts(PROMPT, [5])
+            assert e.value.status == 1 and session.position == 0
+            tokens = session.prompt_drafts(PROMPT, [])
+            session.reset()
+            assert [session.prompt(PROMPT)] == tokens
+        with bundle.session(driver="speculative") as session:
+            session.prepare()
+            for ids, room in (([], 4), (PROMPT, 0)):
+                with pytest.raises(binding.SolitonError, match="SOLITON_E_INVALID"):
+                    session.prompt_drafts(ids, [5], max_tokens=room)
+                assert session.position == 0
+            with pytest.raises(binding.SolitonError):
+                session.prompt_drafts(PROMPT, [1 << 24])
+            with pytest.raises(binding.SolitonError, match="reset the session"):
+                session.prompt_drafts(PROMPT, [])
+            session.reset()
+            assert session.prompt_drafts(PROMPT, []) == tokens
 
 
 def test_a_drafter_that_reads_the_texts_caches_drafts_four_a_step(lib, borrowing):  # noqa: F811

@@ -50,24 +50,40 @@ struct Continuation {
 }
 
 extension Session {
+    /// The rows a prefill's last chunk has left after a prompt of `n` tokens.
+    func spareRows(after n: Int) -> Int {
+        guard n > 0, let chunk = bundle.programs[programName("prefill")].flatMap(Session.rows) else { return 0 }
+        return chunk - 1 - (n - 1) % chunk
+    }
+
     /// The whole of a prompt into the states and the bindings that program `name` gives for its last token, whose row the
     /// prefill program's last chunk runs: the prefill, then the steps of `name` after the calls it shares with it
-    /// (`Continuation`). nil, with nothing done, where that saves nothing or cannot be: no such continuation, a
-    /// function not loaded, or a last token that would take a chunk of its own.
-    func read(_ ids: [Int32], given: Tensor? = nil, to name: String, keeping: Set<String>) throws -> [String: Tensor]? {
+    /// (`Continuation`). The `drafts` after that token, no more than the chunk's spare rows and the program's rows take,
+    /// go beside it through both. The position is then past the prompt alone; what the drafts wrote in the KV caches lies
+    /// after it, where no later call reads. nil, with nothing done, where that saves nothing or cannot be: no such
+    /// continuation, a function not loaded, or a last token that would take a chunk of its own.
+    func read(_ ids: [Int32], drafts: [Int32] = [], given: Tensor? = nil, to name: String, keeping: Set<String>) throws
+        -> [String: Tensor]? {
         let prefill = programName("prefill")
         guard let last = ids.last, let steps = bundle.programs[prefill], let program = bundle.programs[name],
               let chunk = Session.rows(steps), let rows = Session.rows(program), (ids.count - 1) % chunk != 0,
               !placeholders(of: prefill).contains(Int(last)),
               let plan = continuation(from: prefill, steps, to: name, program, keeping: keeping),
               Set(plan.read).union(eager(name)).allSatisfy({ runtime.host.loaded[$0] != nil }) else { return nil }
-        let p = position + ids.count - 1
-        guard try byProgram(prefill, steps, ids, given: given).last != nil, let left = frames[prefill] else {
+        let p = position + ids.count - 1, column = (ids.count - 1) % chunk, live = 1 + drafts.count
+        guard live <= rows, column + live <= chunk, drafts.isEmpty || snapshotBindings.isEmpty else {
+            throw SolitonError.runtime("\(drafts.count) drafts beside a prompt's last token: \(name) has \(rows) rows, "
+                                       + "\(prefill) \(chunk - column) from that token on, and a state other than a KV "
+                                       + "cache does not go back past them")
+        }
+        guard try byProgram(prefill, steps, ids + drafts, given: given).last != nil, let left = frames[prefill] else {
             throw SolitonError.runtime("\(prefill) leaves none of its tensors for \(name) to go on from")
         }
-        let column = (ids.count - 1) % chunk, tokens = try Tensor(.int32, [rows])
-        tokens.ints()[0] = last
-        var local = ["tokens": tokens, "position": try scalar(p), "lengths": try Tensor(.int32, [1]).filled(1)]
+        position -= drafts.count
+        stats.prefillTokens -= drafts.count
+        let tokens = try Tensor(.int32, [rows])
+        for (i, t) in ([last] + drafts).enumerated() { tokens.ints()[i] = t }
+        var local = ["tokens": tokens, "position": try scalar(p), "lengths": try Tensor(.int32, [1]).filled(Int32(live))]
         for t in plan.taken {
             guard let from = left[t.from], let (dtype, shape) = try load(t.function).0.outputs[t.port],
                   dtype == from.dtype, dtype == .float16, shape.count == from.shape.count, shape.last == rows,
@@ -79,7 +95,9 @@ extension Session {
             try from.ensureHostAccess()
             try to.ensureHostAccess()
             let source = from.halves(), target = to.halves()
-            for d in 0..<from.count / chunk { target[d * to.rowStride] = source[d * from.rowStride + column] }
+            for d in 0..<from.count / chunk {
+                for i in 0..<live { target[d * to.rowStride + i] = source[d * from.rowStride + column + i] }
+            }
             local[t.to] = to
         }
         return try run(name, [local], keep: true, only: plan.steps)[0]
@@ -124,23 +142,36 @@ extension Session {
 
 extension Speculation {
     /// `Session.prompt` for a speculative session: the prompt's last token goes through the decode program where the
-    /// runtime holds it, else through verify with one live row, and its hidden row to the drafter.
-    public func prompt(_ ids: [Int32], rows given: Tensor? = nil) throws -> Int32 {
+    /// runtime holds it, else through verify with one live row, and its hidden row to the drafter. The caller's `drafts`
+    /// of the tokens after the prompt, whoever the session's drafter is, are verified beside that token as a step
+    /// verifies them: returns those accepted and the verifier's choice after them, at most `limit` tokens. Drafts that do
+    /// not fit are left out and take no call of their own: those past the verify program's rows, the KV capacity, `limit`
+    /// − 1 or the spare rows of the prefill's last chunk, where that chunk reads the last token, and those from a
+    /// placeholder on. The depth, the drafts a step asks of the drafter, does not bound them. Where the states are not KV
+    /// caches alone, a prompt with drafts is `prefill` and a step, whose rollback those states need.
+    public func prompt(_ ids: [Int32], rows given: Tensor? = nil, drafts: [Int32] = [], limit: Int = .max) throws
+        -> [Int32] {
         lock.lock()
         defer { lock.unlock() }
         guard let last = ids.last else { throw SolitonError.invalid("an empty prompt") }
+        guard limit >= 1 else { throw SolitonError.invalid("a prompt that may emit \(limit) tokens") }
         try session.intact()
         try session.room(ids.count)
-        if let given { try session.check(given, for: ids, of: session.programName("prefill")) }
-        if drafter?.readsPrompt != true {
-            do {
-                if let next = try whole(ids, given) { return next }
-            } catch {
-                session.leavePartWay(error)
-                throw error
+        let name = session.programName("prefill")
+        if let given { try session.check(given, for: ids, of: name) }
+        let most = min(rows - 1, (session.capacity ?? Int.max) - session.position - ids.count, limit - 1)
+        let placeholders = drafts.isEmpty ? [] : session.placeholders(of: name)
+        let drafts = Array(drafts.prefix(most).prefix { !placeholders.contains(Int($0)) })
+        do {
+            if drafter?.readsPrompt != true, drafts.isEmpty || session.snapshotBindings.isEmpty,
+               let emitted = try whole(ids, given, drafts) {
+                return emitted
             }
+            try fill(Array(ids.dropLast()), given: given)
+            return try emit(last, drafts, limit, most: rows - 1)
+        } catch {
+            session.leavePartWay(error)
+            throw error
         }
-        try prefill(Array(ids.dropLast()), rows: given)
-        return try step(last, limit: 1)[0]
     }
 }

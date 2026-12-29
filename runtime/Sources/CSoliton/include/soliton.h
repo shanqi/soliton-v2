@@ -24,7 +24,10 @@
  * picture's rows by the bundle's picture encoder. The caller's drafts given with a prompt's last token are now verified
  * beside it: ABI 2 and 3 verified none there and gave one token. A caller that gives none there steps as before.
  *
- * ABI 5 keeps every call of ABI 4 as it was and adds soliton_prompt, a whole prompt to its first token in one call. */
+ * ABI 5 keeps every call of ABI 4 as it was and adds soliton_prompt, a whole prompt to its first token in one call.
+ *
+ * ABI 6 keeps every call of ABI 5 as it was and adds soliton_prompt_drafts, the same with the caller's drafts of the
+ * tokens after the prompt, checked beside its last token. */
 #ifndef SOLITON_H
 #define SOLITON_H
 
@@ -35,7 +38,7 @@
 extern "C" {
 #endif
 
-#define SOLITON_ABI_VERSION 5u
+#define SOLITON_ABI_VERSION 6u
 
 typedef enum {
     SOLITON_OK = 0,
@@ -218,6 +221,25 @@ soliton_status soliton_prefill_rows(soliton_session* s, const int32_t* tokens, s
  * it stands for do. */
 soliton_status soliton_prompt(soliton_session* s, const int32_t* tokens, size_t n, const float* rows, size_t n_rows,
                               size_t width, int32_t* out_token);
+
+/* ABI 6. soliton_prompt with the caller's drafts of the first tokens after the prompt, for a caller that can tell how
+ * an answer is likely to begin (a fixed form of answer, say). The `n_drafts` drafts are verified beside the prompt's
+ * last token, as soliton_speculate verifies a step's: `*out_n` tokens go into `out_tokens`, which has room for
+ * `max_tokens` (at least 1), the drafts the verifier's greedy choices accept and its choice after the last of them. The
+ * position is then past the prompt and the accepted drafts; the last emitted token is the next soliton_speculate's
+ * `token`. The tokens are those of soliton_prompt and the steps after it, whatever the drafts, but for the rounding
+ * soliton_prompt names: a wrong one, and every draft after it, is dropped and leaves nothing behind. They may be given
+ * to any speculative session: one with the bundle's drafter takes these here and its drafter's in the steps after.
+ * Where the prefill program reads the prompt's last token (soliton_prompt), it reads the drafts in the rows its last
+ * chunk has left, so they add no call. Drafts that do not fit are left out, not run in a call of their own: those past
+ * the rows left in that chunk, the verify program's rows (one fewer than it has, whatever the session's depth), the KV
+ * capacity or `max_tokens` - 1, and those from a placeholder token on. soliton_stats counts the drafts verified and
+ * accepted. A draft that is one of soliton_stop_tokens ends the call as it ends a step. Without drafts (`n_drafts` 0;
+ * `drafts` may then be NULL) it is soliton_prompt, on any session; with them, an autoregressive session refuses it with
+ * SOLITON_E_INVALID, changing nothing. Fails as the calls it stands for do. */
+soliton_status soliton_prompt_drafts(soliton_session* s, const int32_t* tokens, size_t n, const float* rows,
+                                     size_t n_rows, size_t width, const int32_t* drafts, size_t n_drafts,
+                                     int32_t* out_tokens, size_t max_tokens, size_t* out_n);
 
 /* ABI 4. The rows a picture of `width` x `height` pixels takes in a prompt, as many as the placeholder tokens that
  * stand for it, and the floats of each: what the bundle's picture encoder (its component of kind `encoder`) makes of

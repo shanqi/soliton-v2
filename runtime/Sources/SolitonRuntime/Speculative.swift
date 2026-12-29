@@ -550,7 +550,7 @@ public final class Speculation {
     }
 
     /// A prefill past its checks.
-    private func fill(_ ids: [Int32], given: Tensor? = nil) throws {
+    func fill(_ ids: [Int32], given: Tensor? = nil) throws {
         try settle()
         emitted = nil
         lastToken = nil
@@ -594,33 +594,47 @@ public final class Speculation {
         }
     }
 
-    /// The whole of a prompt into the states in as few calls as the programs allow, and the token after it; nil, with
-    /// nothing done but rows replayed, where they allow no fewer.
-    func whole(_ ids: [Int32], _ given: Tensor?) throws -> Int32? {
+    /// The whole of a prompt into the states in as few calls as the programs allow, and the tokens after it: the drafts
+    /// accepted of those the prefill's last chunk has spare rows for, and the token after them; nil, with nothing done but
+    /// rows replayed, where they allow no fewer.
+    func whole(_ ids: [Int32], _ given: Tensor?, _ drafts: [Int32]) throws -> [Int32]? {
         try settle()
-        let start = Clock.now(), first = session.position, name = decode ?? verify
+        let start = Clock.now(), p = session.position + ids.count - 1
+        let drafts = Array(drafts.prefix(session.spareRows(after: ids.count)))
+        let name = drafts.isEmpty ? decode ?? verify : verify
         session.holding = resident
         let asked = drafter == nil ? [] : [ProgramDrafter.hiddenOut]
-        guard let out = try session.read(ids, given: given, to: name, keeping: Set(["logits", "next_token"] + asked)) else {
-            return nil
-        }
-        session.stats.lastPrefillNanos = Clock.now() - start
-        guard let next = out["next_token"], next.count >= 1, let l = out["logits"], l.dtype == .float32 else {
+        guard let out = try session.read(ids, drafts: drafts, given: given, to: name,
+                                         keeping: Set(["logits", "next_token"] + asked)) else { return nil }
+        guard let next = out["next_token"], next.count > drafts.count, let l = out["logits"], l.dtype == .float32 else {
             throw SolitonError.runtime("\(name) gives no float32 logits and next tokens")
         }
+        let a = accepted(drafts, next, 0)
+        session.position = p + a + 1
         if let drafter {
             guard let h = out[ProgramDrafter.hiddenOut] else {
                 throw SolitonError.runtime("\(name) gives no hidden rows (\(ProgramDrafter.hiddenOut)) for the drafter")
             }
-            try drafter.accept(TargetRows(position: first + ids.count - 1, tokens: [ids.last!], hidden: [(h, 0)]))
+            try drafter.accept(TargetRows(position: p, tokens: [ids.last!] + drafts[0..<a], hidden: (0...a).map { (h, $0) }))
         }
         fresh = false
-        if decode != nil { _ = try session.took(out, of: name) }
-        emitted = (l, 0, 1)
-        lastToken = next.ints()[0]
+        if name != verify { _ = try session.took(out, of: name) }
+        emitted = (l, 0, a + 1)
+        lastToken = next.ints()[a]
+        session.stats.lastPrefillNanos = Clock.now() - start
         session.stats.speculativeSteps += 1
-        session.stats.emittedTokens += 1
-        return next.ints()[0]
+        session.stats.draftedTokens += drafts.count
+        session.stats.acceptedTokens += a
+        session.stats.emittedTokens += a + 1
+        return Array(drafts[0..<a]) + [next.ints()[a]]
+    }
+
+    /// How many of `drafts`, verified in the rows after row `row`, the verifier's choices `next` accept: those it chose
+    /// too, up to the first token of `stop`, which it then emits as its own choice.
+    private func accepted(_ drafts: [Int32], _ next: Tensor, _ row: Int) -> Int {
+        var a = 0
+        while a < drafts.count && drafts[a] == next.ints()[row + a] && !stop.contains(drafts[a]) { a += 1 }
+        return a
     }
 
     /// One call of the verify program over `tokens` (1 to S rows, the rest padding) at `at`: its bindings, valid until
@@ -673,15 +687,15 @@ public final class Speculation {
         try session.intact()
         try session.room(1)
         do {
-            return try emit(token, given, limit)
+            return try emit(token, given, limit, most: depth)
         } catch {
             session.leavePartWay(error)
             throw error
         }
     }
 
-    /// A step past its checks.
-    private func emit(_ token: Int32, _ given: [Int32]?, _ limit: Int) throws -> [Int32] {
+    /// A step past its checks, of at most `most` drafts. A prompt's last token takes the caller's, whoever the drafter is.
+    func emit(_ token: Int32, _ given: [Int32]?, _ limit: Int, most: Int) throws -> [Int32] {
         let start = Clock.now()
         self.emitted = nil
         lastToken = nil
@@ -690,8 +704,8 @@ public final class Speculation {
         session.holding = resident
         let off = replay.count
         let room = (session.capacity ?? Int.max) - p - 1
-        var count = max(0, min(depth, rows - 1 - off, room, limit - 1))
-        if fresh { count = drafter == nil ? min(count, given?.count ?? 0) : 0 }   // the drafter's: none (ADR-047)
+        var count = max(0, min(most, rows - 1 - off, room, limit - 1))
+        if fresh { count = min(count, given?.count ?? 0) }                        // the drafter's: none (ADR-047)
         if fresh, count == 0, let decode {
             fresh = false
             let (l, next) = try session.step(token)
@@ -707,9 +721,10 @@ public final class Speculation {
             session.stats.emittedTokens += 1
             return [next]
         }
+        let own = fresh && count > 0
         fresh = false
         var drafts: [Int32]
-        if let drafter {
+        if let drafter, !own {
             let t0 = Clock.now()
             drafts = Array(try drafter.propose(after: token, at: p, count: count).prefix(count))
             session.stats.draftNanos += Clock.now() - t0
@@ -730,10 +745,8 @@ public final class Speculation {
         let callRows = replay + [token] + drafts
         let at = p - off
         let out = try run(callRows, at: at)
-        let next = out["next_token"]!.ints()
-        var a = 0
-        while a < drafts.count && drafts[a] == next[off + a] && !stop.contains(drafts[a]) { a += 1 }
-        let emitted = Array(drafts[0..<a]) + [next[off + a]]
+        let next = out["next_token"]!, a = accepted(drafts, next, off)
+        let emitted = Array(drafts[0..<a]) + [next.ints()[off + a]]
         session.stats.replayedRows += off
         replay = a == drafts.count || session.snapshotBindings.isEmpty ? [] : Array(callRows[0...(off + a)])
         session.position = p + a + 1

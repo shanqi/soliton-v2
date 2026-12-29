@@ -230,7 +230,40 @@ public func soliton_prompt(_ s: OpaquePointer?, _ tokens: UnsafePointer<Int32>?,
         guard let out_token else { throw SolitonError.invalid("soliton_prompt: out_token must not be NULL") }
         let ids = Array(UnsafeBufferPointer(start: tokens, count: n))
         let given = try rowsGiven(rows, n_rows, width, for: n, to: "soliton_prompt")
-        out_token.pointee = try h.speculation?.prompt(ids, rows: given) ?? h.session.prompt(ids, rows: given)
+        out_token.pointee = try h.speculation?.prompt(ids, rows: given, limit: 1)[0] ?? h.session.prompt(ids, rows: given)
+    }
+}
+
+@c @implementation
+public func soliton_prompt_drafts(_ s: OpaquePointer?, _ tokens: UnsafePointer<Int32>?, _ n: Int,
+                                  _ rows: UnsafePointer<Float>?, _ n_rows: Int, _ width: Int,
+                                  _ drafts: UnsafePointer<Int32>?, _ n_drafts: Int,
+                                  _ out_tokens: UnsafeMutablePointer<Int32>?, _ max_tokens: Int,
+                                  _ out_n: UnsafeMutablePointer<Int>?) -> soliton_status {
+    call {
+        let h = try handle(s)
+        guard let out_tokens, let out_n else {
+            throw SolitonError.invalid("soliton_prompt_drafts: out_tokens and out_n must not be NULL")
+        }
+        out_n.pointee = 0
+        guard n >= 1, let tokens else { throw SolitonError.invalid("soliton_prompt_drafts: no tokens") }
+        guard n_drafts >= 0, drafts != nil || n_drafts == 0 else {
+            throw SolitonError.invalid("soliton_prompt_drafts: no drafts")
+        }
+        guard max_tokens >= 1 else {
+            throw SolitonError.invalid("soliton_prompt_drafts: room for \(max_tokens) tokens; a prompt emits at least one")
+        }
+        guard h.speculation != nil || n_drafts == 0 else {
+            throw SolitonError.invalid("soliton_prompt_drafts: the session's driver is autoregressive, which verifies no "
+                                       + "drafts; ask for SOLITON_DRIVER_SPECULATIVE when creating it")
+        }
+        let ids = Array(UnsafeBufferPointer(start: tokens, count: n))
+        let guesses = n_drafts == 0 ? [] : Array(UnsafeBufferPointer(start: drafts, count: n_drafts))
+        let given = try rowsGiven(rows, n_rows, width, for: n, to: "soliton_prompt_drafts")
+        let emitted = try h.speculation?.prompt(ids, rows: given, drafts: guesses, limit: max_tokens)
+            ?? [h.session.prompt(ids, rows: given)]
+        for (i, t) in emitted.enumerated() { out_tokens[i] = t }
+        out_n.pointee = emitted.count
     }
 }
 
