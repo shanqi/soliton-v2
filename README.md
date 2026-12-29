@@ -47,7 +47,8 @@ converts, and both runtimes run its bundle on Core ML's CPU within fp16's error 
 converts with every function `ne_planned`, and so does the text model of the checkpoint Google trained for mobile, once
 written as an MLX checkpoint with the limits its projections were trained with, which
 [one command does](#gemma-4-e2b-from-googles-files). Time profiles of both on an M5 Max with macOS 27.3.1 show Neural
-Engine requests, and no GPU work, while they read a prompt and while they write. `soliton placement`'s own trace and the eval gates have not been run on them there.
+Engine requests, and no GPU work, while they read a prompt and while they write. `soliton placement`'s own trace and the
+eval gates have not been run on them there.
 
 Its picture encoder is a component of its own, which the GPU runs, as attention over thousands of patches at once is an
 order of magnitude faster there: `--component vision=<checkpoint>` adds it, with 8 bits a weight or, with
@@ -195,7 +196,7 @@ hf download google/gemma-4-E2B-it-assistant config.json --revision 2d874ef7d29f9
     --local-dir out/google/assistant
 ```
 
-Write the three checkpoints (2.5 GB), then convert them into one bundle (1.0 GB):
+Write the three checkpoints (2.5 GB), then convert them into one bundle (3.6 GB, of which 1.0 GB are the weights):
 
 ```sh
 python -m soliton.models.gemma4.mobile text out/google/mobile -o out/e2b/text
@@ -209,6 +210,10 @@ soliton convert out/e2b/text --component vision=out/e2b/vision --component assis
 `--buckets 2048` gives the bundle room for 2,048 tokens of prompt and answer, and `--verify-rows 4` for three drafts a
 step. The picture encoder and the drafter are optional: leave out a `--component` to convert without it. A bundle made
 from these files is a changed form of Google's models, so their license's terms go with it.
+
+The files take 12 GB of disk in all: the downloads 5.9 GB, the checkpoints and the bundle the rest. The conversion's
+workspace under `work/` adds little, since it shares its large files with the bundle. Have more than that free: the
+conversion also writes temporary files, whose size has not been measured.
 
 ## Releases
 
