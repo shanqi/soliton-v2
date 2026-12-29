@@ -601,6 +601,36 @@ public final class Session {
         stats = SessionStats()
     }
 
+    /// Whether the session can go back to an earlier position (`rewind`): where its states are KV caches alone, each
+    /// with a column for every position of the capacity. A conv or recurrent state holds what the later tokens made of
+    /// it.
+    public var rewinds: Bool {
+        bundle.states.allSatisfy { $0.kind == "kv" && $0.shapePerLayer.contains { $0 == nil } }
+    }
+
+    /// The session back at `position`: it holds its first `position` tokens and goes on from there. The KV columns of
+    /// the later ones stay, past the position of every later call, whose mask does not read them and whose stores
+    /// write over them. The last step's logits and token are gone, as after a prefill; the sampler's stream and the
+    /// stats go on. At its own position it changes nothing.
+    public func rewind(to position: Int) throws {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
+        guard rewinds else {
+            throw SolitonError.invalid("component \(bundle.component) holds a state other than a KV cache of its whole "
+                                       + "capacity, which does not go back to an earlier position")
+        }
+        try intact()
+        guard position >= 0, position <= self.position else {
+            throw SolitonError.invalid("a session at position \(self.position) does not go back to \(position)")
+        }
+        guard position < self.position else { return }
+        self.position = position
+        stagedPrefill = nil
+        decoded = nil
+        unmerged = []
+        nextToken = nil
+    }
+
     func room(_ n: Int) throws {
         if let capacity, position + n > capacity {
             throw SolitonError.capacity("the KV cache holds \(capacity) positions; \(n) more at position \(position) "

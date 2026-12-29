@@ -712,6 +712,171 @@ def test_a_prompts_drafts_are_refused_where_nothing_verifies_them(lib, joined): 
             assert session.prompt_drafts(PROMPT, []) == tokens
 
 
+@pytest.mark.parametrize("resident", ["all", "verify"])
+def test_a_session_that_goes_back_goes_on_as_one_that_read_no_more(lib, gemma4, resident):  # noqa: F811
+    """`rewind` of a session without drafts, to a place inside its prompt and to one inside its answer: a second prompt
+    and the steps after it then give, bit for bit, the tokens and logits of a session that read the tokens before that
+    place in the same calls and no more; going back to where it is changes nothing, and going back to 0 begins again."""
+    other = [int(t) for t in np.random.default_rng(9).integers(2, 1024, 12)]
+    with binding.open(gemma4[0], units="cpu_only", resident=resident) as bundle, bundle.session() as session, \
+            bundle.session() as fresh:
+        assert session.can_rewind()
+        for s in (session, fresh):                                      # each function loaded, so the same calls run
+            s.prompt(PROMPT[:3])
+            s.reset()
+        for kept, answered in ((0, 0), (37, 0), (64, 0), (70, 0), (80, 4), (83, 4)):
+            for s in (session, fresh):
+                s.reset()
+            answer = [session.prompt(PROMPT)]
+            for _ in range(6):
+                answer.append(session.decode(answer[-1])[1])
+            last = session.logits()
+            session.rewind(session.position)
+            assert np.array_equal(session.logits(), last) and session.sample() == answer[-1]
+            session.rewind(kept)
+            assert session.position == session.stats()["position"] == kept
+            with pytest.raises(binding.SolitonError, match="no decode step yet"):
+                session.logits()
+            if answered:
+                assert fresh.prompt(PROMPT) == answer[0]
+                for token in answer[:kept - len(PROMPT)]:
+                    fresh.decode(token)
+            elif kept:
+                fresh.prefill(PROMPT[:kept])
+            assert fresh.position == kept
+            for _ in range(2):                                          # the second prompt, and a third after steps
+                tokens = [s.prompt(other) for s in (session, fresh)]
+                assert tokens[0] == tokens[1] and np.array_equal(session.logits(), fresh.logits()), kept
+                for _ in range(3):
+                    a, b = session.decode(tokens[0]), fresh.decode(tokens[0])
+                    assert a[1] == b[1] and np.array_equal(a[0], b[0]), kept
+
+
+@pytest.mark.parametrize("resident", ["all", "verify"])
+@pytest.mark.parametrize("family", ["borrowing", "joined"])
+def test_a_speculative_session_that_goes_back_takes_its_drafter_along(lib, request, family, resident):
+    """`rewind` of an answer written with drafts, to each place inside a step's tokens: what follows is bit for bit what
+    follows a step whose draft there was wrong, with the caller's drafts and with the bundle's drafter, which goes on at
+    once from the row kept; from a place before the last call's rows it drafts nothing in the step after, and then goes
+    on, and the steps are those of a session that prefilled as much."""
+    path = request.getfixturevalue(family)[0]
+    with binding.open(path, units="cpu_only", resident=resident) as bundle, \
+            bundle.session(driver="speculative", drafter="caller") as caller:
+        caller.prepare()
+        caller.prompt(PROMPT[:3])                                       # loads the prefill's functions too
+        right = right_drafts(caller, PROMPT, 4)
+        n = len(PROMPT)
+
+        def after(session, token, drafts):
+            """Three steps from `token`: their tokens and logits, and the drafts the stats count at each."""
+            steps, counts = [], []
+            for _ in range(3):
+                tokens, rows = session.speculate(token, drafts, logits=True)
+                steps.append((tokens, rows))
+                counts.append(session.stats()["drafted_tokens"])
+                token = tokens[-1]
+            return steps, [b - a for a, b in zip(counts, counts[1:], strict=False)], counts[0]
+
+        def alike(a, b):
+            return all(x[0] == y[0] and np.array_equal(x[1], y[1]) for x, y in zip(a, b, strict=True))
+
+        for drafter, given in (("caller", [11, 12]), ("bundle", None)):
+            with bundle.session(driver="speculative", drafter=drafter) as session, \
+                    bundle.session(driver="speculative", drafter=drafter) as fresh:
+                assert session.can_rewind()
+                session.prepare()
+                for kept in (1, 2, 3):                                  # the prompt, and kept - 1 of its drafts
+                    for s in (session, fresh):
+                        s.reset()
+                    assert session.prompt_drafts(PROMPT, right[:3]) == right
+                    session.rewind(n + kept - 1)
+                    with pytest.raises(binding.SolitonError, match="no speculative step yet"):
+                        session.logits()
+                    drafts = [*right[:kept - 1], (right[kept - 1] + 1) % 1024]
+                    assert fresh.prompt_drafts(PROMPT, drafts) == right[:kept]
+                    drafted = session.stats()["drafted_tokens"], fresh.stats()["drafted_tokens"]
+                    a, b = (after(s, right[kept - 1], given) for s in (session, fresh))
+                    assert alike(a[0], b[0]) and a[1] == b[1], (drafter, kept)
+                    if drafter == "bundle":                             # it drafts from the first step on
+                        assert a[2] - drafted[0] == b[2] - drafted[1] > 0
+                for kept in (30, n - 1):
+                    for s in (session, fresh):
+                        s.reset()
+                    tokens = session.prompt_drafts(PROMPT, right[:3])
+                    session.speculate(tokens[-1], given)
+                    drafted = session.stats()["drafted_tokens"]
+                    session.rewind(kept)
+                    fresh.prefill(PROMPT[:kept])
+                    a, b = after(session, 7, given), after(fresh, 7, given)
+                    assert alike(a[0], b[0]) and a[1] == b[1], (drafter, kept)
+                    own = 0 if drafter == "bundle" else 2               # the drafter's: none in the first step
+                    assert a[2] - drafted == b[2] == own
+
+
+@pytest.mark.parametrize("resident", ["all", "verify"])
+def test_a_second_question_about_a_picture_reads_neither_again(lib, pictured_joined, resident):  # noqa: F811
+    """Back to the end of a picture's rows, and to a place inside them: the rest of the prompt then gives what it gives
+    a session that read as much of the first and no more, with the bundle's drafter and without drafts."""
+    path, picture = pictured_joined[0], drawn(*PICTURE_SIZES[0])
+    with binding.open(path, units="cpu_only", resident=resident) as bundle:
+        rows = bundle.encode_picture(picture)
+        ids = picture_prompt(len(rows))
+        placeholder = max(ids, key=ids.count)
+        begin, end = ids.index(placeholder), len(ids) - ids[::-1].index(placeholder)
+        question = [11, 12, 13, 14, 15]
+        for driver in ("speculative", "autoregressive"):
+            with bundle.session(driver=driver) as session, bundle.session(driver=driver) as fresh:
+                step = (lambda s, t: s.speculate(t, logits=True)) if driver == "speculative" else \
+                    (lambda s, t: s.decode(t)[::-1])
+                for s in (session, fresh):
+                    s.prepare()
+                    s.prompt([5, 6, 7])
+                for kept in (end, begin + (end - begin) // 2):
+                    for s in (session, fresh):
+                        s.reset()
+                    token = session.prompt(ids, rows=rows)
+                    step(session, token)
+                    session.rewind(kept)
+                    seen = kept - begin
+                    fresh.prefill(ids[:kept], rows=rows[:seen])
+                    rest, left = [*ids[kept:end], *question], rows[seen:] if kept < end else None
+                    token = session.prompt(rest, rows=left)
+                    assert token == fresh.prompt(rest, rows=left) and session.position == fresh.position
+                    assert np.array_equal(session.logits(), fresh.logits()), (driver, kept)
+                    for _ in range(3):
+                        (a, x), (b, y) = step(session, token), step(fresh, token)
+                        assert a == b and np.array_equal(x, y), (driver, kept)
+                        token = a[-1] if driver == "speculative" else a
+
+
+def test_a_session_goes_back_only_where_its_states_do(lib, tiny, speculating, joined):  # noqa: F811
+    """A component with recurrent and conv states refuses every position and says so beforehand, with nothing changed;
+    one of KV caches refuses a position past its own; and one a failed call left part-way, any until a reset."""
+    for path, options in ((tiny[0], {}), (speculating[0], {"driver": "speculative"})):
+        with binding.open(path, units="cpu_only") as bundle, bundle.session(**options) as session:
+            assert session.can_rewind() is False
+            session.prefill(PROMPT[:9])
+            for position in (0, 5, 9, 10):
+                with pytest.raises(binding.SolitonError, match="state other than a KV cache") as e:
+                    session.rewind(position)
+                assert e.value.status == 1 and session.position == 9
+    with binding.open(joined[0], units="cpu_only") as bundle, bundle.session(driver="speculative") as session:
+        assert session.can_rewind() is True
+        tokens = session.prompt_drafts(PROMPT[:9], [])
+        for position in (10, 1 << 40):
+            with pytest.raises(binding.SolitonError, match="does not go back to") as e:
+                session.rewind(position)
+            assert e.value.status == 1 and session.position == 9 and len(session.logits()) == 1024
+        with pytest.raises(binding.SolitonError):
+            session.speculate(1 << 24)
+        with pytest.raises(binding.SolitonError, match="reset the session"):
+            session.rewind(5)
+        assert session.can_rewind() is True
+        session.reset()
+        session.rewind(0)
+        assert session.prompt_drafts(PROMPT[:9], []) == tokens
+
+
 def test_a_drafter_that_reads_the_texts_caches_drafts_four_a_step(lib, borrowing):  # noqa: F811
     """Four drafts unless the caller asks for another number, counted over a stream that rejects some; with nothing but
     KV caches to roll back, no snapshot is taken and no row replayed."""

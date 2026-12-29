@@ -230,7 +230,8 @@ public func soliton_prompt(_ s: OpaquePointer?, _ tokens: UnsafePointer<Int32>?,
         guard let out_token else { throw SolitonError.invalid("soliton_prompt: out_token must not be NULL") }
         let ids = Array(UnsafeBufferPointer(start: tokens, count: n))
         let given = try rowsGiven(rows, n_rows, width, for: n, to: "soliton_prompt")
-        out_token.pointee = try h.speculation?.prompt(ids, rows: given, limit: 1)[0] ?? h.session.prompt(ids, rows: given)
+        out_token.pointee = try h.speculation?.prompt(ids, rows: given, limit: 1)[0]
+            ?? h.session.prompt(ids, rows: given)
     }
 }
 
@@ -251,11 +252,12 @@ public func soliton_prompt_drafts(_ s: OpaquePointer?, _ tokens: UnsafePointer<I
             throw SolitonError.invalid("soliton_prompt_drafts: no drafts")
         }
         guard max_tokens >= 1 else {
-            throw SolitonError.invalid("soliton_prompt_drafts: room for \(max_tokens) tokens; a prompt emits at least one")
+            throw SolitonError.invalid("soliton_prompt_drafts: room for \(max_tokens) tokens; a prompt emits at least "
+                                       + "one")
         }
         guard h.speculation != nil || n_drafts == 0 else {
-            throw SolitonError.invalid("soliton_prompt_drafts: the session's driver is autoregressive, which verifies no "
-                                       + "drafts; ask for SOLITON_DRIVER_SPECULATIVE when creating it")
+            throw SolitonError.invalid("soliton_prompt_drafts: the session's driver is autoregressive, which verifies "
+                                       + "no drafts; ask for SOLITON_DRIVER_SPECULATIVE when creating it")
         }
         let ids = Array(UnsafeBufferPointer(start: tokens, count: n))
         let guesses = n_drafts == 0 ? [] : Array(UnsafeBufferPointer(start: drafts, count: n_drafts))
@@ -404,6 +406,24 @@ public func soliton_reset(_ s: OpaquePointer?) -> soliton_status {
     call {
         let h = try handle(s)
         if let speculation = h.speculation { try speculation.reset() } else { try h.session.reset() }
+    }
+}
+
+@c @implementation
+public func soliton_rewind(_ s: OpaquePointer?, _ position: Int) -> soliton_status {
+    call {
+        let h = try handle(s)
+        if let speculation = h.speculation { try speculation.rewind(to: position) }
+        else { try h.session.rewind(to: position) }
+    }
+}
+
+@c @implementation
+public func soliton_can_rewind(_ s: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> soliton_status {
+    call {
+        let h = try handle(s)
+        guard let out else { throw SolitonError.invalid("soliton_can_rewind: out must not be NULL") }
+        out.pointee = h.speculation?.rewinds ?? h.session.rewinds ? 1 : 0
     }
 }
 

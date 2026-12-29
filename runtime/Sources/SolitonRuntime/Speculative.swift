@@ -454,6 +454,9 @@ public final class Speculation {
         return emitted
     }
     private var emitted: (tensor: Tensor, row: Int, count: Int)?
+    /// The tokens of the last verify call's rows that the states hold, from `position`, and the hidden rows it gave for
+    /// them, from column `column`, until the next call: what the drafter needs of a row the session goes back to.
+    private var held: (position: Int, tokens: [Int32], hidden: Tensor, column: Int)?
     /// The last token the last step emitted.
     public private(set) var lastToken: Int32?
     /// The tokens a step ends at (none by default): one the verifier chooses is the last the step emits, and a draft
@@ -553,6 +556,7 @@ public final class Speculation {
     func fill(_ ids: [Int32], given: Tensor? = nil) throws {
         try settle()
         emitted = nil
+        held = nil
         lastToken = nil
         fresh = true
         guard !ids.isEmpty else { return }
@@ -594,11 +598,12 @@ public final class Speculation {
         }
     }
 
-    /// The whole of a prompt into the states in as few calls as the programs allow, and the tokens after it: the drafts
-    /// accepted of those the prefill's last chunk has spare rows for, and the token after them; nil, with nothing done but
-    /// rows replayed, where they allow no fewer.
+    /// The whole of a prompt into the states in as few calls as the programs allow, and the tokens after it: the
+    /// drafts accepted of those the prefill's last chunk has spare rows for, and the token after them; nil, with
+    /// nothing done but rows replayed, where they allow no fewer.
     func whole(_ ids: [Int32], _ given: Tensor?, _ drafts: [Int32]) throws -> [Int32]? {
         try settle()
+        held = nil
         let start = Clock.now(), p = session.position + ids.count - 1
         let drafts = Array(drafts.prefix(session.spareRows(after: ids.count)))
         let name = drafts.isEmpty ? decode ?? verify : verify
@@ -615,7 +620,9 @@ public final class Speculation {
             guard let h = out[ProgramDrafter.hiddenOut] else {
                 throw SolitonError.runtime("\(name) gives no hidden rows (\(ProgramDrafter.hiddenOut)) for the drafter")
             }
-            try drafter.accept(TargetRows(position: p, tokens: [ids.last!] + drafts[0..<a], hidden: (0...a).map { (h, $0) }))
+            let read = [ids.last!] + drafts[0..<a]
+            try drafter.accept(TargetRows(position: p, tokens: read, hidden: read.indices.map { (h, $0) }))
+            if name == verify { held = (p, read, h, 0) }
         }
         fresh = false
         if name != verify { _ = try session.took(out, of: name) }
@@ -694,11 +701,12 @@ public final class Speculation {
         }
     }
 
-    /// A step past its checks, of at most `most` drafts. A prompt's last token takes the caller's, whoever the drafter is.
+    /// A step past its checks, of at most `most` drafts. A prompt's last token takes the caller's, whoever drafts.
     func emit(_ token: Int32, _ given: [Int32]?, _ limit: Int, most: Int) throws -> [Int32] {
         let start = Clock.now()
         self.emitted = nil
         lastToken = nil
+        held = nil
         let p = session.position
         defer { session.stats.lastSpeculateNanos = Clock.now() - start }
         session.holding = resident
@@ -754,8 +762,9 @@ public final class Speculation {
             guard let h = out[ProgramDrafter.hiddenOut] else {
                 throw SolitonError.runtime("\(verify) gives no hidden rows (\(ProgramDrafter.hiddenOut)) for the drafter")
             }
-            try drafter.accept(TargetRows(position: p, tokens: [token] + drafts[0..<a],
-                                          hidden: (0...a).map { (h, off + $0) }))
+            let read = [token] + drafts[0..<a]
+            try drafter.accept(TargetRows(position: p, tokens: read, hidden: read.indices.map { (h, off + $0) }))
+            held = (p, read, h, off)
         }
         self.emitted = (out["logits"]!, off, a + 1)
         lastToken = emitted.last
@@ -766,6 +775,38 @@ public final class Speculation {
         return emitted
     }
 
+    /// Whether the session can go back (`rewind`): where its states do (`Session.rewinds`), and its drafter, if any,
+    /// holds nothing of the target's rows but the last one.
+    public var rewinds: Bool { session.rewinds && drafter?.readsPrompt != true }
+
+    /// `Session.rewind` with the drafter. It goes on from the row before `position`: at once where that is a row of
+    /// the last step's (or of a prompt's with drafts), whose hidden row the verify call still holds, else after the
+    /// next step, which drafts nothing of its own, as after a prefill.
+    public func rewind(to position: Int) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard rewinds || !session.rewinds else {
+            throw SolitonError.invalid("the session's drafter has caches of its own, which do not go back to an "
+                                       + "earlier position")
+        }
+        let before = session.position
+        try session.rewind(to: position)
+        guard position < before else { return }
+        emitted = nil
+        lastToken = nil
+        fresh = true
+        guard let drafter, let held, held.tokens.indices.contains(position - 1 - held.position) else { return }
+        let i = position - 1 - held.position
+        do {
+            try drafter.accept(TargetRows(position: position - 1, tokens: [held.tokens[i]],
+                                          hidden: [(held.hidden, held.column + i)]))
+            fresh = false
+        } catch {
+            session.leavePartWay(error)
+            throw error
+        }
+    }
+
     /// Every state zeroed, the sampler's stream and the drafter as new, at position 0.
     public func reset() throws {
         lock.lock()
@@ -773,6 +814,7 @@ public final class Speculation {
         try session.reset()
         try drafter?.reset()
         replay = []
+        held = nil
         fresh = true
         emitted = nil
         lastToken = nil

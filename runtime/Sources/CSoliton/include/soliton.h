@@ -27,7 +27,8 @@
  * ABI 5 keeps every call of ABI 4 as it was and adds soliton_prompt, a whole prompt to its first token in one call.
  *
  * ABI 6 keeps every call of ABI 5 as it was and adds soliton_prompt_drafts, the same with the caller's drafts of the
- * tokens after the prompt, checked beside its last token. */
+ * tokens after the prompt, checked beside its last token; and soliton_rewind and soliton_can_rewind, which take a
+ * session back to an earlier position and say whether it can go. */
 #ifndef SOLITON_H
 #define SOLITON_H
 
@@ -296,6 +297,30 @@ soliton_status soliton_sample(soliton_session* s, const soliton_sampling* params
 /* Zero every state, start the sampler's stream again from its seed and return to position 0, as a new session; a
  * speculative session's drafter too. */
 soliton_status soliton_reset(soliton_session* s);
+
+/* ABI 6. Forget every token from `position` on: the session then holds the first `position` of the tokens it has read,
+ * as if it had read no more, and goes on from there by any call. So a prompt that begins as the last one did need only
+ * be given from where the two part, a picture's rows before that included, and a caller that cuts an answer short goes
+ * on from the last token it keeps. No model runs. What comes after is what a session that has read those tokens alone
+ * gives, but for the rounding soliton_prompt names where that one reads them in other calls. A step's last emitted
+ * token is not in the states yet: after a step from `token` at position p that emitted n tokens, the session is at
+ * p + n, and going back to p + k keeps `token` and the first k - 1 of them.
+ * The logits and the token of the last step are gone, as after a prefill. The stop tokens stay, the sampler's stream
+ * goes on where it was and soliton_stats goes on counting, at position 0 too: soliton_reset is what begins anew. The
+ * bundle's drafter goes back with the session. It drafts again from the next step where `position` keeps a token that
+ * the last call checked (a soliton_speculate, or a soliton_prompt_drafts with drafts), else from the one after it, as
+ * after a prefill.
+ * At the session's own position it changes nothing. Refused with SOLITON_E_INVALID, changing nothing, for a `position`
+ * past the session's, on a session a failed call left part-way (until soliton_reset), and for any `position` on a
+ * session that soliton_can_rewind says cannot. */
+soliton_status soliton_rewind(soliton_session* s, size_t position);
+
+/* ABI 6. Whether soliton_rewind takes the session back: `*out` is 1 where it does and 0 where it does not, from the
+ * session's creation to its end. It does where every state of the session's component is a KV cache with a column for
+ * each position of the capacity (in the bundle's manifest, `kind` "kv" and a "T" in `shape_per_layer`), whatever the
+ * span a layer attends to. It does not where the component has conv or recurrent states, whose values hold every token
+ * read, nor on a session with a bundle drafter that has KV caches of its own. */
+soliton_status soliton_can_rewind(const soliton_session* s, uint32_t* out);
 
 soliton_status soliton_stats(const soliton_session* s, soliton_step_stats* out);
 

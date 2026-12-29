@@ -108,6 +108,8 @@ def library(path=None):
         "soliton_prompt_drafts": (status, [handle, ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
                                            ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(i32), ctypes.c_size_t,
                                            ctypes.POINTER(i32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]),
+        "soliton_rewind": (status, [handle, ctypes.c_size_t]),
+        "soliton_can_rewind": (status, [handle, ctypes.POINTER(ctypes.c_uint32)]),
         "soliton_picture_rows": (status, [handle, ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
                                           ctypes.POINTER(ctypes.c_size_t)]),
         "soliton_encode_picture": (status, [handle, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_size_t,
@@ -290,6 +292,16 @@ class Session:
 
     def reset(self):
         _check(self.lib, self.lib.soliton_reset(self.handle))
+
+    def rewind(self, position):
+        """Forget every token from `position` on: the session goes on from its first `position` tokens (ABI 6)."""
+        _check(self.lib, self.lib.soliton_rewind(self.handle, position))
+
+    def can_rewind(self):
+        """Whether `rewind` takes this session back: where its states, and its drafter's, are such as go back."""
+        out = ctypes.c_uint32()
+        _check(self.lib, self.lib.soliton_can_rewind(self.handle, ctypes.byref(out)))
+        return bool(out.value)
 
     def stats(self):
         """The session's diagnostics: the fields the library wrote (an older library of the same ABI writes fewer)."""

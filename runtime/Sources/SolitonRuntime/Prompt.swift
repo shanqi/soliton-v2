@@ -56,12 +56,12 @@ extension Session {
         return chunk - 1 - (n - 1) % chunk
     }
 
-    /// The whole of a prompt into the states and the bindings that program `name` gives for its last token, whose row the
-    /// prefill program's last chunk runs: the prefill, then the steps of `name` after the calls it shares with it
-    /// (`Continuation`). The `drafts` after that token, no more than the chunk's spare rows and the program's rows take,
-    /// go beside it through both. The position is then past the prompt alone; what the drafts wrote in the KV caches lies
-    /// after it, where no later call reads. nil, with nothing done, where that saves nothing or cannot be: no such
-    /// continuation, a function not loaded, or a last token that would take a chunk of its own.
+    /// The whole of a prompt into the states and the bindings that program `name` gives for its last token, whose row
+    /// the prefill program's last chunk runs: the prefill, then the steps of `name` after the calls it shares with it
+    /// (`Continuation`). The `drafts` after that token, no more than the chunk's spare rows and the program's rows
+    /// take, go beside it through both. The position is then past the prompt alone; what the drafts wrote in the KV
+    /// caches lies after it, where no later call reads. nil, with nothing done, where that saves nothing or cannot be:
+    /// no such continuation, a function not loaded, or a last token that would take a chunk of its own.
     func read(_ ids: [Int32], drafts: [Int32] = [], given: Tensor? = nil, to name: String, keeping: Set<String>) throws
         -> [String: Tensor]? {
         let prefill = programName("prefill")
@@ -83,7 +83,8 @@ extension Session {
         stats.prefillTokens -= drafts.count
         let tokens = try Tensor(.int32, [rows])
         for (i, t) in ([last] + drafts).enumerated() { tokens.ints()[i] = t }
-        var local = ["tokens": tokens, "position": try scalar(p), "lengths": try Tensor(.int32, [1]).filled(Int32(live))]
+        var local = ["tokens": tokens, "position": try scalar(p),
+                     "lengths": try Tensor(.int32, [1]).filled(Int32(live))]
         for t in plan.taken {
             guard let from = left[t.from], let (dtype, shape) = try load(t.function).0.outputs[t.port],
                   dtype == from.dtype, dtype == .float16, shape.count == from.shape.count, shape.last == rows,
@@ -142,13 +143,13 @@ extension Session {
 
 extension Speculation {
     /// `Session.prompt` for a speculative session: the prompt's last token goes through the decode program where the
-    /// runtime holds it, else through verify with one live row, and its hidden row to the drafter. The caller's `drafts`
-    /// of the tokens after the prompt, whoever the session's drafter is, are verified beside that token as a step
-    /// verifies them: returns those accepted and the verifier's choice after them, at most `limit` tokens. Drafts that do
-    /// not fit are left out and take no call of their own: those past the verify program's rows, the KV capacity, `limit`
-    /// − 1 or the spare rows of the prefill's last chunk, where that chunk reads the last token, and those from a
-    /// placeholder on. The depth, the drafts a step asks of the drafter, does not bound them. Where the states are not KV
-    /// caches alone, a prompt with drafts is `prefill` and a step, whose rollback those states need.
+    /// runtime holds it, else through verify with one live row, and its hidden row to the drafter. The caller's
+    /// `drafts` of the tokens after the prompt, whoever the session's drafter is, are verified beside that token as a
+    /// step verifies them: returns those accepted and the verifier's choice after them, at most `limit` tokens. Drafts
+    /// that do not fit are left out and take no call of their own: those past the verify program's rows, the KV
+    /// capacity, `limit` − 1 or the spare rows of the prefill's last chunk, where that chunk reads the last token, and
+    /// those from a placeholder on. The depth, the drafts a step asks of the drafter, does not bound them. Where the
+    /// states are not KV caches alone, a prompt with drafts is `prefill` and a step, whose rollback those states need.
     public func prompt(_ ids: [Int32], rows given: Tensor? = nil, drafts: [Int32] = [], limit: Int = .max) throws
         -> [Int32] {
         lock.lock()
