@@ -22,15 +22,17 @@ SUPPORT = [
      "Neural Engine requests while it reads and writes; not evaluated on a macOS its bundle supports"),
     ("Gemma 4 E2B trained for mobile (google/gemma-4-E2B-it-qat-mobile-ct), its text model written as an MLX "
      "checkpoint with its projections' limits", "decode, prefill, verify, head", "lut4-g16-pc",
-     "as the 4-bit checkpoint, each weight in the 2, 4 or 8 bits it was trained with; `soliton` has no converter to "
-     "that MLX checkpoint yet"),
+     "as the 4-bit checkpoint, each weight in the 2, 4 or 8 bits it was trained with; "
+     "`python -m soliton.models.gemma4.mobile text` writes that MLX checkpoint"),
     ("the picture encoder of the mobile checkpoint, written as an MLX checkpoint, the vision component", "encode",
      "lut4-g16-pc, with 8 or 4 bits a weight", "converted, its function planned on the GPU, the component's compute "
-     "policy, at L1, and run there in time profiles on macOS 27.3.1; not evaluated on a macOS its bundle supports"),
+     "policy, at L1, and run there in time profiles on macOS 27.3.1; not evaluated on a macOS its bundle supports; "
+     "`python -m soliton.models.gemma4.mobile vision` writes that MLX checkpoint"),
     ("the drafter in Google's Core AI file of Gemma 4 E2B (litert-community/gemma-4-E2B-it-litert-lm), written as an "
      "MLX checkpoint with its projections' limits, the assistant component", "extend, draft", "lut4-g16-pc",
      "converted, each weight in the 4 or 8 bits it is stored in, every function planned on the Neural Engine at L1; "
-     "`soliton` has no converter to that MLX checkpoint; not evaluated on a macOS its bundle supports"),
+     "`python -m soliton.models.gemma4.mobile assistant` writes that MLX checkpoint; not evaluated on a macOS its "
+     "bundle supports"),
     ("tiny random drafter (4 layers, 128 hidden), the assistant component", "extend, draft",
      "exact, fp16, lut4-g16-pc", "authoring, parity with mlx-vlm and pass tests; its bundle compared with MLX on the "
      "prototype runtime, and run by the Swift runtime"),

@@ -25,6 +25,9 @@ dev = ["pytest>=9.2,<10", "jsonschema>=4.26,<5", "pyyaml>=6.0,<7", "ruff==0.17.3
 # like mlx-lm: the qwen3_5 package's MTP head is built from mlx-lm's modules and only its parity test imports mlx-vlm
 # (step 2.8), so it stays an extra, since it brings datasets, opencv and servers.
 mtp = ["mlx-vlm==0.7.11"]
+# Apple's Core AI package, which reads the program that holds the drafter of Gemma 4 E2B trained for mobile
+# (soliton.models.gemma4.mobile.drafter); nothing else needs it, so it is not in requirements.lock.
+coreai = ["coreai-core==1.0.0"]
 
 # Subcommands of `soliton` (the command itself is the harness's, soliton_harness.cli).
 [project.entry-points."soliton.commands"]
