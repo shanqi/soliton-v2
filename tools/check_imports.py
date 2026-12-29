@@ -24,7 +24,7 @@ FIX = "remove the import, or change the rule in tools/check_imports.py and the a
 # own for the planned residency (ADR-050), and imports nothing of it.
 TREES = {
     "compiler": ("soliton", {"soliton", "soliton_runtime"},
-                 {"mlx", "mlx_lm", "mlx_vlm", "coremltools", "numpy", "safetensors", "jsonschema"}),
+                 {"mlx", "mlx_lm", "mlx_vlm", "coremltools", "numpy", "safetensors", "jsonschema", "coreai"}),
     "runtime/python": ("soliton_runtime", {"soliton_runtime"}, {"numpy", "coremltools"}),
     "harness": ("soliton_harness", {"soliton_harness", "soliton_runtime"},
                 {"mlx", "mlx_lm", "huggingface_hub", "coremltools", "numpy", "jsonschema", "pandas", "lm_eval",
@@ -41,6 +41,10 @@ MODULES = {
         "soliton.cli": ({"*", "soliton_runtime"}, {"*"}),
         "soliton.models": ({"soliton.authoring", "soliton.trace.markers", "soliton.trace.plan", "soliton.trace.shims",
                             "soliton.trace.capture"}, {"mlx", "mlx_lm"}),
+        # Writes the checkpoints the family reads from the files Google publishes; only its drafter needs Core AI's
+        # package, to read the program that holds it.
+        "soliton.models.gemma4.mobile": ({"soliton.models.gemma4"}, {"mlx"}),
+        "soliton.models.gemma4.mobile.drafter": ({"soliton.models.gemma4"}, {"mlx", "numpy", "coreai"}),
         "soliton.authoring": ({"soliton.ir"}, {"mlx"}),
         "soliton.trace": ({"soliton.authoring", "soliton.ir"}, {"mlx", "mlx_lm"}),
         "soliton.ir": (set(), {"numpy"}),

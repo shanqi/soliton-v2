@@ -45,9 +45,9 @@ Beside the contract's family, `compiler/soliton/models/gemma4/` holds Gemma 4's 
 per-layer embeddings, sliding-window and full attention, KV caches that blocks share). Its tiny random config
 converts, and both runtimes run its bundle on Core ML's CPU within fp16's error of MLX. The 4-bit E2B checkpoint
 converts with every function `ne_planned`, and so does the text model of the checkpoint Google trained for mobile, once
-written as an MLX checkpoint with the limits its projections were trained with (`soliton` has no converter for that
-yet). Time profiles of both on an M5 Max with macOS 27.3.1 show Neural Engine requests, and no GPU work, while they read
-a prompt and while they write. `soliton placement`'s own trace and the eval gates have not been run on them there.
+written as an MLX checkpoint with the limits its projections were trained with, which
+[one command does](#gemma-4-e2b-from-googles-files). Time profiles of both on an M5 Max with macOS 27.3.1 show Neural
+Engine requests, and no GPU work, while they read a prompt and while they write. `soliton placement`'s own trace and the eval gates have not been run on them there.
 
 Its picture encoder is a component of its own, which the GPU runs, as attention over thousands of patches at once is an
 order of magnitude faster there: `--component vision=<checkpoint>` adds it, with 8 bits a weight or, with
@@ -167,6 +167,47 @@ soliton run out/qwen3.5-0.8b.soliton --prompt "The Neural Engine is" --max-token
 
 `soliton convert` needs `make build` first: it plans every function's placement through the bench driver.
 `soliton <command> --help` describes every option.
+
+### Gemma 4 E2B from Google's files
+
+Google trained Gemma 4 E2B for mobile in 2, 4 and 8 bits, with a drafter to match, and publishes it in formats that
+`soliton convert` does not read. `python -m soliton.models.gemma4.mobile` writes them as MLX checkpoints, each weight
+with the code and the scale it was trained with; nothing is quantized again. All the sources are public:
+
+| Source, at a pinned revision | What is used | Size | License |
+|---|---|---|---|
+| [`google/gemma-4-E2B-it-qat-mobile-ct`](https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-ct) at `594b1c79` | the text model and the picture encoder | 2.7 GB | Apache-2.0 |
+| [`litert-community/gemma-4-E2B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm) at `c6a1202a` | the drafter in `gemma-4-E2B-it_coreai_4k.litertlm` | 3.2 GB | Apache-2.0 |
+| [`google/gemma-4-E2B-it-assistant`](https://huggingface.co/google/gemma-4-E2B-it-assistant) at `2d874ef7` | `config.json`, which describes the drafter | 3 kB | Apache-2.0 |
+| [`coreai-core`](https://pypi.org/project/coreai-core/) 1.0.0, Apple's Python package of Core AI | reads the drafter's program | | BSD-3-Clause |
+
+Download them:
+
+```sh
+. .venv/bin/activate
+pip install coreai-core==1.0.0                              # only the drafter needs it
+hf download google/gemma-4-E2B-it-qat-mobile-ct --revision 594b1c7919e98f8275aefdc844c306d709e61727 \
+    --local-dir out/google/mobile
+hf download litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it_coreai_4k.litertlm \
+    --revision c6a1202a829ddd234650c1adaebfa7215c935c8b --local-dir out/google/litert
+hf download google/gemma-4-E2B-it-assistant config.json --revision 2d874ef7d29f9a30599a1e4b3c1cbc9595f005df \
+    --local-dir out/google/assistant
+```
+
+Write the three checkpoints (2.5 GB), then convert them into one bundle (1.0 GB):
+
+```sh
+python -m soliton.models.gemma4.mobile text out/google/mobile -o out/e2b/text
+python -m soliton.models.gemma4.mobile vision out/google/mobile -o out/e2b/vision
+python -m soliton.models.gemma4.mobile assistant out/google/litert/gemma-4-E2B-it_coreai_4k.litertlm \
+    --config out/google/assistant/config.json -o out/e2b/assistant
+soliton convert out/e2b/text --component vision=out/e2b/vision --component assistant=out/e2b/assistant \
+    --mode lut4-g16-pc --periods 4 --join-caches --verify-rows 4 --buckets 2048 -o out/gemma-4-e2b.soliton
+```
+
+`--buckets 2048` gives the bundle room for 2,048 tokens of prompt and answer, and `--verify-rows 4` for three drafts a
+step. The picture encoder and the drafter are optional: leave out a `--component` to convert without it. A bundle made
+from these files is a changed form of Google's models, so their license's terms go with it.
 
 ## Releases
 
